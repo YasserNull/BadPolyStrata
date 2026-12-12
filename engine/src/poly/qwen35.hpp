@@ -6,6 +6,7 @@
 // Every layer's FFN is routed experts with a gated shared one.  One more block after the model's, with the plain
 // attention, guesses a token ahead.
 #pragma once
+#include <cstdlib>
 
 #include "basinkv.hpp"
 #include "engine.hpp"
@@ -22,6 +23,19 @@ public:
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return !clover_; }
     bool card_cache_bias() const override { return true; }
+    // STRATA_POLY_BELL35=1 (local, opt-in): Qwen4's doorbell for Qwen3.5/3.6 on CUDA: a token is routed on the card,
+    // the experts in VRAM run there and only the others ring the host, so a layer need not wait for the host to route.
+    bool bells() const override { return bells35(); }
+    bool bell_optin() const override { return bells35(); }
+    bool bell_early_ring() const override { return bells35(); }
+    static bool bells35() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        static const bool on = [] { const char* v = std::getenv("STRATA_POLY_BELL35"); return v && v[0] == '1'; }();
+        return on;
+#else
+        return false;
+#endif
+    }
 
 protected:
     void load_geometry() override;

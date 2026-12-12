@@ -5967,6 +5967,7 @@ __global__ void __launch_bounds__(128) mmvq_slots_iq3_kernel(S slots, size_t row
 #pragma unroll
     for (int q = 0; q < R; ++q) acc[q] = 0.0f;
     int r = lane / C, c = lane - r * C;
+#pragma unroll 4
     for (int f = lane; f < rows * C; f += 32) {
         const int kbx = c / 8, iqs = 2 * (c % 8);
         const float v = T::dot(w + (size_t) r * row_bytes, x + kbx * 8, kbx, iqs, s_grid);
@@ -6009,6 +6010,54 @@ __global__ void __launch_bounds__(128) mmvq_slots_staged_kernel(S slots, size_t 
                                          off, 1, nb, lane, s, s_grid);
         if (lane == 0) at.y[row] = s[0];
     }
+}
+// mmvq_slots_staged_kernel with R of a warp's kLaneRows rows at once (STRATA_IQ_SLOT_ILP=R, local): their reads go out
+// together, where the one-row kernel has a row's in flight at a time.  Each row's lane sums and warp_sum are
+// row_dot_multi's, term for term, so the same bits.
+template<int TY, typename S, int R>
+__global__ void __launch_bounds__(128) mmvq_slots_staged_ilp_kernel(S slots, size_t row_bytes, int n_in, int n_out) {
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, true>::value);
+    const uint32_t* s_grid = stage_iq_grid<TY, true>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
+    const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    using F = Fmt<TY>;
+    using SP = Split<TY>;
+    const int lane = threadIdx.x, nb = n_in / F::qk;
+    const int base = (blockIdx.x * 4 + threadIdx.y) * kLaneRows;
+    const block_q8_1* x = (const block_q8_1*) at.x;
+    for (int r0 = 0; r0 < kLaneRows; r0 += R) {
+        if (base + r0 >= n_out) return;   // whole warps, and no barrier after the staging
+        float s[R];
+        const uint8_t* rowp[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            s[r] = 0.0f;
+            const int row = min(base + r0 + r, n_out - 1);
+            rowp[r] = (const uint8_t*) at.w + (size_t) row * row_bytes;
+        }
+        for (int k = lane; k < nb * F::ipb; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            typename SP::W w[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) w[r] = SP::template load<true>(rowp[r], kbx, iqs, s_grid);
+#pragma unroll
+            for (int r = 0; r < R; ++r) s[r] += SP::apply(w[r], x + kbx * (F::qk / 32), iqs);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) s[r] = warp_sum(s[r]);
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                if (base + r0 + r < n_out) at.y[base + r0 + r] = s[r];
+        }
+    }
+}
+int slot_ilp() {
+    static const int r = [] {
+        const char* v = std::getenv("STRATA_IQ_SLOT_ILP");
+        const int n = v ? std::atoi(v) : 0;
+        return n == 2 || n == 4 || n == 8 ? n : 0;
+    }();
+    return r;
 }
 // The same bits are shown on sm_75 (Turing; poly_iq_slot_lanes_test), so unset it is on there only, and the other
 // cards keep mmvq_slots_kernel until they are checked, as iq3_lanes_on() does for the IQ3 kernels.
@@ -6463,6 +6512,16 @@ void slots_of(int t, const S& slots, int count, int n_in, int n_out, void* strea
 #endif
 #if !defined(__HIPCC__)
     if ((t == 21 || t == 18) && slots.lanes && !g_old_kernels && iq3_lanes_on()) {
+        // STRATA_IQ3_LANES_R=8|16 (local): more rows a warp (each lane still takes at most one call of a row of 512
+        // values or less, so the same bits; for longer rows the order of a lane's calls is unchanged too)
+        static const int rr = [] { const char* v = std::getenv("STRATA_IQ3_LANES_R"); const int n = v ? std::atoi(v) : 4; return n == 8 || n == 16 ? n : 4; }();
+        if (rr != 4 && t == 18) {
+            const cudaStream_t s2 = (cudaStream_t) stream;
+            if (rr == 8) mmvq_slots_iq3_kernel<18, 8, S><<<dim3((unsigned) ((n_out + 31) / 32), (unsigned) count), block, 0, s2>>>(slots, rb, n_in, n_out);
+            else mmvq_slots_iq3_kernel<18, 16, S><<<dim3((unsigned) ((n_out + 63) / 64), (unsigned) count), block, 0, s2>>>(slots, rb, n_in, n_out);
+            check("iq_mmvq_slots");
+            return;
+        }
         constexpr int R = 4;   // 72 calls a 2304 row: 4 rows are 9 full passes over the lanes
         const dim3 g4((unsigned) ((n_out + 4 * R - 1) / (4 * R)), (unsigned) count);
         if (t == 21) mmvq_slots_iq3_kernel<21, R, S><<<g4, block, 0, (cudaStream_t) stream>>>(slots, rb, n_in, n_out);
@@ -6476,6 +6535,13 @@ void slots_of(int t, const S& slots, int count, int n_in, int n_out, void* strea
         slot_lanes_on()) {
         const dim3 g8((unsigned) ((n_out + 4 * kLaneRows - 1) / (4 * kLaneRows)), (unsigned) count);
         const cudaStream_t s = (cudaStream_t) stream;
+        if (t == 17 && slot_ilp()) {
+            if (slot_ilp() == 2) mmvq_slots_staged_ilp_kernel<17, S, 2><<<g8, block, 0, s>>>(slots, rb, n_in, n_out);
+            else if (slot_ilp() == 4) mmvq_slots_staged_ilp_kernel<17, S, 4><<<g8, block, 0, s>>>(slots, rb, n_in, n_out);
+            else mmvq_slots_staged_ilp_kernel<17, S, 8><<<g8, block, 0, s>>>(slots, rb, n_in, n_out);
+            check("iq_mmvq_slots");
+            return;
+        }
         switch (t) {
         case 16: mmvq_slots_staged_kernel<16, S><<<g8, block, 0, s>>>(slots, rb, n_in, n_out); break;
         case 17: mmvq_slots_staged_kernel<17, S><<<g8, block, 0, s>>>(slots, rb, n_in, n_out); break;
