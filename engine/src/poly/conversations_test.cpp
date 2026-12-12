@@ -135,6 +135,7 @@ struct ChatT {
         kept.prompt_was(n);
         for (int k = 0; k < reply; ++k) {
             const int32_t t = 1000000 + (int32_t) (rng() % 1000);
+            if (kept.reply_due(e.at)) kept.reply_mark(e.at);   // as the decode loop does; never with reply_every 0
             e.eval(&t, 1);
             kept.read(&t, 1);
             ids.push_back(t);
@@ -247,6 +248,39 @@ void last_turn() {
     e.ask(a);
     b = sys + head + text(4, 300) + head + think;
     check(e.ask(b) == 4096, "without the place, the checkpoint before the last token is past where they differ");
+}
+
+void reply_checkpoints() {
+    // a follow-up that leaves the reply part way, as when a client trims its end
+    const std::vector<int32_t> sys = text(1, 3000), head = text(2, 3);
+    for (const int64_t every : {0, 100}) {
+        CacheOptions o = options(64);
+        o.reply_every = every;
+        Chat c(o);
+        std::vector<int32_t> a = sys + head;
+        check(c.ask(a, 450, 3000) == 0, "a first prompt is read from its start");
+        std::vector<int32_t> b(a.begin(), a.end() - 20);
+        b = b + head + text(5, 10);
+        const int64_t from = c.ask(b, 3, (int64_t) b.size() - 13);
+        if (every == 0)
+            check(from == 3002, "without reply checkpoints, a trimmed reply is read again from its start");
+        else
+            check(from == 3402, "with them, it is read from the last checkpoint before the trimmed end");
+        std::vector<int32_t> d = b + head + text(6, 10);
+        check(c.ask(d, 3, (int64_t) d.size() - 13) == (int64_t) b.size(),
+              "a follow-up that goes on from the whole reply still reuses all of it");
+    }
+    // reply checkpoints count among the ones kept
+    CacheOptions o = options(64);
+    o.reply_every = 10;
+    o.checkpoints = 3;
+    Chat c(o);
+    std::vector<int32_t> a = text(7, 500);
+    c.ask(a, 200);
+    std::vector<int32_t> b(a.begin(), a.end() - 5);
+    b = b + text(8, 10);
+    const int64_t from = c.ask(b, 3);
+    check(from >= 685 && from <= 695, "with 3 kept, the last reply checkpoint is still there");
 }
 
 void limits() {
@@ -3696,6 +3730,7 @@ int main() {
         two_conversations();
         shared_start();
         last_turn();
+        reply_checkpoints();
         limits();
         any_order();
     }

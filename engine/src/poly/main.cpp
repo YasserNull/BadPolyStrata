@@ -1194,6 +1194,13 @@ struct Session {
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
+                // opt-in --reply-checkpoint-every: a checkpoint of the reply so far, a guess made ahead for t given
+                // up first so the state saved is the reply's alone (never with the default 0)
+                if (kept.reply_due(engine.pos())) {
+                    prefetched_draft = false;
+                    engine.clear_fused_draft();
+                    kept.reply_mark(engine.pos());
+                }
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
                 const int64_t draft_pos = engine.pos();
@@ -4696,6 +4703,9 @@ void usage() {
                  "                         0 = a prompt is read from its start unless it goes on from the last token)\n"
                  "  --prompt-cache-every N a checkpoint every N prompt tokens, besides the one at a prompt's end\n"
                  "                         (default 2048, 0 = none)\n"
+                 "  --reply-checkpoint-every N   a checkpoint every N tokens of a reply as it is written, so a\n"
+                 "                         follow-up that leaves the reply part way reads only from the last one\n"
+                 "                         (default 0 = none; each counts among the --prompt-cache ones)\n"
                  "  --conversation-cache-mib N   RAM for parked conversations, so that several can take turns\n"
                  "                         without being read again (default 0 = off; auto: 40%% of the RAM free\n"
                  "                         once loaded, above the floor below, at most 8192)\n"
@@ -5486,6 +5496,7 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
         else if (a == "--prompt-cache-every") cache.o.every = std::atoll(val());
+        else if (a == "--reply-checkpoint-every") cache.o.reply_every = std::atoll(val());
         else if (a == "--conversation-cache-mib") {
             const std::string v = val();
             cache.park_auto = v == "auto";
@@ -5648,7 +5659,7 @@ int main(int argc, char** argv) {
         o.defer_rank = (s == "off" || s == "none") ? -1 : std::atoi(v);
     }
     const long long most = 1LL << 24;   // MiB: 16 TiB
-    if (cache.o.checkpoints < 0 || cache.o.every < 0 || cache.o.park_mib < 0 || cache.o.park_mib > most ||
+    if (cache.o.checkpoints < 0 || cache.o.every < 0 || cache.o.reply_every < 0 || cache.o.park_mib < 0 || cache.o.park_mib > most ||
         cache.o.pin_mib < 0 || cache.o.pin_mib > most || cache.o.auto_prefix_mib < 0 || cache.o.auto_prefix_mib > most ||
         cache.o.park_slots < 0 || cache.o.park_slots > 1024 || cache.o.park_min < 0 || cache.min_free_mib < 0 ||
         cache.min_free_mib > most || cache.o.disk_mib < 0 || cache.o.disk_mib > most ||

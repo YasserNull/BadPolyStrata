@@ -121,6 +121,8 @@ struct CacheOptions {
     int checkpoints = 6;       ///< kept per conversation; 0: a prompt is reread unless it goes on from the last token
     int64_t every = 2048;      ///< a checkpoint every so many prompt tokens, besides the one at a prompt's end and
                                ///< the one where its last turn begins (turn_at()); 0: none
+    int64_t reply_every = 0;   ///< a checkpoint every so many tokens of a reply as it is written; 0: none (the
+                               ///< default, which takes none while a reply is written)
     int64_t park_mib = 0;      ///< host memory for parked conversations; 0: none is parked
     int park_slots = 4;        ///< parked conversations at most
     int64_t park_min = 1024;   ///< a conversation with fewer tokens before its last checkpoint is not parked
@@ -433,6 +435,26 @@ public:
         if (const BlobPtr b = mark(at)) e_.save_state(b->data());
         if (at == turn_ && has_mark(cur(), at)) cur().last_turn = at;
         if (at == prefix_ && has_mark(cur(), at)) cur().last_prefix = at;
+    }
+
+    /// While a reply is written: whether a checkpoint is due before the token at `at`, which is the case once the
+    /// reply has gone reply_every tokens past the conversation's last checkpoint.  Never with reply_every 0.
+    bool reply_due(int64_t at) const {
+        if (o_.reply_every < 1) return false;
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (o_.checkpoints < 1 || at < 1 || at != len(cur())) return false;
+        const Slot& s = cur();
+        const int64_t from = s.marks.empty() ? s.prompt : s.marks.back().pos;
+        return at - from >= o_.reply_every;
+    }
+
+    /// A checkpoint at `at` of the reply being written, the engine holding exactly the conversation's tokens.  A
+    /// follow-up that leaves the reply part way, say where a client trimmed its end, goes back to the last one
+    /// before that place instead of to where the reply began.  It counts among the `checkpoints` kept.
+    void reply_mark(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (o_.checkpoints < 1 || o_.reply_every < 1 || at < 1 || at != len(cur())) return;
+        if (const BlobPtr b = mark(at)) e_.save_state(b->data());
     }
 
     /// For an engine that reads past checkpoints in one go, of n tokens from `at`: the checkpoints due after the

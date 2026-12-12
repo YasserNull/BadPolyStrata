@@ -202,6 +202,9 @@ take the thinking back out of its state, so it reads the answer again from the s
 same, and the follow-up reads only its new message. `"keep_reply_tokens": true` in `strata-<model>.json` also keeps
 the model's own tokens where the prompt spells the answer's text in other tokens, and writes a log line where a
 follow-up still leaves the answer early ([details](DETAILS.md#config-keys)).
+Where a client changes the end of the answer before it sends it back, the engine option
+`--reply-checkpoint-every 512` keeps a checkpoint every 512 tokens of the answer, so the follow-up is read from the
+last one before the change ([conversation cache](DETAILS.md#conversation-cache)).
 
 ### Can several people use one server at once?
 
