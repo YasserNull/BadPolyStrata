@@ -29,6 +29,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -1988,8 +1989,11 @@ protected:
     /// experts' type, and ffn_down_exps.scale of its down product (load_moe())
     bool joined_scales_ = false;
     /// the cached experts' slots launches may take the kernels that keep more lanes busy (kernels::MmvqSlots::lanes):
-    /// the same bits.  Inkling 2 and Qwen4, where they were measured.
-    bool lane_slots_ = false;
+    /// the same bits.  Inkling 2 and Qwen4, where they were measured; any model with STRATA_POLY_LANE_SLOTS=1 (local).
+    bool lane_slots_ = [] {
+        const char* v = std::getenv("STRATA_POLY_LANE_SLOTS");
+        return v != nullptr && v[0] == '1';
+    }();
     /// moe_card() fuses swiglu_clamp_rows with Q8_1 quantization directly into q8_ (bitwise native_quantize_q8_1).
     bool swiglu_q8_ = false;
     std::vector<float> clamp_exp_, clamp_shexp_;   ///< a layer's SwiGLU limits: the routed experts', the shared one's
