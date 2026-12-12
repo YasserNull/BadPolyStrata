@@ -5,6 +5,9 @@
 // HIP: RDNA3 and RDNA4 (i8_mma.cuh's i8m_wmma); a gfx906 build (wave64) compiles this file empty and takes
 // iq_kernels.cu's stubs.
 #if !defined(STRATA_HIP_GFX906)
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/dp4a.hpp"
 #if defined(__HIPCC__)
@@ -88,6 +91,20 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
     const float* XD = (const float*) (X + (size_t) total_rows * (size_t) K);
     const float* XS = XD + (size_t) total_rows * (size_t) (K / 32);
     cudaStream_t s = (cudaStream_t) stream;
+    // STRATA_I8M_TRACE=1 (local): each launch's shape on stderr; =2 also its matrices' rows (synchronizes)
+    static const int trace = [] { const char* v = std::getenv("STRATA_I8M_TRACE"); return v ? std::atoi(v) : 0; }();
+    if (trace) {
+        std::fprintf(stderr, "i8m: ty %d n_out %d K %d mats %d total %lld max %d", ty, n_out, K, n_mats, (long long) total_rows, max_rows);
+        if (trace >= 2 && n_mats > 1) {
+            std::vector<int32_t> b(n_mats + 1);
+            cudaStreamSynchronize(s);
+            cudaMemcpy(b.data(), bounds, b.size() * 4, cudaMemcpyDeviceToHost);
+            int h[6] = {0, 0, 0, 0, 0, 0};   // rows 0, 1-16, 17-32, 33-64, 65-128, >128
+            for (int e = 0; e < n_mats; ++e) { const int r = b[e + 1] - b[e]; h[r == 0 ? 0 : r <= 16 ? 1 : r <= 32 ? 2 : r <= 64 ? 3 : r <= 128 ? 4 : 5]++; }
+            std::fprintf(stderr, " rows[0 %d, <=16 %d, <=32 %d, <=64 %d, <=128 %d, >128 %d] sum %d", h[0], h[1], h[2], h[3], h[4], h[5], b[n_mats] - b[0]);
+        }
+        std::fprintf(stderr, "\n");
+    }
     switch (ty) {
 #define STRATA_I8M_CASE(T) \
         case T: \

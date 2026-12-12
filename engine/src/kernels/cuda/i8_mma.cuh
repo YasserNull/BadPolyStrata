@@ -80,12 +80,56 @@ __host__ __device__ constexpr int i8m_rows(int t, int nj) {
 // (Q3_K experts 578 -> 642, IQ3_XXS 473 -> 498, Q6_K 345 -> 363 with two).
 __host__ __device__ constexpr int i8m_tiles_a(int t, int nj, int wr = 64) { return wr == 128 || (nj == 8 && (t == 8 || t == 12 || t == 13)) ? 2 : 1; }
 
+// STRATA_I8M_DOT4_CUDA: a stage in two halves of 128 values (4 sub-blocks), each put and multiplied in turn, so that a
+// block's shared memory is about 60% of the whole stage's and two blocks fit a GTX 16's 64 KB multiprocessor.  The
+// blocks go into the sums in the same order, so the products are the same bits.  STRATA_I8M_NO_HALF builds without it.
+template <int T>
+__host__ __device__ constexpr bool i8m_half_type() {
+#if defined(STRATA_I8M_DOT4_CUDA) && !defined(__HIPCC__) && !defined(STRATA_I8M_NO_HALF)
+    return T != 10 && T != 19 && T != 39 && T != 40;
+#else
+    return false;
+#endif
+}
+
+// Half stages: blocks of up to 64 activation rows held to 128 registers a thread, so that two blocks share a
+// multiprocessor (Q5_K's 64-row tile took 176: one block)
+#ifndef STRATA_I8M_GRID_SMEM
+#define STRATA_I8M_GRID_SMEM 1024
+#endif
+#ifndef STRATA_I8M_UNQ
+#define STRATA_I8M_UNQ 8
+#endif
+#ifndef STRATA_I8M_UNK
+#define STRATA_I8M_UNK 4
+#endif
+#ifndef STRATA_I8M_UNQ8
+#define STRATA_I8M_UNQ8 2
+#endif
+#ifndef STRATA_I8M_UNK8
+#define STRATA_I8M_UNK8 2
+#endif
+#ifndef STRATA_I8M_MINB
+#define STRATA_I8M_MINB 2
+#endif
+template <int T>
+__host__ __device__ constexpr int i8m_min_blocks(int nj) { return i8m_half_type<T>() && nj <= 4 ? STRATA_I8M_MINB : 1; }
+
+// An integer sum of products as a float, exactly (float) c for |c| < 2^22 (a block's 32 products of int8 codes are
+// within 32 * 127 * 128), by the float's bits and one subtraction: Turing's I2F takes a quarter of the FP32 rate.
+template <bool B> struct I8mTag { static constexpr bool value = B; };
+__device__ __forceinline__ float i8m_i2f(int c) { return __int_as_float(c + 0x4B400000) - 12582912.0f; }
+
 template <int T, int NJ, int WR, bool RAW = false>
 struct I8mSmem {
+    static constexpr int H = i8m_half_type<T>() && !RAW ? 2 : 1;                // halves of a stage
+    static constexpr int LDW = H == 2 ? 36 : I8M_LD;                             // words of a shared row of codes
     static constexpr int MT = 16 * NJ;                                           // activation rows of a tile
-    static constexpr int GW = !i8_gg_type(T) && i8_grid_words(T) > 4 ? (i8_grid_words(T) + 3) / 4 * 4 : 0;
+    // (half stages: IQ2_XS's 4 KB grid too, out of shared memory: its lookups through L1 took a pass a cache line)
+    static constexpr int GW = (!i8_gg_type(T) || (H == 2 && i8_grid_words(T) <= STRATA_I8M_GRID_SMEM)) && i8_grid_words(T) > 4
+                                  ? (i8_grid_words(T) + 3) / 4 * 4 : 0;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
-    static constexpr int NS = i8m_two(T) ? 16 : 8;                               // scales of a weight row a stage
+    static constexpr int NS = (i8m_two(T) ? 16 : 8) / H;                         // scales of a weight row a stage (half)
     static constexpr int MN = i8_min_type(T) ? 1 : 0;
     // A type with a minimum per 32 values keeps {scale, minimum} of a sub-block together (PK): those of two sub-blocks
     // are one 16-byte read
@@ -98,8 +142,8 @@ struct I8mSmem {
     static constexpr int XQ = MN ? 4 : 2;
     static constexpr int XSTR = MT / 2 * XQ + 4;                                 // floats a block: +4 spreads the blocks over the banks
     static constexpr int S16 = MT + 4;
-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_x = o_w + WR * I8M_LD, o_ws = o_x + MT * I8M_LD, o_wm = o_ws + WR * LDS,
-                         o_xq = (o_wm + (MN && !PK) * WR * LDB + M16 * WR * LDM + 3) / 4 * 4, o_x16 = o_xq + 8 * XSTR,
+    static constexpr int o_sg = GW, o_w = o_sg + SG, o_x = o_w + WR * LDW, o_ws = o_x + MT * LDW, o_wm = o_ws + WR * LDS,
+                         o_xq = (o_wm + (MN && !PK) * WR * LDB + M16 * WR * LDM + 3) / 4 * 4, o_x16 = o_xq + 8 / H * XSTR,
                          o_id = o_x16 + M16 * 16 * S16, o_raw = (o_id + MT + 3) / 4 * 4,
                          RW = !RAW ? 0 : i8m_raw_bytes(T) % 16 == 0 ? i8m_raw_bytes(T) / 4 : ((i8m_raw_bytes(T) + 15) / 16 + 1) * 4,
                          total = o_raw + WR * RW;
@@ -468,6 +512,7 @@ template <int T> constexpr int I8M_RAW = T == 11 ? I8M_Q3K_RAW : T == 10 ? I8M_Q
 template <int T, int RT>
 __device__ __forceinline__ int i8m_sub(int r0, int part) {
     constexpr int PER = 8 / RT;
+    if constexpr (i8m_half_type<T>()) return r0 + RT * part;   // half stages: a sub-block of each half a thread
     if constexpr (T == 14 && PER == 2) return (r0 >> 1) * 4 + (r0 & 1) + 2 * part;
     if constexpr (T == 11 || T == 14 || T == 23) return PER * r0 + part;
     return r0 + RT * part;
@@ -538,7 +583,7 @@ __global__ void __launch_bounds__(I8M_NT) i8m_quantize4_kernel(const float* __re
 }
 
 template <int T, int NJ, int WR, bool RAW>
-__global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
+__global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ)) i8m_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
                                                                   int n_out, int K,
                                                     const uint8_t* __restrict__ X, const float* __restrict__ XD,
                                                     const float* __restrict__ XS, const int32_t* __restrict__ bounds, int ch_per_e,
@@ -992,7 +1037,15 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
     // the float sum, then the minimum's term, the blocks in their order; so the bits are the same.
     static_assert(NT == 256 && WR == 64, "the dot4 products are written for 256 threads and 64 weight rows");
     constexpr int TJ = MT / 16;   // activation rows a thread
-    const int wg = tid & 15, ag = tid >> 4;
+#if !defined(__HIPCC__) && !defined(STRATA_I8M_OLD_LANES)
+    // CUDA (GTX 16): a warp takes 8 weight rows and 4 activation rows, the same threads' products otherwise: a read of
+    // the weights' or the activations' codes out of shared memory is then 128 bytes, one pass, where 16 weight rows were two
+    const int lane = tid & 31, warp = tid >> 5;
+    const int wg = (lane & 7) + 8 * (warp & 1), ag = (lane >> 3) + 4 * (warp >> 1);
+    const int ag0 = 4 * (warp >> 1);   // the warp's first activation row
+#else
+    const int wg = tid & 15, ag = tid >> 4, ag0 = ag;
+#endif
     float acc[4][TJ];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -1131,15 +1184,170 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
     };
     (void) LDB; (void) XQ; (void) LDM; (void) S16;
 
+    // Half stages (I8mSmem::H == 2, STRATA_I8M_DOT4_CUDA): put_h(S, h) stores sub-blocks 4 h .. 4 h + 3 of stage S
+    // (codes, scales, the activations' pieces and scales) at half-local places, multiply_h() takes them in their order:
+    // the order of the whole stage's products, so the same sums; the shared memory is about 60% of a whole stage's.
+    constexpr int LDW = SM::LDW;
+    const auto put_h = [&](int S, int h) {
+        if constexpr (SM::H == 2) {
+#pragma unroll
+            for (int part = 0; part < PER; ++part) {
+                const int ib = i8m_sub<T, RT>(r0, part);
+                if ((ib >> 2) != h) continue;
+                const int hb = ib & 3;
+                uint32_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                float f0 = 0.0f, f1 = 0.0f, mn = 0.0f;
+                if (w_in && here(S, ib)) {
+                    if constexpr (T == 11) {
+                        i8m_q3k_convert(wraw[part], ib, q, f0, f1);
+                    } else {
+                        uint32_t w[I8NW<T>];
+                        int m0, m1;
+                        float base;
+                        i8_pack<T>(wraw[part], ib, w);
+                        i8_convert<T>(w, grid_rd, (const uint2*) s_sg, kv, q, m0, m1, base, ib, &mn);
+                        f0 = base * (float) m0;
+                        f1 = base * (float) m1;
+                    }
+                }
+                uint4* dst = (uint4*) (s_w + wr * LDW + hb * 8);
+                dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
+                dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
+                if constexpr (TWO) {
+                    s_ws[wr * LDS + 2 * hb] = f0;
+                    s_ws[wr * LDS + 2 * hb + 1] = f1;
+                } else {
+                    s_ws[wr * LDS + (SM::PK ? 2 * hb : hb)] = f0;
+                }
+                if constexpr (SM::PK) s_ws[wr * LDS + 2 * hb + 1] = mn;
+                else if constexpr (HAS_MIN) s_wm[wr * LDB + hb] = mn;
+            }
+            const int c16 = tid & 15;
+            if ((c16 >> 3) == h) {
+#pragma unroll
+                for (int n = 0; n < NX; ++n) {
+                    const int tok = NT / 16 * n + (tid >> 4);
+                    uint4 v = xr[n];
+                    if (!(tok < ntok && S * 256 + c16 * 16 < K)) v = make_uint4(0, 0, 0, 0);
+                    *(uint4*) (s_x + tok * LDW + (c16 & 7) * 4) = v;
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NSC; ++c) {
+                const int i = tid + c * NT;
+                if (i < MT * 8) {
+                    const int tok = i >> 3, blk = i & 7;
+                    if ((blk >> 2) != h) continue;
+                    const bool ok = tok < ntok && here(S, blk);
+                    float* const p = s_xq + (blk & 3) * XSTR + i8m_xpos(tok);
+                    p[0] = ok ? xdr[c] : 0.0f;
+                    if constexpr (HAS_MIN) p[MT] = ok ? xsr[c] : 0.0f;
+                }
+            }
+        } else {
+            (void) S, (void) h;
+        }
+    };
+    constexpr int UNQ = TJ >= 8 ? STRATA_I8M_UNQ8 : STRATA_I8M_UNQ, UNK = TJ >= 8 ? STRATA_I8M_UNK8 : STRATA_I8M_UNK;
+    const auto multiply_hf = [&](auto full) {   // full: I8mTag<true> for a tile of MT rows (no row is past ntok)
+        constexpr bool FULL = decltype(full)::value;
+        if constexpr (SM::H == 2) {
+            if constexpr (TWO) {
+#pragma unroll UNQ
+                for (int q = 0; q < 8; ++q) {   // a 16-value part of the half
+                    uint4 wq[4];
+                    float w[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int r = wg + 16 * i;
+                        wq[i] = *(const uint4*) (s_w + r * LDW + 4 * q);
+                        w[i] = s_ws[r * LDS + q];
+                    }
+#pragma unroll
+                    for (int j = 0; j < TJ; ++j) {
+                        const int m = ag + 16 * j;
+                        if (!FULL && 16 * j + ag0 >= ntok) break;   // (the warp's rows: one branch for all; a row past ntok has zero codes and scales)
+                        const uint4 xq = *(const uint4*) (s_x + m * LDW + 4 * q);
+                        const float xs = s_xq[(q >> 1) * XSTR + m];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int c = __dp4a((int) xq.w, (int) wq[i].w, __dp4a((int) xq.z, (int) wq[i].z,
+                                          __dp4a((int) xq.y, (int) wq[i].y, __dp4a((int) xq.x, (int) wq[i].x, 0))));
+                            acc[i][j] = fmaf(i8m_i2f(c), w[i] * xs, acc[i][j]);
+                        }
+                    }
+                }
+            } else {
+#pragma unroll UNK
+                for (int kb = 0; kb < 4; ++kb) {   // a 32-value block of the half
+                    uint4 wa[4], wb[4];
+                    float w[4], mn[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int r = wg + 16 * i;
+                        wa[i] = *(const uint4*) (s_w + r * LDW + 8 * kb);
+                        wb[i] = *(const uint4*) (s_w + r * LDW + 8 * kb + 4);
+                        mn[i] = 0.0f;
+                        if constexpr (SM::PK) {
+                            const float2 v = *(const float2*) (s_ws + r * LDS + 2 * kb);
+                            w[i] = v.x;
+                            mn[i] = v.y;
+                        } else {
+                            w[i] = s_ws[r * LDS + kb];
+                            if constexpr (HAS_MIN) mn[i] = s_wm[r * LDB + kb];
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < TJ; ++j) {
+                        const int m = ag + 16 * j;
+                        if (!FULL && 16 * j + ag0 >= ntok) break;   // (the warp's rows: one branch for all; a row past ntok has zero codes and scales)
+                        const uint4 xa = *(const uint4*) (s_x + m * LDW + 8 * kb), xb = *(const uint4*) (s_x + m * LDW + 8 * kb + 4);
+                        const float xs = s_xq[kb * XSTR + m];
+                        float sm = 0.0f;
+                        if constexpr (HAS_MIN) sm = s_xq[kb * XSTR + MT + m];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            acc[i][j] = fmaf(i8m_i2f(dot8(xa, xb, wa[i], wb[i])), w[i] * xs, acc[i][j]);
+                            if constexpr (HAS_MIN) acc[i][j] = fmaf(mn[i], sm, acc[i][j]);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const auto multiply_h = [&]() {
+        // (8 tiles of 16 rows: always the products without the branch, a copy of them less; such a tile is the dense
+        // matrices' and the most used experts', all of their tiles but the last whole)
+        if constexpr (TJ >= 8) multiply_hf(I8mTag<true>{});
+        else if (ntok == MT) multiply_hf(I8mTag<true>{});
+        else multiply_hf(I8mTag<false>{});
+    };
+
     const int stages = (K + 255) / 256;
     fetch(0);
-    for (int S = 0; S < stages; ++S) {
-        i8m_bar();   // the stage before is multiplied (and the tables are written)
-        put(S);
-        i8m_bar();
-        if (S + 1 < stages) fetch(S + 1);   // read while this stage is multiplied
-        multiply();
+    if constexpr (SM::H == 2) {
+        for (int S = 0; S < stages; ++S) {
+            i8m_bar();   // the half before is multiplied (and the tables are written)
+            put_h(S, 0);
+            i8m_bar();
+            multiply_h();
+            i8m_bar();
+            put_h(S, 1);
+            i8m_bar();
+            if (S + 1 < stages) fetch(S + 1);   // (after the second half's put: it reads this stage's registers)
+            multiply_h();
+        }
+    } else {
+        for (int S = 0; S < stages; ++S) {
+            i8m_bar();   // the stage before is multiplied (and the tables are written)
+            put(S);
+            i8m_bar();
+            if (S + 1 < stages) fetch(S + 1);   // read while this stage is multiplied
+            multiply();
+        }
     }
+
 #pragma unroll
     for (int j = 0; j < TJ; ++j) {
         const int m = ag + 16 * j;
@@ -1441,6 +1649,13 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
                      const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int n_mats, int max_rows,
                      const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy) {
     int nj = max_rows <= 16 ? 1 : max_rows <= 32 ? 2 : max_rows <= 64 ? 4 : 8;
+    // STRATA_I8M_NJMAX=1|2|4|8 (local): the widest tile taken, in 16-row tiles of activations
+    static const int nj_max = [] { const char* v = std::getenv("STRATA_I8M_NJMAX"); const int n = v ? std::atoi(v) : 8; return n >= 1 && n <= 8 ? n : 8; }();
+    // Half stages (GTX 16): experts in groups at most 4 tiles of 16 rows.  Their rows are uneven, and a block of 8 tiles
+    // takes the products of all 8 (Qwen3.6's experts of 33-128 rows: 4.5 against 5.1 ms; 256 experts of a 1024-token
+    // batch: 10.5 against 20.5 ms); a dense matrix keeps 8 (5.5 against 8.2 ms)
+    if (i8m_half_type<T>() && n_mats > 1 && nj > 4) nj = 4;
+    while (nj > nj_max) nj /= 2;
     const int wr = i8m_rows(T, nj) == 128 && n_out >= 128 && i8m_tile_bytes<T>(8, 128, false) <= card.shared ? 128 : 64;
     // The raw stage: whole stages, no piece before the matrices' start, rows of whole pieces for a type read so; and as
     // many blocks a multiprocessor as without it (its shared memory took Qwen3.6's experts, 64 rows of activations, from
