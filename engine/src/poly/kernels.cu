@@ -4,6 +4,7 @@
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -3938,6 +3940,220 @@ void blas_ck(cublasStatus_t s, const char* what) {
         throw std::runtime_error(std::string(what) + ": cuBLAS status " + std::to_string((int) s));
 }
 
+#if !defined(STRATA_USE_HIP)
+// STRATA_POLY_ATTN_I8=1 (opt-in, CUDA): prompt attention's scores on the int8 prompt kernel (gemm_iq_i8_grouped): the
+// keys as Q8_0 rows (a matrix a group), the grouped queries times the scale as int8 with a scale per 32 values.  On a
+// card without tensor cores (GTX 16, STRATA_I8M_DOT4_CUDA) its dot4 products are faster than cuBLAS's FP32 ones.  The
+// scores move by the int8 rounding of the queries and keys.
+int attn_i8_level() {
+    static const int lv = [] {
+        const char* v = std::getenv("STRATA_POLY_ATTN_I8");
+        return v && (v[0] == '1' || v[0] == '2') && !v[1] ? v[0] - '0' : 0;
+    }();
+    return lv;
+}
+bool attn_i8_on() { return attn_i8_level() >= 1; }
+
+// queries [rows][dim] (half) times scale -> the int8 kernel's activations: codes [rows][dim], then d [rows][dim / 32],
+// then d * sum [rows][dim / 32] (i8m_quantize_kernel's numbers on these values).  A warp a block of 32.
+__global__ void attn_q_i8_kernel(const half* __restrict__ q, long long rows, int dim, float scale, uint32_t* __restrict__ codes,
+                                 float* __restrict__ d, float* __restrict__ ds) {
+    const int nb = dim / 32;
+    const long long blk = (long long) blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    if (blk >= rows * nb) return;
+    const int lane = threadIdx.x & 31;
+    const long long row = blk / nb;
+    const int b = (int) (blk % nb);
+    const float v = __half2float(q[row * dim + b * 32 + lane]) * scale;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d_inv = 127.0f / amax;
+    const int code = amax == 0.0f ? 0 : (int) roundf(v * d_inv);
+    int sum = code;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    uint32_t w = (uint32_t) (code & 255) << (8 * (lane & 3));
+    w |= __shfl_xor_sync(0xffffffffu, w, 1);
+    w |= __shfl_xor_sync(0xffffffffu, w, 2);
+    if ((lane & 3) == 0) codes[(row * dim + b * 32) / 4 + (lane >> 2)] = w;
+    if (lane == 0) {
+        const float sc = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+        d[row * nb + b] = sc;
+        ds[row * nb + b] = sc * (float) sum;
+    }
+}
+
+// keys: m rows of the cache (half, width a row), group g's at column g * dim -> Q8_0 rows [g][m][dim / 32 blocks of
+// {half d, int8 x 32}].  A warp a block.  Thread 0 of block 0 also writes the groups' row bounds (cols rows each).
+__global__ void attn_k_q8_kernel(const half* __restrict__ k, int width, int m, int dim, int groups, uint8_t* __restrict__ out,
+                                 int32_t* __restrict__ bounds, int cols) {
+    if (blockIdx.x == 0 && threadIdx.x <= (unsigned) groups) bounds[threadIdx.x] = (int32_t) threadIdx.x * cols;
+    const int nb = dim / 32;
+    const long long blk = (long long) blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    if (blk >= (long long) groups * m * nb) return;
+    const int lane = threadIdx.x & 31;
+    const int b = (int) (blk % nb);
+    const long long gr = blk / nb;   // g * m + row
+    const int g = (int) (gr / m), row = (int) (gr % m);
+    const float v = __half2float(k[(size_t) row * width + (size_t) g * dim + b * 32 + lane]);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float dd = amax / 127.0f;
+    const int code = amax == 0.0f ? 0 : (int) roundf(v / dd);
+    uint8_t* const blkp = out + (size_t) blk * 34;
+    blkp[2 + lane] = (uint8_t) (int8_t) code;
+    if (lane == 0) {
+        const half h = __float2half(dd);
+        memcpy(blkp, &h, 2);
+    }
+}
+
+// values: m rows of the cache (half, width a row), group g's at column g * dim -> the transpose as Q8_0 rows [g][dim]
+// [mp / 32 blocks of 32 keys], keys past m zero.  A block of 256 threads a tile of 32 keys x 32 values of a group: read
+// by rows, a warp then makes the blocks of 4 values.
+__global__ void attn_vt_q8_kernel(const half* __restrict__ v, int width, int m, int mp, int dim, uint8_t* __restrict__ out) {
+    __shared__ float t[32][33];
+    const int kb = blockIdx.x, db = blockIdx.y, g = blockIdx.z;   // keys 32 kb.., values 32 db.. of group g
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int r = warp; r < 32; r += 8) {
+        const int key = kb * 32 + r;
+        t[r][lane] = key < m ? __half2float(v[(size_t) key * width + (size_t) g * dim + db * 32 + lane]) : 0.0f;
+    }
+    __syncthreads();
+    for (int c = warp; c < 32; c += 8) {   // value db * 32 + c: its 32 keys' block
+        const float x = t[lane][c];
+        float amax = fabsf(x);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float dd = amax / 127.0f;
+        const int code = amax == 0.0f ? 0 : (int) roundf(x / dd);
+        uint8_t* const blkp = out + (((size_t) g * dim + db * 32 + c) * (size_t) (mp / 32) + kb) * 34;
+        blkp[2 + lane] = (uint8_t) (int8_t) code;
+        if (lane == 0) {
+            const half h = __float2half(dd);
+            memcpy(blkp, &h, 2);
+        }
+    }
+}
+
+// the weights [rows][m] (half, ld m) -> int8 activations of mp values a row (keys past m zero), as attn_q_i8_kernel
+__global__ void attn_w_i8_kernel(const half* __restrict__ w, long long rows, int m, int mp, uint32_t* __restrict__ codes,
+                                 float* __restrict__ d, float* __restrict__ ds) {
+    const int nb = mp / 32;
+    const long long blk = (long long) blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    if (blk >= rows * nb) return;
+    const int lane = threadIdx.x & 31;
+    const long long row = blk / nb;
+    const int b = (int) (blk % nb), key = b * 32 + lane;
+    const float v = key < m ? __half2float(w[row * m + key]) : 0.0f;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d_inv = 127.0f / amax;
+    const int code = amax == 0.0f ? 0 : (int) roundf(v * d_inv);
+    int sum = code;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    uint32_t q = (uint32_t) (code & 255) << (8 * (lane & 3));
+    q |= __shfl_xor_sync(0xffffffffu, q, 1);
+    q |= __shfl_xor_sync(0xffffffffu, q, 2);
+    if ((lane & 3) == 0) codes[(row * mp + b * 32) / 4 + (lane >> 2)] = q;
+    if (lane == 0) {
+        const float sc = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+        d[row * nb + b] = sc;
+        ds[row * nb + b] = sc * (float) sum;
+    }
+}
+
+__global__ void attn_add_kernel(float* __restrict__ y, const float* __restrict__ x, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += x[i];
+}
+
+// The device buffers of the int8 scores, grown as needed (synchronizes then)
+struct AttnI8Buf {
+    void* xq = nullptr; size_t xq_n = 0;
+    void* kq = nullptr; size_t kq_n = 0;
+    void* wq = nullptr; size_t wq_n = 0;   // the values' products: the weights as int8, the values' transpose, a sum
+    void* vq = nullptr; size_t vq_n = 0;
+    void* tmp = nullptr; size_t tmp_n = 0;
+    int32_t* bounds = nullptr;
+    void* get(void*& p, size_t& have, size_t need) {
+        if (need > have) {   // twice as much as before at least: a few times a run
+            const size_t want = std::max(need, have * 2);
+            cudaDeviceSynchronize();
+            if (p) cudaFree(p);
+            p = nullptr; have = 0;
+            if (cudaMalloc(&p, want) != cudaSuccess) {
+                cudaGetLastError();
+                if (cudaMalloc(&p, need) != cudaSuccess) { cudaGetLastError(); p = nullptr; return nullptr; }
+                have = need;
+            } else {
+                have = want;
+            }
+        }
+        return p;
+    }
+};
+AttnI8Buf& attn_i8_buf() { static AttnI8Buf b; return b; }
+
+// the grouped queries (qg: [groups][cols][dim] half) as int8 activations, once a chunk.  false: not taken.
+// max_keys: the most keys a block of them takes (the keys' buffer is made for them now, not grown block by block)
+bool attn_i8_queries(const half* qg, long long cols, int dim, int groups, float scale, int max_keys, cudaStream_t s) {
+    AttnI8Buf& B = attn_i8_buf();
+    const long long rows = cols * groups;
+    if (!B.get(B.xq, B.xq_n, (size_t) rows * dim * 5 / 4 + 256)) return false;
+    if (!B.get(B.kq, B.kq_n, (size_t) dim / 32 * 34 * (size_t) max_keys * groups + 256)) return false;
+    if (!B.bounds && cudaMalloc((void**) &B.bounds, 64 * sizeof(int32_t)) != cudaSuccess) { B.bounds = nullptr; return false; }
+    uint32_t* codes = (uint32_t*) B.xq;
+    float* d = (float*) ((char*) B.xq + (size_t) rows * dim);
+    float* ds = d + (size_t) rows * (dim / 32);
+    const long long blks = rows * (dim / 32);
+    attn_q_i8_kernel<<<(unsigned) ((blks + 7) / 8), 256, 0, s>>>(qg, rows, dim, scale, codes, d, ds);
+    return true;
+}
+
+// scores [groups][cols][m] floats = queries (attn_i8_queries) . keys (krow: m rows of width, a group's dim apart)
+bool attn_i8_scores(const half* krow, int width, int m, int dim, int groups, long long cols, float* score, cudaStream_t s) {
+    AttnI8Buf& B = attn_i8_buf();
+    const size_t row_bytes = (size_t) dim / 32 * 34, mat = row_bytes * (size_t) m;
+    if (!B.xq || groups > 63 || !B.get(B.kq, B.kq_n, mat * groups + 256)) return false;
+    const long long blks = (long long) groups * m * (dim / 32);
+    attn_k_q8_kernel<<<(unsigned) ((blks + 7) / 8), 256, 0, s>>>(krow, width, m, dim, groups, (uint8_t*) B.kq, B.bounds, (int) cols);
+    return kernels::gemm_iq_i8_grouped(8, B.kq, mat, m, dim, B.xq, cols * groups, B.bounds, groups, (int) cols, nullptr, score,
+                                       m, s);
+}
+
+// STRATA_POLY_ATTN_I8=2: the values' products too.  og [groups][cols][dim] (+)= weights [groups][cols][m] . values (vrow:
+// m rows of width, a group's dim apart): the weights as int8 a block of 32 keys, the values' transpose as Q8_0
+bool attn_i8_values(const half* vrow, int width, int m, int dim, int groups, long long cols, const half* weight, float* og,
+                    bool accumulate, cudaStream_t s) {
+    AttnI8Buf& B = attn_i8_buf();
+    if (dim % 32 != 0 || !B.bounds) return false;
+    const int mp = (m + 31) & ~31;
+    const long long rows = cols * groups;
+    const size_t row_bytes = (size_t) mp / 32 * 34, mat = row_bytes * (size_t) dim;
+    if (!B.get(B.wq, B.wq_n, (size_t) rows * mp * 5 / 4 + 256) || !B.get(B.vq, B.vq_n, mat * groups + 256)) return false;
+    if (accumulate && !B.get(B.tmp, B.tmp_n, (size_t) rows * dim * sizeof(float))) return false;
+    attn_vt_q8_kernel<<<dim3(mp / 32, dim / 32, groups), 256, 0, s>>>(vrow, width, m, mp, dim, (uint8_t*) B.vq);
+    uint32_t* codes = (uint32_t*) B.wq;
+    float* d = (float*) ((char*) B.wq + (size_t) rows * mp);
+    float* ds = d + (size_t) rows * (mp / 32);
+    const long long blks = rows * (mp / 32);
+    attn_w_i8_kernel<<<(unsigned) ((blks + 7) / 8), 256, 0, s>>>(weight, rows, m, mp, codes, d, ds);
+    float* y = accumulate ? (float*) B.tmp : og;
+    if (!kernels::gemm_iq_i8_grouped(8, B.vq, mat, dim, mp, B.wq, rows, B.bounds, groups, (int) cols, nullptr, y, dim, s))
+        return false;
+    if (accumulate) {
+        const size_t n = (size_t) rows * dim;
+        attn_add_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(og, y, n);
+    }
+    return true;
+}
+#endif
+
 }  // namespace
 
 void* blas_create(void* stream) {
@@ -5968,6 +6184,12 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
         const long long cols = (long long) c * per;
         const int fit = (int) (cells / heads);
         const int block = fit > 16 ? fit & ~15 : fit;   // the tensor cores are half as fast on a ragged block
+#if !defined(STRATA_USE_HIP)
+        // STRATA_POLY_ATTN_I8: the chunk's queries as int8 once, for every block of keys (the half path only)
+        const bool i8q = attn_i8_on() && !own && !f32 && !bias && dim % 32 == 0 && kernels::gemm_iq_i8_takes(8, dim) &&
+                         attn_i8_queries(qg, cols, dim, kv_heads, scale,
+                                         std::min(block, n_keys), cs(stream));
+#endif
         for (int k0 = 0, m = 0; k0 < n_keys; k0 += m) {
             // the block's rows where the cache has them: a block ends where a ring starts over
             const long long row = ring > 0 ? (lo0 + k0) % ring : lo0 + k0;
@@ -6031,6 +6253,11 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
                     vq8.ss ? vq8.ss : (vq8.rs ? vq8.rs : size_t(width)) >> 5);
             const half* krow = kq ? (const half*) kwork : (const half*) kcache + size_t(row) * width;
             const half* vrow = vq ? (const half*) vwork : (const half*) vcache + size_t(row) * width;
+#if !defined(STRATA_USE_HIP)
+            bool i8s = false;   // the scores on the int8 kernel (and so its row bounds written for the values')
+            if (i8q && (i8s = attn_i8_scores(krow, width, m, dim, kv_heads, cols, score, cs(stream)))) {
+            } else
+#endif
             // A product a group: its heads' queries of every token of the chunk against the group's keys.  cuBLAS
             // reads the cache's rows as the transpose, and the groups' keys lie `dim` apart in a row.
             blas_ck(cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, m, (int) cols, dim, &scale,
@@ -6044,6 +6271,10 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
                                                                          n_head);
             if (k0 > 0)
                 attn_scale_kernel<<<dim3(grid(dim, 256), c * n_head), 256, 0, cs(stream)>>>(og, shrink, dim, false);
+#if !defined(STRATA_USE_HIP)
+            if (i8s && attn_i8_level() >= 2 && attn_i8_values(vrow, width, m, dim, kv_heads, cols, weight, og, k0 > 0, cs(stream))) {
+            } else
+#endif
             blas_ck(cublasGemmStridedBatchedEx(h, CUBLAS_OP_N, CUBLAS_OP_N, dim, (int) cols, m, &one,
                                                vrow, CUDA_R_16F, width, dim,
                                                weight, CUDA_R_16F, m, cols * m, k0 > 0 ? &one : &zero, og, CUDA_R_32F,
