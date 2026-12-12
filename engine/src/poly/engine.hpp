@@ -1576,6 +1576,7 @@ protected:
     void hfree(void* p);
     void alloc_h_res(int need_rows, size_t r_bytes);
     void free_h_res() noexcept;
+    void free_tok_embd_copy() noexcept;   ///< STRATA_POLY_EMBED_PIN's copy unregistered and freed, if there is one
     std::vector<uint8_t> ram_keep(const std::vector<float>* lately = nullptr) const;
     bool read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy = false) const;
     /// A write into VRAM, on st_.  Every one of them goes through these two or is an async call on a stream of

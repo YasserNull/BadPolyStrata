@@ -1484,13 +1484,19 @@ void step_way_took(const Engine* e, int r, bool halves, double ms) {
 
 Engine::Engine() = default;
 
-Engine::~Engine() {
+void Engine::free_tok_embd_copy() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (tok_embd_copy_) {
         if (tok_embd_pinned_) cudaHostUnregister(tok_embd_copy_);
         host_free(tok_embd_copy_);
     }
 #endif
+    tok_embd_copy_ = nullptr;
+    tok_embd_pinned_ = false;
+}
+
+Engine::~Engine() {
+    free_tok_embd_copy();
     step_way_forget(this);
     if (graph_stats_ && (pass_hits_ > 0 || pass_captures_ > 0)) {
         std::fprintf(stderr,
@@ -8627,6 +8633,7 @@ void Engine::load(const Options& o) {
     tok_row_ = gg_->payload(*te) / (size_t) n_vocab_;
     tok_type_ = te->type;
     tok_embd_ = gg_->data(*te);
+    free_tok_embd_copy();   // what an earlier load() on this engine copied: unregistered and freed, not kept beside a new one
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // STRATA_POLY_EMBED_PIN=1 (local, opt-in): the token table copied into pinned RAM, which the system cannot page
     // out.  Read through the mapped file, a token's row came back from the disk whenever the file cache had dropped
