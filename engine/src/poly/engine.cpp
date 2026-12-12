@@ -1485,6 +1485,12 @@ void step_way_took(const Engine* e, int r, bool halves, double ms) {
 Engine::Engine() = default;
 
 Engine::~Engine() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tok_embd_copy_) {
+        if (tok_embd_pinned_) cudaHostUnregister(tok_embd_copy_);
+        host_free(tok_embd_copy_);
+    }
+#endif
     step_way_forget(this);
     if (graph_stats_ && (pass_hits_ > 0 || pass_captures_ > 0)) {
         std::fprintf(stderr,
@@ -8621,6 +8627,28 @@ void Engine::load(const Options& o) {
     tok_row_ = gg_->payload(*te) / (size_t) n_vocab_;
     tok_type_ = te->type;
     tok_embd_ = gg_->data(*te);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // STRATA_POLY_EMBED_PIN=1 (local, opt-in): the token table copied into pinned RAM, which the system cannot page
+    // out.  Read through the mapped file, a token's row came back from the disk whenever the file cache had dropped
+    // it: on a 16 GB PC (GTX 1660 Ti, Qwen3.6-35B-A3B UD-Q2_K_XL) 56 of the first 600 tokens written waited over
+    // 10 ms for it, the worst 742 ms.
+    if (const char* v = std::getenv("STRATA_POLY_EMBED_PIN"); v && v[0] == '1') {
+        const size_t bytes = gg_->payload(*te);
+        if (uint8_t* copy = host_alloc(bytes)) {
+            std::memcpy(copy, tok_embd_, bytes);
+            if (cudaHostRegister(copy, bytes, cudaHostRegisterPortable) != cudaSuccess) {
+                cudaGetLastError();   // not pinned: still a copy of its own, out of the file cache's way
+                std::fprintf(stderr, "strata-poly: STRATA_POLY_EMBED_PIN: the token table in RAM, not pinned\n");
+            } else {
+                tok_embd_pinned_ = true;
+            }
+            tok_embd_copy_ = copy;
+            tok_embd_ = copy;
+            std::fprintf(stderr, "strata-poly: STRATA_POLY_EMBED_PIN: the token table (%.0f MiB) in %s RAM\n",
+                         (double) bytes / (1 << 20), tok_embd_pinned_ ? "pinned" : "plain");
+        }
+    }
+#endif
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (wide_mmvq::enabled()) {

@@ -2018,6 +2018,8 @@ protected:
     bool fused_draft_ready_ = false; ///< true when the last window() fused a draft block into h_block_
     Dev d_proj_, d_enorm_, d_hnorm_, d_head_;   ///< the draft block's input projection and norms, and its output norm
     const uint8_t* tok_embd_ = nullptr;   ///< the token table in the mapped file, tok_row_ bytes a token
+    uint8_t* tok_embd_copy_ = nullptr;     ///< STRATA_POLY_EMBED_PIN: the table's copy in RAM (tok_embd_ then points at it)
+    bool tok_embd_pinned_ = false;
     size_t tok_row_ = 0;
     uint32_t tok_type_ = 0;
 
