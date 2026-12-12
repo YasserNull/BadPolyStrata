@@ -1,0 +1,88 @@
+# GTX 16 changes (branch `dev`)
+
+Changes made to run Qwen3.6-35B-A3B UD-Q2_K_XL faster on a GTX 1660 Ti 6 GB (Turing, no tensor cores) with
+16 GB of RAM. Every change is a switch. Most are off unless you turn them on, so the default path stays as it was.
+The numbers behind each change are in [GTX16_BENCHMARKS.md](GTX16_BENCHMARKS.md). Tips and things that did not
+work are in [GTX16_NOTES.md](GTX16_NOTES.md).
+
+## Build
+
+The int8 prompt kernel for cards without tensor cores needs one build flag:
+
+```
+cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 \
+      -DCMAKE_CXX_FLAGS=-DSTRATA_I8M_DOT4_CUDA -DCMAKE_CUDA_FLAGS=-DSTRATA_I8M_DOT4_CUDA -DSTRATA_BUILD_POLY=ON
+cmake --build build --target strata-poly
+```
+
+Without `STRATA_I8M_DOT4_CUDA` the build is the normal one.
+
+## The switches
+
+| Switch | What it does | Default | Use it? |
+| --- | --- | --- | --- |
+| build flag `STRATA_I8M_DOT4_CUDA` | The int8 prompt kernel uses `__dp4a` (18 TOPS on a 1660 Ti) instead of emulated tensor-core `mma.sync` (1.8 TOPS), and is on by default in that build. | off (flag not set) | Yes, on GTX 16 cards |
+| `STRATA_POLY_BLAS_F32=1` | The BLAS path and prompt attention multiply in fp32, not fp16 (fp16 is emulated and slow on GTX 16). | off | Yes |
+| `STRATA_GDN_COLS=2` | The GDN (linear attention) scan takes two columns a warp on CUDA. Same bits. | off | Yes |
+| `STRATA_POLY_ATTN_I8=1` | Prompt attention scores on the int8 kernel (keys as Q8_0). `=2` also the values; slower, not used. | off | Yes, for long prompts |
+| `STRATA_POLY_LANE_SLOTS=1` | The cached experts' decode launches use the lane-slot kernels (Inkling 2 and Qwen4 already did). Same bits. | off | Yes |
+| `STRATA_POLY_EMBED_PIN=1` | Copies the token table (333 MiB for this model) into pinned RAM, so writing never waits for the disk. Same bits. | off | Yes, on 16 GB PCs |
+| `STRATA_IQ_SLOT_ILP=2\|4\|8` | IQ2_XS decode expert kernel takes 2, 4 or 8 rows of a warp at once. Same bits. | off | Optional: kernel faster, tok/s within noise |
+| `STRATA_IQ3_LANES_R=8\|16` | More rows a warp in the IQ3_XXS lanes kernel. Same bits. | off | No clear gain |
+| `STRATA_POLY_BELL35=1` | Qwen4's "doorbell" for Qwen3.5/3.6: a token is routed on the GPU and only the experts it lacks go to the host. | off | Being tested, see below |
+| `STRATA_I8M_TRACE=1\|2`, `STRATA_I8M_NJMAX` | Prints the int8 kernel's launch shapes; caps its tile. For debugging. | off | No |
+
+## Kernel changes inside the `STRATA_I8M_DOT4_CUDA` build
+
+`engine/src/kernels/cuda/i8_mma.cuh`, only in that build:
+
+- A stage is split in two halves of 128 values, so shared memory drops to about 60% and two blocks fit on an SM.
+  The sums keep the same order: bit-identical output on IQ2_XS, IQ3_XXS, Q5_K and Q6_K.
+- `__launch_bounds__` asks for 2 blocks an SM for tiles up to 64 rows.
+- A warp takes 8 weight rows × 4 activation rows in one shared-memory pass.
+- IQ2_XS's codebook is read from shared memory. The int-to-float uses a magic-number trick. Whole tiles skip the
+  row checks.
+- Grouped experts use at most 4 tiles of 16 rows (experts with few tokens were 2× slower with bigger tiles).
+
+## Commits
+
+1. `[Engine] GTX 16 prompt speed: dp4a int8 path, fp32 BLAS option`
+2. `[Engine] poly: STRATA_GDN_COLS=2 runs the GDN scan two columns a warp on CUDA`
+3. `[Engine] poly: drop the STRATA_GDN_COLS=4 path (changed a token)`
+4. `[Engine] GTX 16 int8 prompt kernel: half stages, 2 blocks an SM, grouped tiles of 4`
+5. `[Engine] poly: STRATA_POLY_ATTN_I8=1 runs prompt attention's scores on the int8 kernel`
+6. `[Engine] poly: STRATA_POLY_LANE_SLOTS=1 takes the lane slot kernels for any model`
+7. `[Engine] poly: STRATA_POLY_EMBED_PIN=1 keeps the token table in pinned RAM`
+8. `[Engine] opt-in: STRATA_IQ_SLOT_ILP=2|4|8 decode expert rows together; STRATA_POLY_BELL35=1 doorbell for Qwen3.6`
+
+On this branch, commit 7 needed one hand merge: the engine destructor here also prints pass-graph stats. Both parts
+are kept.
+
+## The config used
+
+Environment (`"env"` in `strata-<model>.json`):
+
+```json
+{
+  "STRATA_ROUTE_TAIL_SKIP": "0",
+  "STRATA_IO_PREFETCH": "0",
+  "STRATA_POLY_BLAS_F32": "1",
+  "STRATA_GDN_COLS": "2",
+  "STRATA_POLY_ATTN_I8": "1",
+  "STRATA_POLY_LANE_SLOTS": "1",
+  "STRATA_POLY_EMBED_PIN": "1"
+}
+```
+
+Engine arguments: `--max-context 255036 --kv q4_0 --kv-resident 0 --tail-skip 0`, plus the model and the expert
+profile.
+
+`--tail-skip` stays 0: skipping the last experts makes thinking worse.
+
+Under test: the same config plus `STRATA_POLY_BELL35=1` and `--defer-rank 0` (see the benchmarks: steadiest in a
+small test, but inside the noise).
+
+## How to undo
+
+Remove a switch from `"env"` (or set it to `0`) and restart the server. The build flag only changes the int8 prompt
+kernel; a build without it is the normal engine.
