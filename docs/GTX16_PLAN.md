@@ -63,6 +63,9 @@ cached. The usual causes:
   default in `terminal/serve/server.py`), so the prompt changes from the point where that thinking was.
 - `--conversation-cache-mib` is 0 by default, so another request in between replaces the kept conversation.
 - The app puts a date or time in the system prompt.
+- The server encodes the reply's text again and gets other tokens than the model wrote; Qwen3.6's linear attention
+  then goes back to the checkpoint before the reply. `"keep_reply_tokens": true` in the run config and
+  `--reply-checkpoint-every N` (both on `dev`) are the fixes for this.
 
 ## How to measure on your PC
 
