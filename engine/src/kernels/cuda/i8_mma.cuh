@@ -57,7 +57,7 @@ __host__ __device__ constexpr bool i8m_raw_type(int t) { return i8m_raw_bytes(t)
 // (HIP: 256, 8 waves, for every tile: i8m_wmma below.  RX 9070 XT, Inkling 2 Mini's experts: 512 for the widest
 // tile was no faster)
 __host__ __device__ constexpr int i8m_threads(int t, int nj, int wr = 64) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(STRATA_I8M_DOT4_CUDA)
     return (void) t, (void) nj, (void) wr, 256;
 #else
     return wr == 128 || (nj == 8 && t != 12 && t != 13) ? 512 : 256;
@@ -69,7 +69,7 @@ __host__ __device__ constexpr int i8m_threads(int t, int nj, int wr = 64) {
 // each warp two tiles of 16 weight rows.
 // (HIP: 64, the only block its products are written for)
 __host__ __device__ constexpr int i8m_rows(int t, int nj) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(STRATA_I8M_DOT4_CUDA)
     return (void) t, (void) nj, 64;
 #else
     return nj == 8 && t == 18 ? 128 : 64;
@@ -200,6 +200,10 @@ __device__ __forceinline__ void i8m_cp_wait() {
                              defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx1010__))
 // gfx1010 (RDNA1) has no dot instructions: its __dp4a is the SDWA sequence (hip_compat/intrinsics.hpp, change 1 of
 // STRATA_AMD_COMMUNITY_TUNING), and the host takes this body for it while that switch is on (i8m_card())
+#define I8M_DOT4 1
+#elif defined(STRATA_I8M_DOT4_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+// STRATA_I8M_DOT4_CUDA (local build option): an NVIDIA card without tensor cores (GTX 16, TU116/TU117) runs the
+// mma.sync int8 products emulated (1.8 TOPS on a GTX 1660 Ti) but __dp4a at full rate (18 TOPS): RDNA2's dot4 body
 #define I8M_DOT4 1
 #else
 #define I8M_DOT4 0
@@ -1334,7 +1338,7 @@ struct I8mCard {
 
 // gemm_iq_i8_turing(): the kernel also where it is off by default, which a model asks for: Turing's code (sm_75).  On
 // HIP (RDNA3 / RDNA4) it is on by default, and --no-prompt-int8 turns it off
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(STRATA_I8M_DOT4_CUDA)
 std::atomic<bool> i8m_turing{true};
 #else
 std::atomic<bool> i8m_turing{false};
@@ -1416,7 +1420,7 @@ bool i8m_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat
 
 // 64 weight rows a block: 128 measured slower on an RTX PRO 6000 (a dense Q8_0 [2048 -> 8192] times 2,048 rows 0.61 ms
 // against 0.46, the experts no faster), so only 64 is built
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(STRATA_I8M_DOT4_CUDA)
 #define STRATA_I8M_TILES(X) X(1, 64) X(2, 64) X(4, 64) X(8, 64)   // (HIP: i8m_rows())
 #else
 #define STRATA_I8M_TILES(X) X(1, 64) X(2, 64) X(4, 64) X(8, 64) X(8, 128)
@@ -1444,7 +1448,7 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
     static const bool raw_on = [] { const char* v = std::getenv("STRATA_I8M_RAW"); return v == nullptr || v[0] != '0'; }();
     const auto per_sm = [&](size_t b) { return card.shared_sm / (b + 1024); };
     // (Turing has no cp.async to copy it with, nor has HIP)
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(STRATA_I8M_DOT4_CUDA)
     constexpr bool kRaw = false;
 #else
     constexpr bool kRaw = i8m_raw_type(T);

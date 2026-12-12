@@ -3919,6 +3919,20 @@ int kernels_ptx() {
 // of an older card compiled for this one.
 bool tensor_cores() { return kernels_ptx() >= 75; }
 
+// STRATA_POLY_BLAS_F32=1 (opt-in): prompt attention's half products in single precision without the tensor-core
+// kernels, as the prompt path's BLAS products (mmq_own.cu): on a card without tensor cores (GTX 16) much faster
+auto attn_compute() {
+#if defined(STRATA_USE_HIP)
+    return CUBLAS_COMPUTE_32F;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_BLAS_F32");
+        return v && v[0] == '1';
+    }();
+    return on ? CUBLAS_COMPUTE_32F_PEDANTIC : CUBLAS_COMPUTE_32F;
+#endif
+}
+
 void blas_ck(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error(std::string(what) + ": cuBLAS status " + std::to_string((int) s));
@@ -6022,7 +6036,7 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             blas_ck(cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, m, (int) cols, dim, &scale,
                                                krow, CUDA_R_16F, width, dim, qg,
                                                CUDA_R_16F, dim, cols * dim, &zero, score, CUDA_R_32F, m, cols * m,
-                                               kv_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                                               kv_heads, attn_compute(), CUBLAS_GEMM_DEFAULT),
                     "attention scores");
             attn_softmax_block_kernel<<<c * n_head, 128, 0, cs(stream)>>>(score, weight, m, lo0 + k0, (long long) pos,
                                                                          first, window, c, per, last, top, sum,
@@ -6033,7 +6047,7 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             blas_ck(cublasGemmStridedBatchedEx(h, CUBLAS_OP_N, CUBLAS_OP_N, dim, (int) cols, m, &one,
                                                vrow, CUDA_R_16F, width, dim,
                                                weight, CUDA_R_16F, m, cols * m, k0 > 0 ? &one : &zero, og, CUDA_R_32F,
-                                               dim, cols * dim, kv_heads, CUBLAS_COMPUTE_32F,
+                                               dim, cols * dim, kv_heads, attn_compute(),
                                                CUBLAS_GEMM_DEFAULT),
                     "attention values");
         }

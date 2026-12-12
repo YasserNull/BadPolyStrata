@@ -8191,7 +8191,7 @@ void Engine::load(const Options& o) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Opt-in Turing (sm_75) int8 tensor-core prefill (--prompt-int8) for Inkling 2, Gemma 4, and Qwen4 (#340).
     // Default OFF on Turing CUDA (FP16/cuBLAS), default ON on AMD HIP (--no-prompt-int8 turns it off).
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_I8M_DOT4_CUDA)
     if (opt_.prompt_int8 >= 0)
 #endif
         kernels::gemm_iq_i8_turing(opt_.prompt_int8 == 1);

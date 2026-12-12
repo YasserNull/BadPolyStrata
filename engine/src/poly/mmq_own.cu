@@ -305,8 +305,26 @@ bool nvfp4_default() {
 }
 #endif
 
+// STRATA_POLY_I8_SKIP=13,14 (local): these tensor types keep the BLAS / FP16 path instead of the int8 kernel
+bool i8_skipped(int t) {
+    static const uint64_t mask = [] {
+        uint64_t m = 0;
+        if (const char* v = std::getenv("STRATA_POLY_I8_SKIP"))
+            for (const char* p = v; *p;) {
+                char* end = nullptr;
+                const long x = std::strtol(p, &end, 10);
+                if (end == p) { ++p; continue; }
+                if (x >= 0 && x < 64) m |= uint64_t(1) << x;
+                p = end;
+            }
+        return m;
+    }();
+    return t >= 0 && t < 64 && ((mask >> t) & 1u);
+}
+
 // the int8 kernel takes a matrix of this type with rows this long, whatever their number
 bool int8_rows(int t, int64_t cols) {
+    if (i8_skipped(t)) return false;
 #ifdef STRATA_MMQ_OWN_HIP
     const bool nv4 = nvfp4_w4a8() || nvfp4_default();
 #else
@@ -519,6 +537,18 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
                 throw std::runtime_error("strata-poly prompt product: cublasSetWorkspace failed");
         }
 #endif
+        // STRATA_POLY_BLAS_F32=1 (opt-in): the same halves multiplied in single precision without the tensor-core
+        // kernels (CUBLAS_COMPUTE_32F_PEDANTIC).  A card without tensor cores (GTX 16, sm_75) runs cuBLAS's half
+        // kernels at 0.6 TFLOPS and the single-precision ones at 3-5 (GTX 1660 Ti, 8192 x 2048 x 2048).
+        static const auto compute = [] {
+            const char* v = std::getenv("STRATA_POLY_BLAS_F32");
+#if defined(STRATA_MMQ_OWN_HIP)
+            (void) v;
+            return CUBLAS_COMPUTE_32F;
+#else
+            return v && v[0] == '1' ? CUBLAS_COMPUTE_32F_PEDANTIC : CUBLAS_COMPUTE_32F;
+#endif
+        }();
         const int64_t values = w_rows * w_cols;
         grow(c.dq, c.dq_halves, c.own_dq, (size_t) values, s, "memory for a matrix's halves");
         const __half* x = (const __half*) xq;
@@ -529,7 +559,7 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
             kernels::iq_dequant_f16(ggml_type, (const char*) w + (size_t) e * stride, values, (uint16_t*) c.dq, stream);
             if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) w_rows, (int) r, (int) w_cols, &one, c.dq, CUDA_R_16F,
                              (int) w_cols, x + r0 * w_cols, CUDA_R_16F, (int) w_cols, &zero, y + r0 * ldy, CUDA_R_32F,
-                             (int) ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+                             (int) ldy, compute, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
                 throw std::runtime_error("strata-poly prompt product: the BLAS product failed for tensor type " +
                                          std::to_string(ggml_type));
         }
