@@ -193,6 +193,16 @@ the prompt, so a model that thought of two numbers and said one makes the other 
 answers it wrote, so an app that sends an answer back without it (Open WebUI, for example) still gets it, as long as
 the answer's text comes back unchanged.
 
+### Why does a short follow-up read thousands of tokens again?
+
+The engine keeps the whole last answer in its cache, but a template that leaves the earlier thinking out (Qwen3.6,
+Ornith and Tiel Coder, with thinking on or off) writes that answer differently in the next prompt. The engine cannot
+take the thinking back out of its state, so it reads the answer again from the start, and the log's
+`prompt N tokens = X reused + Y read` line shows a large Y. `"preserve_thinking": true` (above) keeps the prompt the
+same, and the follow-up reads only its new message. `"keep_reply_tokens": true` in `strata-<model>.json` also keeps
+the model's own tokens where the prompt spells the answer's text in other tokens, and writes a log line where a
+follow-up still leaves the answer early ([details](DETAILS.md#config-keys)).
+
 ### Can several people use one server at once?
 
 Yes. By default the server answers one request at a time and the others wait their turn. With `"parallel": N` in

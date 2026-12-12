@@ -390,6 +390,7 @@ from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
+from serve import reply_tokens  # noqa: E402
 from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
@@ -6597,6 +6598,8 @@ class Service:
         self.drop_oldest = False                      # #17 (opt-in): a conversation too long loses its oldest turns
         self.truncate_middle = False                  # opt-in: keep a prompt's beginning and ending when it will not fit
         self.preserve_thinking = False                # #25 (opt-in): earlier turns keep their thinking in the prompt
+        self.keep_reply_tokens = False                # opt-in: a follow-up keeps the model's own reply tokens (serve/reply_tokens.py)
+        self._reply_tokens = None
         self.reasoning_memory: collections.OrderedDict[str, str] = collections.OrderedDict()   # remember_reasoning()
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -9556,6 +9559,41 @@ class Service:
             if ka is not None:
                 ka.release()
 
+    def reply_tokens(self):
+        """With "keep_reply_tokens": the last generations of this model (serve/reply_tokens.py); None without it.
+        A switch to another model brings another tokenizer, whose ids the kept ones are not."""
+        if not self.keep_reply_tokens:
+            return None
+        rt = self._reply_tokens
+        if rt is None or rt.tok is not self.tok:
+            rt = self._reply_tokens = reply_tokens.ReplyTokens(self.tok)
+        return rt
+
+    def _generate_keeping(self, rt, prompt, max_new, sampling, cancel):
+        """engine.generate() with the prompt in the tokens the engine already holds where they spell the same text,
+        and the tokens it writes kept for the next prompt.  Nothing here may fail a request: on an error the prompt
+        goes as it is and nothing is kept."""
+        try:
+            sent = rt.splice(prompt)
+        except Exception as e:  # noqa: BLE001
+            print(f"[strata] keep_reply_tokens: {type(e).__name__}: {e}; the prompt is sent as it is", flush=True)
+            sent = prompt
+        inner = self.engine.generate(sent, max_new, sampling, cancel)
+        out: list[int] = []
+        try:
+            for item in inner:
+                if isinstance(item, tuple):
+                    out.extend(item)
+                elif isinstance(item, int) and not isinstance(item, bool):
+                    out.append(item)
+                yield item
+        finally:
+            inner.close()
+            try:
+                rt.record(sent, out)
+            except Exception:  # noqa: BLE001
+                pass
+
     def remember_reasoning(self, text: str, reasoning: str):
         """#25: an answer's thinking, by its text, for a client that sends the answer back without it (the chat page,
         Open WebUI and VS Code's Copilot do): restore_reasoning() puts it back.  The last 512 answers with text."""
@@ -9868,8 +9906,10 @@ class Service:
                         sse_fast = getattr(cancel, "_strata_sse_fast", None)
                         if sse_fast is not None:
                             cancel._strata_yield_batches = True
+                        keeping = None if emb else self.reply_tokens()
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
+                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel) if keeping is None \
+                            else self._generate_keeping(keeping, prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         script_unlocked = False                 # auto script_filter unlocked a script mid-reply (#1967)
@@ -13279,6 +13319,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
         "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
         "preserve_thinking": cfg.get("preserve_thinking") is True,           # #25: opt-in, off by default
+        "keep_reply_tokens": cfg.get("keep_reply_tokens") is True,           # opt-in, off by default (serve/reply_tokens.py)
         "config_effort": effort,
         "codex_thread_titles": cfg.get("codex_thread_titles") is True,       # #923: opt-in, off by default
         "codex_compaction_cache": cfg.get("codex_compaction_cache") is True,  # #924: opt-in, off by default
