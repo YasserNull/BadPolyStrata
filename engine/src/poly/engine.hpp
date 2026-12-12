@@ -2514,6 +2514,7 @@ protected:
     size_t pre_alloc_dmtp_bytes_ = 0;     ///< VRAM already allocated for DMTP before fill_expert_cache()
     size_t pre_alloc_screen_bytes_ = 0;   ///< VRAM already allocated for DraftHeadScreen before fill_expert_cache()
     bool async_swap_ = true;              ///< STRATA_POLY_ASYNC_SWAP (default ON: single-scan + overlapped ranker)
+    bool swap_nowait_ = false;            ///< STRATA_POLY_SWAP_NOWAIT (default off): decode skips settle_swaps()' wait
     struct SwapPair {
         int in_il = -1, in_e = 0, out_il = -1, out_e = 0;
         float gain = 0.f;

@@ -8415,6 +8415,12 @@ void Engine::load(const Options& o) {
         const char* v = std::getenv("STRATA_POLY_ASYNC_SWAP");
         async_swap_ = !(v && v[0] == '0');
     }
+    // STRATA_POLY_SWAP_NOWAIT=1 (default off): a decode call claims the swaps that have landed and starts, where
+    // settle_swaps() waits for every one still on its way.  See run().
+    {
+        const char* v = std::getenv("STRATA_POLY_SWAP_NOWAIT");
+        swap_nowait_ = v && v[0] == '1';
+    }
     // STRATA_POLY_POST_CACHE_BUDGET + STRATA_POLY_EXTRA_VRAM_MIB: post-load VRAM audit before sizing expert cache.
     {
         const char* v = std::getenv("STRATA_POLY_POST_CACHE_BUDGET");
@@ -17536,8 +17542,19 @@ void Engine::run(const int32_t* tokens, int n) {
     // card_far_ call that routes to it goes to the host.
     lock_settle();
     if (n_swap_ > 0) {
-        settle_swaps();
-        follow(n < moe_stage_min_rows() ? n : 0);
+        // STRATA_POLY_SWAP_NOWAIT=1: a decode call (fewer rows than a prompt batch stages) does not wait for the
+        // previous token's uploads.  follow() claims the ones whose event has fired and leaves the rest in
+        // flight; an expert on its way already gave up its old slot when it was asked for (dispatch_pair()), so
+        // until it lands its layer reads it on the CPU, as it did while the previous token ran.  Each kernel's
+        // bits are the same; which experts a token finds in VRAM now depends on upload timing, so a greedy
+        // answer can differ from run to run.  Prompt batches and STRATA_FREEZE_EXPERTS still settle.
+        if (swap_nowait_ && n < moe_stage_min_rows() && !freeze_experts_) {
+            finish_async_loan_return(false);
+            follow(n);
+        } else {
+            settle_swaps();
+            follow(n < moe_stage_min_rows() ? n : 0);
+        }
     }
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
