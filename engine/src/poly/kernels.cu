@@ -27,8 +27,10 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace strata::poly {
 namespace {
@@ -4072,7 +4074,10 @@ __global__ void attn_add_kernel(float* __restrict__ y, const float* __restrict__
     if (i < n) y[i] += x[i];
 }
 
-// The device buffers of the int8 scores, grown as needed (synchronizes then)
+// The device buffers of the int8 scores, grown as needed.  Each cuBLAS handle has its own (attend_batch's blas: an
+// engine's, which drives one stream from one thread at a time), so two engines' prompts never share or regrow each
+// other's buffers.  A regrow waits for the handle's stream only, and none happens while that stream is being captured
+// into a graph (the chunk then takes the cuBLAS path).  blas_destroy frees them.
 struct AttnI8Buf {
     void* xq = nullptr; size_t xq_n = 0;
     void* kq = nullptr; size_t kq_n = 0;
@@ -4080,11 +4085,14 @@ struct AttnI8Buf {
     void* vq = nullptr; size_t vq_n = 0;
     void* tmp = nullptr; size_t tmp_n = 0;
     int32_t* bounds = nullptr;
-    void* get(void*& p, size_t& have, size_t need) {
+    void* get(void*& p, size_t& have, size_t need, cudaStream_t s) {
         if (need > have) {   // twice as much as before at least: a few times a run
+            if (capturing(s)) return nullptr;
             const size_t want = std::max(need, have * 2);
-            cudaDeviceSynchronize();
-            if (p) cudaFree(p);
+            if (p) {
+                cudaStreamSynchronize(s);   // this stream's kernels may still read the old buffer
+                cudaFree(p);
+            }
             p = nullptr; have = 0;
             if (cudaMalloc(&p, want) != cudaSuccess) {
                 cudaGetLastError();
@@ -4096,16 +4104,47 @@ struct AttnI8Buf {
         }
         return p;
     }
+    static bool capturing(cudaStream_t s) {
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &st) != cudaSuccess) { cudaGetLastError(); return true; }
+        return st != cudaStreamCaptureStatusNone;
+    }
+    void release(cudaStream_t s) {
+        cudaStreamSynchronize(s);
+        for (void* p : {xq, kq, wq, vq, tmp, (void*) bounds})
+            if (p) cudaFree(p);
+        *this = AttnI8Buf{};
+    }
 };
-AttnI8Buf& attn_i8_buf() { static AttnI8Buf b; return b; }
+std::mutex& attn_i8_mu() { static std::mutex m; return m; }
+std::unordered_map<const void*, AttnI8Buf>& attn_i8_bufs() { static std::unordered_map<const void*, AttnI8Buf> m; return m; }
+// the handle's buffers (made empty on first use); an element of the map stays where it is when others are added
+AttnI8Buf& attn_i8_buf(const void* blas) {
+    std::lock_guard<std::mutex> lk(attn_i8_mu());
+    return attn_i8_bufs()[blas];
+}
+// blas_destroy: the handle's buffers freed, after its stream's last use of them
+void attn_i8_release(const void* blas, cudaStream_t s) {
+    AttnI8Buf b;
+    {
+        std::lock_guard<std::mutex> lk(attn_i8_mu());
+        auto it = attn_i8_bufs().find(blas);
+        if (it == attn_i8_bufs().end()) return;
+        b = it->second;
+        attn_i8_bufs().erase(it);
+    }
+    b.release(s);
+}
 
 // the grouped queries (qg: [groups][cols][dim] half) as int8 activations, once a chunk.  false: not taken.
 // max_keys: the most keys a block of them takes (the keys' buffer is made for them now, not grown block by block)
-bool attn_i8_queries(const half* qg, long long cols, int dim, int groups, float scale, int max_keys, cudaStream_t s) {
-    AttnI8Buf& B = attn_i8_buf();
+bool attn_i8_queries(const void* blas, const half* qg, long long cols, int dim, int groups, float scale, int max_keys,
+                     cudaStream_t s) {
+    if (AttnI8Buf::capturing(s)) return false;   // a graph would keep pointers a later regrow frees
+    AttnI8Buf& B = attn_i8_buf(blas);
     const long long rows = cols * groups;
-    if (!B.get(B.xq, B.xq_n, (size_t) rows * dim * 5 / 4 + 256)) return false;
-    if (!B.get(B.kq, B.kq_n, (size_t) dim / 32 * 34 * (size_t) max_keys * groups + 256)) return false;
+    if (!B.get(B.xq, B.xq_n, (size_t) rows * dim * 5 / 4 + 256, s)) return false;
+    if (!B.get(B.kq, B.kq_n, (size_t) dim / 32 * 34 * (size_t) max_keys * groups + 256, s)) return false;
     if (!B.bounds && cudaMalloc((void**) &B.bounds, 64 * sizeof(int32_t)) != cudaSuccess) { B.bounds = nullptr; return false; }
     uint32_t* codes = (uint32_t*) B.xq;
     float* d = (float*) ((char*) B.xq + (size_t) rows * dim);
@@ -4116,10 +4155,11 @@ bool attn_i8_queries(const half* qg, long long cols, int dim, int groups, float 
 }
 
 // scores [groups][cols][m] floats = queries (attn_i8_queries) . keys (krow: m rows of width, a group's dim apart)
-bool attn_i8_scores(const half* krow, int width, int m, int dim, int groups, long long cols, float* score, cudaStream_t s) {
-    AttnI8Buf& B = attn_i8_buf();
+bool attn_i8_scores(const void* blas, const half* krow, int width, int m, int dim, int groups, long long cols, float* score,
+                    cudaStream_t s) {
+    AttnI8Buf& B = attn_i8_buf(blas);
     const size_t row_bytes = (size_t) dim / 32 * 34, mat = row_bytes * (size_t) m;
-    if (!B.xq || groups > 63 || !B.get(B.kq, B.kq_n, mat * groups + 256)) return false;
+    if (!B.xq || groups > 63 || !B.get(B.kq, B.kq_n, mat * groups + 256, s)) return false;
     const long long blks = (long long) groups * m * (dim / 32);
     attn_k_q8_kernel<<<(unsigned) ((blks + 7) / 8), 256, 0, s>>>(krow, width, m, dim, groups, (uint8_t*) B.kq, B.bounds, (int) cols);
     return kernels::gemm_iq_i8_grouped(8, B.kq, mat, m, dim, B.xq, cols * groups, B.bounds, groups, (int) cols, nullptr, score,
@@ -4128,15 +4168,15 @@ bool attn_i8_scores(const half* krow, int width, int m, int dim, int groups, lon
 
 // STRATA_POLY_ATTN_I8=2: the values' products too.  og [groups][cols][dim] (+)= weights [groups][cols][m] . values (vrow:
 // m rows of width, a group's dim apart): the weights as int8 a block of 32 keys, the values' transpose as Q8_0
-bool attn_i8_values(const half* vrow, int width, int m, int dim, int groups, long long cols, const half* weight, float* og,
-                    bool accumulate, cudaStream_t s) {
-    AttnI8Buf& B = attn_i8_buf();
+bool attn_i8_values(const void* blas, const half* vrow, int width, int m, int dim, int groups, long long cols, const half* weight,
+                    float* og, bool accumulate, cudaStream_t s) {
+    AttnI8Buf& B = attn_i8_buf(blas);
     if (dim % 32 != 0 || !B.bounds) return false;
     const int mp = (m + 31) & ~31;
     const long long rows = cols * groups;
     const size_t row_bytes = (size_t) mp / 32 * 34, mat = row_bytes * (size_t) dim;
-    if (!B.get(B.wq, B.wq_n, (size_t) rows * mp * 5 / 4 + 256) || !B.get(B.vq, B.vq_n, mat * groups + 256)) return false;
-    if (accumulate && !B.get(B.tmp, B.tmp_n, (size_t) rows * dim * sizeof(float))) return false;
+    if (!B.get(B.wq, B.wq_n, (size_t) rows * mp * 5 / 4 + 256, s) || !B.get(B.vq, B.vq_n, mat * groups + 256, s)) return false;
+    if (accumulate && !B.get(B.tmp, B.tmp_n, (size_t) rows * dim * sizeof(float), s)) return false;
     attn_vt_q8_kernel<<<dim3(mp / 32, dim / 32, groups), 256, 0, s>>>(vrow, width, m, mp, dim, (uint8_t*) B.vq);
     uint32_t* codes = (uint32_t*) B.wq;
     float* d = (float*) ((char*) B.wq + (size_t) rows * mp);
@@ -4202,7 +4242,13 @@ void* blas_create(void* stream) {
 }
 
 void blas_destroy(void* blas) {
-    if (blas) cublasDestroy((cublasHandle_t) blas);
+    if (!blas) return;
+#if !defined(STRATA_USE_HIP)
+    cudaStream_t s = nullptr;
+    if (cublasGetStream((cublasHandle_t) blas, &s) != CUBLAS_STATUS_SUCCESS) s = nullptr;
+    attn_i8_release(blas, s);   // STRATA_POLY_ATTN_I8's buffers, if this handle's prompts made any
+#endif
+    cublasDestroy((cublasHandle_t) blas);
 }
 
 void blas_set_workspace(void* blas, void* ws, size_t bytes) {
@@ -6187,7 +6233,7 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
 #if !defined(STRATA_USE_HIP)
         // STRATA_POLY_ATTN_I8: the chunk's queries as int8 once, for every block of keys (the half path only)
         const bool i8q = attn_i8_on() && !own && !f32 && !bias && dim % 32 == 0 && kernels::gemm_iq_i8_takes(8, dim) &&
-                         attn_i8_queries(qg, cols, dim, kv_heads, scale,
+                         attn_i8_queries(blas, qg, cols, dim, kv_heads, scale,
                                          std::min(block, n_keys), cs(stream));
 #endif
         for (int k0 = 0, m = 0; k0 < n_keys; k0 += m) {
@@ -6255,7 +6301,7 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             const half* vrow = vq ? (const half*) vwork : (const half*) vcache + size_t(row) * width;
 #if !defined(STRATA_USE_HIP)
             bool i8s = false;   // the scores on the int8 kernel (and so its row bounds written for the values')
-            if (i8q && (i8s = attn_i8_scores(krow, width, m, dim, kv_heads, cols, score, cs(stream)))) {
+            if (i8q && (i8s = attn_i8_scores(blas, krow, width, m, dim, kv_heads, cols, score, cs(stream)))) {
             } else
 #endif
             // A product a group: its heads' queries of every token of the chunk against the group's keys.  cuBLAS
@@ -6272,7 +6318,7 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             if (k0 > 0)
                 attn_scale_kernel<<<dim3(grid(dim, 256), c * n_head), 256, 0, cs(stream)>>>(og, shrink, dim, false);
 #if !defined(STRATA_USE_HIP)
-            if (i8s && attn_i8_level() >= 2 && attn_i8_values(vrow, width, m, dim, kv_heads, cols, weight, og, k0 > 0, cs(stream))) {
+            if (i8s && attn_i8_level() >= 2 && attn_i8_values(blas, vrow, width, m, dim, kv_heads, cols, weight, og, k0 > 0, cs(stream))) {
             } else
 #endif
             blas_ck(cublasGemmStridedBatchedEx(h, CUBLAS_OP_N, CUBLAS_OP_N, dim, (int) cols, m, &one,
