@@ -6172,18 +6172,9 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     // HIP: the scan two columns a warp, 8 a block (gdn_state_multi_kernel: the same bits).  STRATA_GDN_PAIR=0: as before.
     static const bool pairs = [] { const char* v = std::getenv("STRATA_GDN_PAIR"); return !(v && v[0] == '0'); }();
 #else
-    // CUDA (local): STRATA_GDN_COLS=2 or 4 runs gdn_state_multi_kernel with that many columns a warp (the same bits)
+    // CUDA (local): STRATA_GDN_COLS=2 runs gdn_state_multi_kernel, two columns a warp (the same bits)
     static const int cols = [] { const char* v = std::getenv("STRATA_GDN_COLS"); return v ? std::atoi(v) : 1; }();
     const bool pairs = cols == 2;
-    if (cols == 4 && dim / WARP == 4 && dim % 32 == 0) {
-        gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row_n, norm_eps);
-        gdn_gates_kernel<<<grid(gates, 256), 256, 0, cs(stream)>>>(alpha, beta, dt, a, n_head, gates);
-        gdn_state_multi_kernel<4, 4><<<n_head * (dim / 32), 8 * WARP, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head,
-                                                                                      k_heads, rows, snap, stride,
-                                                                                      snap ? snaps : 0u);
-        gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
-        return;
-    }
 #endif
     gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row_n, norm_eps);
     gdn_gates_kernel<<<grid(gates, 256), 256, 0, cs(stream)>>>(alpha, beta, dt, a, n_head, gates);
