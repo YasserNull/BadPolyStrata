@@ -66,3 +66,39 @@ fp32. So on these cards:
   does not drop from about 88% to 80%.
 - Lower `--vram-reserve-mib` from 512 to 256 to fit about 9% more experts (some risk when the desktop needs VRAM).
 - A CPU expert format that is cheaper to unpack, without growing the experts in RAM.
+
+## Round 2 notes (13 Dec 2026)
+
+- **Writing speed has a ceiling near 90–95 tok/s on this card.** The card's own work for one token (dense layers,
+  output layer, attention) is about 10–11 ms, and those reads already run at about 250 of 288 GB/s. More than that
+  needs several tokens per step, and MTP lost (see the benchmarks).
+- **Long chats write slower** because attention reads the whole context for every token. Speeding up decode
+  attention is the biggest gain left for writing.
+- **More experts in VRAM help little now.** The CPU experts cost about 1 ms a token at 4K, so 77 more experts
+  (`--kv q8_0`) or about 260 more (`--vram-reserve-mib 256`) give a percent or two at most.
+- **8-bit is not faster everywhere.** Writing is limited by reading memory, so 2–6-bit weights and a 4-bit KV cache
+  are faster than 8-bit. 8-bit helps where the card calculates a lot: the prompt kernels and `STRATA_POLY_ATTN_I8=1`
+  already use it.
+- **Prompt speed toward 900–1000 tok/s** needs kernel work: unpack dense weights once per batch (bit-exact, about +8%),
+  integer sums per 256-weight block (about +10%, tiny numeric change), and fused int8 attention (about +10% at 16K).
+  Raising the power limit (`sudo nvidia-smi -pl 132`, resets on reboot) may add 3–5%.
+- **The prompt cache drops checkpoints smartly already.** When it is full, it drops the one closest to its
+  neighbours, so the kept ones thin out toward the start of the chat. The newest one and the start of the last turn
+  stay. The `--prompt-cache-spread` flag in DETAILS.md does not exist in `strata-poly`.
+- **Checkpoint RAM:** about 150 MB each in f32. `--checkpoint-dtype bf16` halves that, but a resume from an older
+  checkpoint is then slightly lossy. A resume from the end of the last reply is not affected.
+
+### Server settings that worked for long agent sessions
+
+In `strata-<model>.json`:
+
+```json
+"keep_reply_tokens": true,
+"preserve_thinking": true,
+"args": [..., "--prompt-batch", "4096", "--prompt-cache", "16",
+        "--reply-checkpoint-every", "1024", "--checkpoint-dtype", "bf16"]
+```
+
+Tested with `--prompt-cache 10` and f32 checkpoints. The step to 16 bf16 checkpoints is not tested yet.
+`--prompt-batch 4096` needs more VRAM than 1024. `--prompt-batch 8192` did not start. 16 bf16 checkpoints take about
+1.2 GB of RAM, and the PC had about 2.5 GB free with the model running.

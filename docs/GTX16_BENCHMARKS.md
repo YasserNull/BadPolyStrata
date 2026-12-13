@@ -116,3 +116,84 @@ From nsys with `--cuda-graph-trace=node` (needed, since decode runs in CUDA grap
 
 At 70 tok/s a token has 14.3 ms. The card's own work is about 10–11 ms, so the CPU experts decide whether a run
 reaches 70: the fastest run (83 tok/s) had 2.8 ms of CPU experts, the slow ones 6–8 ms.
+
+## Round 2 (dev branch, 13 Dec 2026)
+
+Same PC. Bench runs use a frozen copy of the expert profile (the engine rewrites the profile on exit, so runs that
+share one file drift). Engine runs are not deterministic: a speed given as a range is from repeated runs.
+
+### Writing speed
+
+`--follow` on real text (free greedy writing from a short prompt falls into loops, and then the lookup guesses look
+far better than they are).
+
+| Case | tok/s |
+| --- | --- |
+| Short prompt, free writing | 52–63 |
+| After a 4,000-token prompt (`--follow`) | 40–52 |
+| After a 16,000-token prompt | 23–30 |
+| `STRATA_POLY_SWAP_NOWAIT=1`, 4K follow, two runs | 46.6 / 44.2 against 47.4 / 39.5 off (noise) |
+| `--kv q8_0` instead of `q4_0` | 44.7, 3,363 experts in VRAM (+77), hits 91.4% (noise) |
+| MTP draft (`--draft-model mtp-Q4_K_M.gguf`), free | 48 against 63 without |
+| MTP draft, `--follow` | 33.5 against 39.4 without |
+
+MTP loses here: checking the drafts pulls in experts that are not in VRAM.
+
+### Prompt speed
+
+| Case | tok/s |
+| --- | --- |
+| 16K, `--prompt-batch 1024` (default) | 581–640 |
+| 16K, `--prompt-batch 2048` | 609 |
+| 16K, `--prompt-batch 4096` | 549–703 (one engine run each) |
+| 13,905 tokens, `--prompt-batch 4096`, through the server | 686 |
+| 16K, `STRATA_POLY_ATTN_I8=0` → `1` | 574 → 638 (+11%) |
+| 16K, `--prompt-batch 8192` | fails to start (likely VRAM) |
+| 4K, repeated runs | 411–680 |
+
+The card runs at its 120 W limit (1845–1890 MHz, 99% busy) all through a long prompt, so prompt speed is set by the
+kernels.
+
+### Where a 16K prompt's GPU time goes
+
+nsys, about 27 s of GPU work:
+
+| Part | s |
+| --- | --- |
+| Q5_K dense, int8 kernel | 5.55 |
+| IQ2_XS experts, int8 kernel | 5.2 |
+| Attention PV (fp32 sgemm) | 3.74 |
+| IQ3_XXS experts, int8 kernel | 2.5 |
+| GDN | 2.2 |
+| Attention scores (int8) | 1.8 |
+| Q6_K dense, int8 kernel | 1.76 |
+| Softmax | 0.84 |
+
+About 16 GB goes host to device, mostly hidden behind the kernels.
+
+### Int8 prompt kernel alone
+
+A bench program (`bench-local/kb/kb.cu`, not committed) times the DOT4 kernel on engine-sized cases:
+
+| Case | Time | TOPS |
+| --- | --- | --- |
+| Q5_K dense 8192×2048, 4,096 tokens | 17.3 ms | 7.9 |
+| Q6_K dense 2048×4096, 4,096 tokens | 8.2 ms | 8.4 |
+| IQ2_XS, 256 experts 1024×2048, 32K rows | 21.0 ms | 6.5 |
+| IQ3_XXS, 256 experts 2048×512, 32K rows | 10.4 ms | 6.6 |
+
+The card's dp4a peak is about 23 TOPS. Timing-only variants showed:
+- Unpacking the 2–6-bit weights into shared memory takes 31–44% of the kernel time.
+- The multiply alone runs at about 12.8 TOPS (55% of peak).
+- Float math per sub-block costs up to 28% more (on Q6_K).
+
+Tiles of 256 tokens (`NJ=16`) instead of 128 gave the same bits but ran slower: Q5_K 27.4 ms instead of 17.4, and
+Q6_K 11.2 instead of 8.3. They are not kept.
+
+### Prompt cache in a real agent session
+
+A coding-agent session of 14K–30K tokens with the old settings (6 checkpoints): most turns re-read 20–850 tokens,
+but some went back far, for example `25,262 tokens = 8,192 reused + 17,070 read` (35 s).
+
+With `--prompt-cache 10 --reply-checkpoint-every 1024`, `keep_reply_tokens` and `preserve_thinking`, over 13
+requests from 550 to 17,977 tokens, every follow-up re-read 13–185 tokens.
