@@ -1,0 +1,432 @@
+# GTX 16: 4K-context decode optimization log
+
+The goal: sustained writing speed after a 4K prompt, for Qwen3.6-35B-A3B UD-Q2_K_XL on a GTX 1660 Ti 6 GB, Ryzen 5 5500
+(6 cores / 12 threads), 16 GB DDR4, SATA SSD, CUDA 12.6, branch `dev`. Targets: 70 tok/s minimum, 80 primary, 100
+stretch.
+
+Measured results and estimates are kept apart. Each experiment says which.
+
+## Benchmark
+
+- **Command:** `bench-local/eng.sh` runs `strata-poly` with the user's Q2 settings:
+  - env: `ROUTE_TAIL_SKIP=0`, `IO_PREFETCH=0`, `BLAS_F32=1`, `GDN_COLS=2`, `ATTN_I8=1`, `LANE_SLOTS=1`, `EMBED_PIN=1`;
+  - args: `--kv q4_0 --kv-resident 0 --tail-skip 0 --no-draft`, 8 CPU threads (the default).
+- **Workload:** a 4,000-token prompt (`p4k.txt`, repository docs text), then 600 tokens with `--follow f600.txt`. Each
+  run is a fresh process, and the expert profile is a frozen copy reset before every run.
+- **Measure:** the engine's `generated 600 tokens X tok/s`, which is decode only: tokens after the first over decode
+  time.
+- **Noise:** the PC is used normally during the runs. A browser took about 2 cores during most of them, which the
+  per-thread scheduler numbers below show did not starve the engine.
+
+## Baseline (measured)
+
+4 runs of the unchanged `dev` build (`c85a0b9e5`):
+
+| Run | Decode tok/s | VRAM hits | CPU experts ms/token | Router wait ms/token |
+| --- | --- | --- | --- | --- |
+| 1 | 28.8 | 88.4% | 2.8 | 2.3 |
+| 2 | 40.2 | 88.6% | 1.5 | 2.3 |
+| 3 | 40.6 | 88.6% | 1.4 | 2.3 |
+| 4 | 50.4 | 88.4% | 0.8 | 2.3 |
+
+The VRAM hit rate is the same in every run, but the CPU expert time varies 3.5 times. That pointed away from the
+expert cache and toward the CPU side.
+
+## Where a token's time goes (measured, nsys, one baseline run at 34.7 tok/s)
+
+- **Per token:** 28.7 ms of wall time; the card is busy for 14–15 ms of it (50% with whole-graph tracing).
+- **Launches:** decode runs about 123 small CUDA graphs plus about 324 loose kernels per token, not one graph.
+- **Idle gaps:** 13.6 ms per token, and 11.6 ms of that sits in gaps longer than 0.5 ms. Gaps of 3 ms or more add up to
+  6.3 s of the 16 s decode (40%).
+- **During those gaps:**
+  - All 8 CPU expert workers sleep on futexes.
+  - The main thread is on the CPU and in no traced system call.
+  - No thread waits for a CPU (`/proc/<tid>/schedstat` run-queue wait: 0.00–0.02 s per thread over the run). So the
+    browser was not the cause.
+
+## E1: CPU experts read from the SSD (measured, fixed)
+
+### Finding
+
+- **The stall site:** a diagnostic slow log (`STRATA_POLY_SLOWLOG=MS`, below) showed that the long gaps are single
+  `cpu_experts()` calls taking 20–150 ms, often for one expert. A normal call takes 0.05–0.5 ms.
+- **The cause:** each thread had about 200 major page faults during the run. **18% of the CPU expert uses (3,421 of
+  18,645) read their weights from the memory-mapped model file**, not from the pinned RAM copy. `build_mirror()` drops
+  the file's expert pages after copying them, so each such read went to the SATA SSD.
+- **Two holes let experts go without a RAM copy:**
+  1. **Spare slots per size class.** The pinned copy keeps spare slots per slot size ("trade class"), sized
+     `1 + kSwapTrades × (class's share of VRAM experts)`. A class's spares last only while it has as many experts in
+     VRAM as at load (each expert that leaves takes a spare, each that arrives gives one back). This model has three
+     classes:
+
+     | Class | Slot | Experts in RAM | Spares |
+     | --- | --- | --- | --- |
+     | 0 (most layers) | 1.02 MB | 6,877 | 59 |
+     | 1 (layer 1, IQ3_XXS gate/up + IQ4_XS down) | 1.38 MB | 214 | **1** |
+     | 2 (layers 34, 38, 39, IQ4_XS down) | 1.17 MB | 550 | **5** |
+
+     Classes 1 and 2 ran dry within the first answer. After that, every one of their experts that left VRAM was read
+     from the SSD by the CPU. The slow calls were in exactly these layers.
+  2. **The swap in flight.** A trade (`dispatch_pair()`) takes the outgoing expert's VRAM slot at once. Its RAM copy
+     only appears when the upload lands, a few ms later, so a CPU call in between read it from the file. The engine
+     already copies it back at once when a second card holds experts (`card_far_`), but not on one card.
+
+### Change
+
+Both are opt-in for the A/B:
+
+- **`STRATA_POLY_MIRROR_SPARES_MIB=N`** gives up to N MiB more spare slots at load, covering whole classes, the class
+  with the fewest VRAM experts first. With 512 it covers class 1 (43 spares) and class 2 (233 spares), about 310 MB
+  more pinned RAM. Class 0 does not fit and keeps its 59.
+- **`STRATA_POLY_TRADE_KEEP_NOW=1`** takes the `card_far_` branch on one card. The outgoing expert is copied
+  from VRAM into its spare on the main stream at once, and the mirror points at it right away. Every CPU call waits for
+  a router event queued after that copy, so the CPU reads it complete.
+- **`STRATA_POLY_SLOWLOG=MS`** (diagnostic) logs `moe()` and `cpu_experts()` calls longer than MS ms with their parts.
+  It also logs how many CPU expert uses read from the file, the classes at load, and the first time a class has no
+  spare.
+
+The weights a CPU expert reads are the same bytes either way: the copy comes from VRAM, which came from the file. So
+the results do not change, only where they are read from.
+
+### Result (single runs, with the slow log on)
+
+| | File reads / CPU expert uses | Calls over 20 ms | CPU experts ms/token | Decode tok/s |
+| --- | --- | --- | --- | --- |
+| Baseline | 3,421 / 18,645 | 55 | 1.4 | 40.6 |
+| Spares only (512 MiB) | 32 / 17,466 | 18 | 0.5 | 49.2 |
+| Spares + keep-now | **0 / 17,712** | 1 (layer 0, once) | 0.3 | 51.7 |
+
+The A/B with 5 alternating pairs is below.
+
+### A/B (measured, 4 alternating pairs; the fifth was stopped)
+
+A = `dev` as it was, B = `STRATA_POLY_MIRROR_SPARES_MIB=512 STRATA_POLY_TRADE_KEEP_NOW=1`, same build, slow log off.
+
+| Pair | A tok/s | B tok/s | A CPU experts ms/token | B CPU experts ms/token |
+| --- | --- | --- | --- | --- |
+| 1 | 37.8 | 54.1 | 1.4 | 0.3 |
+| 2 | 37.8 | 53.9 | 1.3 | 0.3 |
+| 3 | 38.9 | 54.2 | 1.2 | 0.3 |
+| 4 | 36.2 | 62.5 | 1.5 | 0.3 |
+
+- B was faster in all 4 pairs. Median A 37.8, median B 54.2 tok/s: **+43%**.
+- The VRAM hit rate is about the same (89.0–89.3% against 89.6–89.7%), so the gain is the SSD stalls gone, not more
+  experts in VRAM.
+
+Decision: **keep** (still opt-in; making it the default is the next step).
+
+## Load time: the SSD reads the old model file slowly (measured, fixed without code)
+
+- **Before:** load took 101–112 s. Reads ran at 100–150 MB/s for the whole load (`vmstat`). The VRAM experts (3.2 GB,
+  14 → 53 s) and the pinned copy of the rest (7.7 GB, 53 → 103 s) are both limited by the disk.
+- **The cause is the disk, not the access pattern.** Direct reads of the model file ran 117–357 MB/s depending on the
+  offset, with no difference between 256 KB and 4 MB blocks. A fresh 1.6 GB copy of a slow region read at 399 MB/s,
+  against 121 MB/s for the same bytes in the old file. The drive is a budget SATA SSD (`WALRAM`), and old data on such
+  drives reads slowly.
+- **Fix:** rewrite the file once (`cp`, `cmp`, then `mv`). The copy took 493 s and the check 230 s, on a disk 95% full.
+- **After:** direct reads at the 3 offsets measured before went 117 → 345 MB/s and 155 → 341 MB/s. The next load
+  took 35.0 s, **but that was with much of the file still in the page cache from the copy.**
+- **Correction, cold:** with the file's cache dropped first (`posix_fadvise(DONTNEED)`), the load takes **80.8 s**.
+  Read per GB of the file with direct I/O, after the rewrite: 337, 338, 123, 163, 223, 318, 182, 185, 255, 120, 151
+  MB/s. The file is in 104 extents, and 4 or 8 reads in flight give the same 118–126 MB/s in a slow GB. Parts of the
+  drive are slow whatever was written there. The rewrite helped some regions; it did not make the file fast.
+
+## Load: Linux read-ahead for the VRAM experts (measured, opt-in, small gain)
+
+- `read_ahead()`, which `fill_expert_cache()` calls on the next layer's experts while a layer goes to the card, did
+  nothing on Linux: the uploads paged the file in by faults. The VRAM step read 3.2 GB in 33 s cold (97 MB/s).
+- **`STRATA_POLY_READ_AHEAD=1`** gives Linux the Windows version's reads: 8 MiB `pread()`s on 2 threads.
+- Cold loads (file cache dropped), timestamps from launch:
+
+  | | Dense done | VRAM experts done | Ready | Pinned copy |
+  | --- | --- | --- | --- | --- |
+  | Off | 8.3 s | 41.1 s | 80.8 s | 39.8 s |
+  | On, run 1 | 8.2 s | 50.4 s | 73.9 s | 23.3 s |
+  | On, run 2 | 8.2 s | 50.2 s | 73.7 s | 23.2 s |
+
+- The spans merge across gaps of 1 MiB or less, and the experts are about 1 MB each, so the read-ahead reads nearly
+  every layer whole. The VRAM step then reads the whole file (`vmstat`: 12.4 GB read during the load, at 120–290
+  MB/s). The pinned copy finds most of it in the page cache. The net gain is about 7 s (9%).
+- **Floor:** the file is 11.3 GB, and this drive reads it at about 200 MB/s on average, so a cold load cannot go
+  much under 55–60 s from this disk, whatever the engine does.
+
+## E2: swap stalls (measured, no code: run without swap)
+
+- **Finding:** with the E1 fix on, nsys (graph trace) gave 20.9 ms a token: the card busy 15.0 ms (71.8%), and 4.0
+  ms a token in gaps of 3 ms or more. In the longest gaps (130–740 ms) no thread made a CUDA call, and the main
+  thread was in no traced system call. `vmstat` during a run: swap-out up to 26 MB/s while the pinned copy was made,
+  swap-in up to 8 MB/s during decode. With 16 GB of RAM, about 8 GB pinned and a desktop, Linux swaps out parts of
+  the engine's other memory, and the main thread waits on them.
+- **Change:** run the engine in a scope with no swap: `systemd-run --user --scope -p MemorySwapMax=0 …`. Linux then
+  reclaims other memory first. No engine change.
+- **A/B** (4 alternating pairs, both with E1 on, B without swap):
+
+  | Pair | A tok/s | B tok/s |
+  | --- | --- | --- |
+  | 1 | 63.2 | 63.2 |
+  | 2 | 58.5 | 63.0 |
+  | 3 | 62.8 | 63.2 |
+  | 4 | 62.9 | 63.0 |
+
+  B was equal or faster in every pair and had no slow run. The median gain is small (62.8 → 63.1); the point is a
+  steady speed. Decision: **keep** (in the run script).
+- Both sides ran near 63 tok/s here, against 54 in E1's A/B, likely with less else running on the PC. At 63 tok/s a
+  token is 15.9 ms, and the card is busy about 15 ms of it: **the GPU is the limit now.**
+
+## Where the GPU time goes now (measured)
+
+- Kernel shares per token (nsys node trace, baseline run): dense Q5_K 23.7%, staged experts 13.4%, dense Q6_K 10.7%,
+  output head Q4_K 9.4%, `gemv_pair` 7.7%, VRAM experts IQ3 7.6%, attention values 3.6%, GDN state 2.8%.
+- Expert copies to the card: 3.0 ms a token (36 copies), the guesses uploaded ahead and the swaps.
+- **The card's read bandwidth**, measured with a plain read kernel: 258–269 GB/s (spec 288). The dense matrix-vector
+  kernels reach 175–199 GB/s at one token, about 72% of it. That headroom is the main way left to 70 tok/s.
+
+## E3: existing switches screened (measured)
+
+2 alternating pairs each, both sides with E1 and without swap.
+
+| Switch | A tok/s | B tok/s | Result |
+| --- | --- | --- | --- |
+| `STRATA_POLY_CARD_FAR=1` (the card copies every missing expert) | 61.6, 54.5 | 50.2, 50.7 | **Rejected.** VRAM hits 100% but the copies cost more than the CPU's work |
+| `STRATA_POLY_AHEAD=0` (no guessed uploads) | 62.1, (45.0) | 62.1, 64.1 | Unclear: the 45.0 run overlapped an engine build. More pairs below |
+
+## E4: 4 rows a block for the output head (measured, opt-in)
+
+- **`STRATA_POLY_MMVQ_ROWS4=1`** runs Q4_K, Q5_K and Q6_K matrices of 65536 rows or more (the 248,320-row output
+  head) with the kernel's existing 4-rows-a-block variant. Each row's sum is made in the same order, so the results
+  are the same bits. It can be changed live (`/v1/env`).
+- **Kernel test** (random weights, real launchers, 200 runs each): all 16 shapes bit-identical with the switch off
+  and on.
+
+  | Shape | Off | On |
+  | --- | --- | --- |
+  | Q4_K 248320 × 2048 (head) | 1570 µs (182 GB/s) | **1245 µs (230 GB/s)** |
+  | Q5_K 8192 × 2048 | 59.8 µs | 58.6 µs |
+  | Q6_K 2048 × 4096 | 35.8 µs | 45.6 µs (slower) |
+  | Q4_K 2048 × 2048 | 16.1 µs | 18.3 µs (slower) |
+
+  So the switch only applies to tall matrices. The expected gain is 0.33 ms a token, about 2%.
+
+### E4 A/B (measured, 4 alternating pairs, both sides with E1 and no swap)
+
+| Pair | A tok/s | B (`MMVQ_ROWS4=1`) tok/s |
+| --- | --- | --- |
+| 1 | 63.1 | 63.2 |
+| 2 | 62.4 | 58.8 |
+| 3 | 62.4 | 63.0 |
+| 4 | 54.1 | 62.9 |
+
+B won 3 of 4; median 62.4 → 63.0 (+1%), inside the noise of single slow runs on either side. The kernel test's
+0.33 ms a token (2%) is the better number. Decision: **keep, opt-in** (bit-identical, so safe).
+
+## E3 continued: `STRATA_POLY_AHEAD=0` (measured, 2 more pairs)
+
+| Pair | A tok/s | B tok/s | B VRAM hits |
+| --- | --- | --- | --- |
+| 1 (earlier) | 62.1 | 62.1 | 80.0% |
+| 2 (earlier, A overlapped a build) | (45.0) | 64.1 | 80.1% |
+| 3 | 62.4 | 63.6 | 80.0% |
+| 4 | 62.6 | 63.7 | 80.0% |
+
+B equal or faster in every clean pair, about +1.5%. Without the guessed uploads the VRAM hit rate falls from 89.7% to
+80% and the CPU experts go from 0.3 to 0.5 ms a token, but the router wait falls 2.4 → 2.2 ms and the copies leave
+the card's stream. Decision: **keep** for this PC (a setting, no code).
+
+## E5: dense kernels through shared memory (measured, rejected, reverted)
+
+- **Idea:** load a block's rows into shared memory with 16-byte coalesced loads (all in flight at once), then run the
+  one-row kernel's own dot products and reduction on the copy. Same bits, fewer and wider memory requests.
+- **Test:** the same kernel test, 1, 2, 4 or 8 rows a block. All bit-identical, but **slower in every shape**:
+  for example Q5_K 8192 × 2048 193 → 157–178 GB/s, Q6_K 2048 × 4096 190 → 131–191 GB/s. Reverted.
+- **What it showed:**
+  - The memory requests are not the limit; the extra pass through shared memory and the barrier cost more.
+  - The unchanged kernels measured faster in this run than in E4's test (Q5_K 8192 × 2048: 59.9 µs, 193 GB/s;
+    Q5_K 2048 × 4096: 233 GB/s; Q4_K head 1375 µs). The card's clocks vary between runs, so the dense kernels run at
+    about 75–85% of the 258–269 GB/s read peak, not 72%.
+  - So a full rewrite would likely save 0.5–0.8 ms a token, not the 1.5–2 ms first estimated (an estimate).
+
+## E6: expert kernel switches again, now that the card is the limit (measured)
+
+2 alternating pairs each. A = best config (E1, `AHEAD=0`, `ROWS4`), no swap.
+
+| B adds | A tok/s | B tok/s | Result |
+| --- | --- | --- | --- |
+| `STRATA_IQ_SLOT_ILP=8` | 56.4, 56.7 | 58.3, 58.4 | **+3%, keep.** Before E1 it did not show; the stalls hid it |
+| `STRATA_POLY_BELL35=1` | 56.7, 56.0 | 54.5, 54.4 | **−3%, rejected.** Router wait 2.7 → 1.2 ms, but slower |
+| both | 64.6, 64.5 | 62.2, 62.1 | **Rejected** (BELL35 costs more than ILP gains) |
+
+The A runs moved from 56 to 64 tok/s within the same hour, so the card's speed varies a lot between runs (clocks
+under the 120 W limit, likely). Only same-pair comparisons are fair here.
+
+## E7: speculative decoding with the MTP draft, after the SSD fix (measured, 1 pair each, rejected)
+
+Both sides with the best config (E1, `AHEAD=0`, `ROWS4`, `IQ_SLOT_ILP=8`), no swap.
+
+| Case | No draft model | `--draft-model mtp-Q4_K_M.gguf` |
+| --- | --- | --- |
+| 4K prompt + 600 tokens `--follow` | **65.8** tok/s | 58.3 tok/s (148 of 277 guesses right) |
+| 4K prompt + 600 tokens free writing | **70.4** tok/s (lookup: 282 of 349 right) | 68.4 tok/s (346 of 505 right) |
+
+- MTP still loses, now by 3–11% instead of 24% (round 2, before E1). Checking a guess still brings in experts the
+  card lacks, and only about half the guesses are right on this text.
+- **Free writing reached 70.4 tok/s, but the text repeats:** only 68% of its 8-token runs are unique (80% with MTP).
+  The built-in lookup guesses gain from the repeats, so 70.4 is above what real answers would get. `--follow` (65.8)
+  is the fair number.
+
+## E8: guesses that use only VRAM experts (measured, rejected, reverted)
+
+- **Idea:** check guesses (MTP) at the cost of card work only. In a check window, the first guess row that needs an
+  expert outside VRAM is cut, with the rows after it, and no logits are taken from them. The rows before the cut are
+  computed in full, so the answer does not change.
+- **Result** (1 pair, `--follow`, best config): no draft 65.2 tok/s; MTP with the cut 58.2 tok/s, **0 of 130
+  guesses kept**.
+- **Why:** a guess row needs 8 experts in each of 40 layers, 320 in all. At 80% of them in VRAM, the chance that all
+  320 are on the card is 0.8^320, practically zero. The cut lands on the first guess almost every time. Exact
+  checking needs every expert of the row, so this cannot work at this hit rate. Reverted.
+
+## Prompt reading (prefill) at 4K (measured)
+
+- **Speed:** 4,000-token prompt, best config, no swap:
+
+  | Batch | tok/s |
+  | --- | --- |
+  | 1024 | 738, 731 |
+  | 2048 | 738 |
+  | 4096 | 719, 718, 741, 769 |
+
+- **Two slow runs (250 and 329 tok/s), both at batch 4096,** had a tool running beside them: `nvidia-smi dmon`
+  polling, or nsys. The time went to about 40 gaps of 280–370 ms, one a layer, before the experts' upload, with no
+  CUDA call from any thread. With the file cache dropped, and in two plain repeats, batch 4096 was not slow. Not a
+  problem of normal use.
+- **Where the time goes** (nsys, batch 1024, 731 tok/s): 5.47 s for the prompt; kernels 4.73 s; card busy 88%.
+  - `i8m_kernel` (the int8 dp4a matrix product, experts and dense): 3.47 s, 73%.
+  - GDN state 0.44 s.
+  - fp16/fp32 GEMMs 0.38 s.
+  - H2D copies 8.7 GB in 0.71 s, mostly overlapped.
+- **Floor:** with the card 100% busy, these kernels allow about 850 tok/s. 1,000 tok/s needs `i8m_kernel` about 30%
+  faster. By the work (about 24 T int8 operations for 4,000 tokens) it runs near 7 TOPS, against about 18 TOPS of dp4a
+  on this card, so the room exists, but it is kernel work. Profiler counters (`ncu`) need root here
+  (`RmProfilingAdminOnly: 1`), so the limiter cannot be measured directly.
+
+## E9: a drafter on the CPU that learns from the chat's expert routing (measured offline, rejected)
+
+- **Idea (the user's):** no draft model. A drafter on the CPU, which the busy card does not wait for, guesses the next
+  tokens from the experts the router picked (already on the CPU, free) and learns online from the chat, so it gets
+  better as the chat goes on.
+- **Test, before building it:** a diagnostic dump of every token's routing (40 layers × 8 experts and weights) over
+  4,000 tokens of real text (`--follow`, the built-in lookup off), then drafters simulated in Python, each learning
+  only from positions before the one it guesses.
+- **Exact keys** (the next token most often seen after the same key):
+
+  | Key | Guesses on | Right when it guesses |
+  | --- | --- | --- |
+  | last 3 tokens (the existing lookup's way) | 12.1% of tokens | 41.0% |
+  | last-layer routing, top 2 experts | 81.5% | 7.8% |
+  | last-layer top 2 + last token | 30.0% | 21.8% |
+  | last-layer top 2 + last 2 tokens | 12.6% | 35.2% |
+  | layers 37–39 top 2 + last 2 tokens | 2.9% | 39.5% |
+
+- **Nearest earlier position** by the routing weights (cosine, 1 to 40 layers): right 9.6–19.2% of the time. It does
+  learn: from 7% in the chat's first quarter to 15–25% in the last. But the level is far below the 80% or so that
+  guesses need here: MTP at 53–68% right still lost (E7).
+- **Why:** a token's routing tells which experts compute it, a coarse code of its hidden state. It holds little about
+  the token after it; the hidden state with the output head is where that is, which is what MTP uses.
+- The dump was removed again.
+
+## Long system prompts: the shared-prefix disk cache (measured, a setting)
+
+- **Problem:** tools send a long system prompt (about 13K tokens), and every first message waits for it to be read.
+- **Already in the engine, off by default:** `--shared-prefix-mib N --shared-prefix-dir DIR`. The server marks where
+  the system and tools part of a prompt ends (`prefix_at`). The engine keeps that part's state and saves it to DIR in
+  the background. After a restart it loads the file when a request starts with the same part.
+- **Measured** through the server (`/v1/chat/completions`, streaming, best config, a 52,000-character system
+  prompt, 15,463 tokens with the question):
+
+  | Request | First token after |
+  | --- | --- |
+  | First, nothing cached | 39.4 s |
+  | Second, same system prompt, other question | 0.8 s |
+  | After a server restart, same system prompt | **2.3 s** (15,447 tokens loaded from disk in 447 ms) |
+
+- The file is 179 MiB for 15,447 tokens, saved in 650 ms, without holding up the answer.
+- Limits: a system prompt is only read once per change. A tool that puts something changing (a date, a time) at the
+  start of its prompt makes a new prefix each time; one that puts it at the end loses nothing.
+
+## E2 reversed: no swap backfires in real use (measured)
+
+- The user ran the server with `run-dev-q2-fix.sh` (no swap, all kept settings) with a tool and a browser open.
+  Reading an 11.5K prompt went at 325 tok/s and writing at 15–21 tok/s.
+- At that point: 218 MB of RAM free, the engine at 10.3 GB resident, about 11,000 major page faults. One 200-token
+  request with a 20-token prompt: **956 major faults in 7.5 s**, 30.4 tok/s.
+- With no swap allowed, the kernel can only free file pages when RAM runs out, including the engine's own code and
+  libraries (cuBLAS and others), which are then read back from the SSD again and again. In the bench runs RAM was not
+  full, so the stalls E2 removed were swap's, and no-swap looked better.
+- Decision: **no-swap removed from the run script.** E2's result holds only with RAM to spare.
+
+## Long prompts: `--prompt-batch 4096` reads experts from the SSD (measured, fixed by a setting)
+
+- **Symptom:** a 13,625-token prompt through the server read at 311–336 tok/s, with either the old or the new config,
+  and 5,700–8,100 major page faults during the read.
+- **Engine alone, a 12,000-token prompt** (3 copies of `p4k.txt`), major faults counted from `/proc` during the read:
+
+  | Setting | tok/s | Major faults in the read |
+  | --- | --- | --- |
+  | `--prompt-batch 4096` | 399 | 8,341 |
+  | `--prompt-batch 4096 --stage-read-mib 0` | 436 | 4,395 |
+  | `--prompt-batch 2048` | 604 | 176 |
+  | `--prompt-batch 1024` (default) | **668** | 281 |
+
+- **Why:** a read of several 4096-token batches takes VRAM from the expert cache for its larger buffers and for a
+  wider staging buffer (`--stage-read-mib`). The experts that leave have no RAM copy, so they are staged from the
+  model file, whose pages the load dropped: SSD reads in every batch. A 4,000-token prompt is one batch and was not
+  affected (719–769 tok/s), which is why the 4K bench did not show it.
+- **Fix:** `--prompt-batch 1024` in the configs. Through the server, the same 13,625-token prompt: **311 → 557
+  tok/s**, 46 major faults, then 44.5 tok/s writing.
+
+## Correction: `--checkpoint-dtype bf16` removed (quality)
+
+- This morning's config added `--checkpoint-dtype bf16` to save RAM. It stores the recurrent state of saved
+  conversations at bf16 (7-bit mantissa), so every turn that continues from a saved conversation, and every saved
+  shared prefix, starts from a rounded state. The user then saw a reply loop on a long code answer (8,197 tokens).
+- The decode settings were checked and are not the cause: `--follow` over 600 tokens with `--top-probs`, new settings
+  against the old, top-1 the same 554/600; old against old, 554/600 (run-to-run noise).
+- Removed from all configs; the prefix files saved with it were deleted. Back to f32, the byte-identical default.
+
+## Correction: the shared-prefix cache breaks answers on Qwen3.6 (measured, turned off)
+
+- After the cache was turned on, the user saw replies loop and answers get worse. In the server log every looping
+  reply (6,938, 8,197, 26,944, 16,384 and 3,294 tokens, 90–99% of drafts accepted) came right after
+  `restored N tokens (shared prefix)`. Replies with no restored prefix did not loop.
+- Ruled out: the decode settings. `--follow` over 4,000 tokens, old against new: top-1 the same 91–94% in every
+  500-token part (run-to-run level, no drift); top-1 equal to the text 45.8/46.2%, ... 58.0/58.8%. And
+  `STRATA_POLY_VERIFY_EXPERTS=1` (new, diagnostic): after 4,000 tokens with 7,483 swaps, 0 of 7,175 mirror copies and
+  0 of 3,171 VRAM slots differ from the file.
+- Test through the server, a 2,209-token system prompt (the first 9,000 characters of `sys13k.txt`), temperature 0,
+  thinking off:
+
+  | Question | Prefix restored from disk | Prefix read fresh |
+  | --- | --- | --- |
+  | Title of the second `##` section (truth: "Verified baseline and hardware") | "## 2. Core Principles" (made up) | "Verified baseline and hardware" |
+  | First line of the system message | a made-up paragraph | "You are a helpful assistant." |
+
+  With the restored prefix the model answers as if the system prompt were not there.
+- Turned off in the config. The bug is in the engine's restore of a shared prefix for this hybrid model
+  (attention plus recurrent layers); not yet found.
+
+## Fix: restored attention rows under `--kv q4_0` (two engine bugs, measured)
+
+- **Test:** the engine driven over its serve protocol. The prompt is 2,300 tokens of `p4k.txt`, then 30 of its tokens
+  repeated; a correct state continues the repeat for 20 tokens. Save points at 2048 (a 1024-batch edge) and 2209.
+  "Other" is an unrelated 300-token prompt in between, so the restore cannot use what the engine still holds.
+- **Bug 1, `Qwen35::load_card_rows`:** with the q4_0 cache on the card (`--kv-resident 0`), the attention reads Q8
+  codes dequantized from the Q4_0 rows. Loading rows wrote the Q4_0 rows only, so the codes kept what was there
+  before: another conversation's rows, or nothing after a restart. It hit every conversation brought back from the
+  conversation cache, not only shared prefixes. Before the fix, a reply whose copy source lay in the 300 rows
+  "other" had overwritten copied 1/20; after, 20/20. The fix dequantizes the loaded rows into the codes.
+- **Bug 2, `Conversations::capture_prefix_snapshot`:** the zero-copy path wrote the conversation's row blobs to the
+  file back to back. Each blob is shaped over its own row count, and the file is read back in pieces shaped over
+  the piece, so two blobs ([0, 2048) and [2048, 2209)) came back as other rows. Loaded from disk: 0–2/20 before,
+  20/20 after. The zero-copy path is now taken only for one blob of exactly [0, at) that is one piece.
+- **Through the server**, a 2,209-token system prompt saved, the server restarted, the prefix loaded from disk:
+  "title of the second section" → "Verified baseline and hardware" (correct; before the fix "## 2. Core Principles").
+- The shared-prefix cache is on again in `dev-q2-fix.json`. Files saved before the fix were deleted.
