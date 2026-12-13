@@ -738,9 +738,20 @@ public:
         }
 
         // Fast zero-copy path: pin existing immutable s.rows blobs if they contiguously cover [0..at).
+        // A blob holds its rows engine-shaped over its own count (each layer's rows of the blob together, as
+        // save_rows() wrote them), and restore() reads the file back in pieces of `per` rows, each shaped over the
+        // piece.  The bytes are the same only for one blob of exactly [0, at) that is one piece: two blobs side by
+        // side, or the first `at` rows of a longer one, were read back as other rows (a shared prefix loaded from
+        // disk was garbage).  Any other case copies the rows from the engine below.
         int64_t covered = 0;
         out.row_slices.reserve(s.rows.size());
+        const bool one_piece = at <= per && !s.rows.empty() && s.rows.front().first == 0 &&
+                               s.rows.front().count == at && s.rows.front().keep >= at;
         for (const Rows& r : s.rows) {
+            if (!one_piece) {
+                covered = -1;
+                break;
+            }
             if (covered >= at) break;
             if (!r.blob || r.keep <= 0 || r.first != covered) {
                 covered = -1;

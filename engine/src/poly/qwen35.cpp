@@ -792,7 +792,18 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
             src += all;
             ck(cudaMemcpy((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows v_q4");
             src += all;
+            // The attention reads the Q8 codes dequantized from the Q4_0 rows (attn_store()): rows loaded here
+            // without them left the codes of whatever was there before (another conversation's rows, or none after a
+            // restart), and a restored conversation or shared prefix was attended as those.
+            if (B.k_codes && B.v_codes) {
+                const int kv_stride = n_kv_ * head_dim_, nb = kv_stride / 32;
+                dequant_q4_to_q8(B.k_q4 + (size_t) first * nb, B.k_codes + (size_t) first * kv_stride,
+                                 B.k_scales + (size_t) first * nb, kv_stride, (int) n, st_);
+                dequant_q4_to_q8(B.v_q4 + (size_t) first * nb, B.v_codes + (size_t) first * kv_stride,
+                                 B.v_scales + (size_t) first * nb, kv_stride, (int) n, st_);
+            }
         }
+        if (ring == 0 && n > 0) ck(cudaStreamSynchronize(cs(st_)), "load rows dequant");
         if (ring > 0 && n > 0) sync_hot_ring(first + n);
         return;
     }
