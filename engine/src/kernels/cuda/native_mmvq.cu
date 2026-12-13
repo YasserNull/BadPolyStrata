@@ -23,6 +23,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "../../poly/live_env.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -3715,6 +3716,17 @@ void native_add_rms_norm_q8_1(float* x, const float* add, const float* w, float*
     launch_check();
 }
 
+// STRATA_POLY_MMVQ_ROWS4=1 (opt-in, live: live_env.hpp): Q4_K, Q5_K and Q6_K at one token take the 4-rows-a-block
+// kernel (SmallK) for matrices of 65536 rows or more (the output head).  The one-row kernel gives a thread one or two weight blocks of a 2048-wide row and
+// then the block's reduction: few loads in flight, 175-186 GB/s of a GTX 1660 Ti's 288.  Each row's sum is made in the
+// same order either way, so the results are the same bits.
+// Measured on the GTX 1660 Ti (all bit-identical): the 248320-row Q4_K output head 1570 -> 1245 us (182 -> 230
+// GB/s); 512 to 8192 rows within +-5% or slower (Q6_K 2048x4096: 35.8 -> 45.6 us).  So only for tall matrices.
+static bool mmvq_rows4(int n_out) {
+    return n_out >= 65536 &&
+           POLY_LIVE(bool, [] { const char* v = std::getenv("STRATA_POLY_MMVQ_ROWS4"); return v && v[0] == '1'; });
+}
+
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, QK);
@@ -3734,7 +3746,7 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / QK < VDR * WARPS * WARP / QI) {
+    if (n_in / QK < VDR * WARPS * WARP / QI || mmvq_rows4(n_out)) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q5_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -4007,7 +4019,7 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 16) {
+    if (n_in / 256 < WARPS * WARP / 16 || mmvq_rows4(n_out)) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q4_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -4269,7 +4281,7 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 32) {
+    if (n_in / 256 < WARPS * WARP / 32 || mmvq_rows4(n_out)) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q6_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {

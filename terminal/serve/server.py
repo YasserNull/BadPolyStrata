@@ -2233,6 +2233,34 @@ class StrataEngine:
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
 
+    def env(self, name: str, value: str | None, timeout: float = 120.0) -> dict:
+        """POST /v1/env: `ENV NAME=VALUE` (value None: `ENV -NAME`, cleared) between requests.  The strata-poly engine
+        sets the switch and re-reads the ones it reads live from the next request; others wait for a restart.
+        -> {"name", "value", "live"}; raises ValueError with the engine's reason, EngineDied when it ended."""
+        with self._exclusive_control():
+            if not self.alive():
+                raise EngineDied("the engine is not running")
+            self.proc.stdin.write((f"ENV -{name}" if value is None else f"ENV {name}={value}") + "\n")
+            self.proc.stdin.flush()
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise EngineDied("the engine did not answer the ENV command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("ERR"):
+                    self._raise_if_fatal_gpu(line)
+                    raise ValueError(line[4:].strip() or "the engine refused the ENV command")
+                if line.startswith("ENV ok "):
+                    kv, _, live = line[7:].rpartition(" live=")
+                    n, _, v = kv.partition("=")
+                    return {"name": n, "value": v if value is not None else None, "live": live == "yes"}
+                if time.time() > deadline:
+                    raise EngineDied("the engine did not answer the ENV command")
+
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, PolyStrata's penalty window start. The all-cards split engine
         (sFNX) counts its penalty window over the last penalty_last_n tokens of the whole context, so the continued prompt gives it the same window and the engine refuses the
@@ -8125,6 +8153,21 @@ class Service:
                 ctl.release()
             self.fifo.release()
 
+    def env(self, name: str, value: str | None) -> dict:
+        """POST /v1/env: change one engine switch between requests, with no reload (a request that runs finishes
+        first).  Only the strata-poly engine has the command."""
+        if not hasattr(self.engine, "env") or not self.loaded():
+            raise ValueError("the engine is not loaded, or cannot change its switches")
+        if not self.fifo.acquire(timeout=self.vram_wait_s):
+            raise ModelBusy("a request is still running; try again when it has finished")
+        try:
+            out = self.engine.env(name, value)
+            print(f"[strata] ENV {name}={'(cleared)' if value is None else value}: "
+                  f"{'live from the next request' if out.get('live') else 'read at load or on each call'}", flush=True)
+            return {"status": "ok", **out}
+        finally:
+            self.fifo.release()
+
     def _say_died(self, e: Exception) -> None:
         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
@@ -11979,6 +12022,20 @@ def make_handler(svc: Service):
                             svc.fifo.release()
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
+                    return
+                if path == "/v1/env":                        # change an engine switch with no reload
+                    if not self._own_page("the engine's switches can be changed"):
+                        return
+                    name, value = req.get("name"), req.get("value")
+                    if not isinstance(name, str) or not re.fullmatch(r"STRATA_[A-Z0-9_]+", name):
+                        raise ValueError("name: a STRATA_ switch, e.g. STRATA_GDN_COLS")
+                    if value is not None and (not isinstance(value, (str, int, float)) or isinstance(value, bool)
+                                              or not re.fullmatch(r"[A-Za-z0-9_.,:+-]*", str(value))):
+                        raise ValueError("value: a short string or number, or null to clear the switch")
+                    try:
+                        self._json(200, svc.env(name, None if value is None else str(value)))
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):

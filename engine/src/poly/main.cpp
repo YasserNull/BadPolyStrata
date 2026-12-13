@@ -3741,6 +3741,49 @@ int serve(Session& ss) {
         std::string file;
         // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
         // that much VRAM to other programs; alone, back to what the engine started with
+        // ENV NAME=VALUE sets a STRATA_ switch, ENV -NAME clears it, between requests (live_env.hpp): the switches
+        // read with POLY_LIVE() take the new value at the next request; one the load reads keeps its value until the
+        // engine starts again.  -> ENV ok NAME=VALUE live=yes|load-or-each-call
+        if (line.rfind("ENV ", 0) == 0) {
+            if (writing()) {
+                std::printf("ERR ENV: not while batch slots are writing\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::string arg = line.substr(4);
+            while (!arg.empty() && (arg.back() == ' ' || arg.back() == '\r')) arg.pop_back();
+            const bool clear = !arg.empty() && arg[0] == '-';
+            if (clear) arg.erase(0, 1);
+            const size_t eq = arg.find('=');
+            const std::string name = clear ? arg : arg.substr(0, eq);
+            const std::string value = clear || eq == std::string::npos ? std::string() : arg.substr(eq + 1);
+            bool ok_name = name.rfind("STRATA_", 0) == 0 && name.size() > 7;
+            for (char ch : name) ok_name = ok_name && (std::isupper((unsigned char) ch) || std::isdigit((unsigned char) ch) || ch == '_');
+            if (!ok_name || (!clear && eq == std::string::npos)) {
+                std::printf("ERR expected: ENV STRATA_NAME=VALUE or ENV -STRATA_NAME\n");
+                std::fflush(stdout);
+                continue;
+            }
+            static const char* const kLive[] = {"STRATA_POLY_CPU_IQ8", "STRATA_POLY_CPU_IQ8_MIN_M", "STRATA_POLY_SLOWLOG",
+                                                "STRATA_EXPERIMENT_DOWN_MULTIROW", "STRATA_POLY_BLAS_F32",
+                                                "STRATA_POLY_ATTN_I8", "STRATA_GDN_COLS", "STRATA_POLY_FDEC_XOR",
+                                                "STRATA_POLY_PROMPT_BLAS", "STRATA_POLY_TRADE_KEEP_NOW"};
+            bool live = false;
+            for (const char* k : kLive) live = live || name == k;
+            try {
+                if (clear) ::unsetenv(name.c_str());
+                else ::setenv(name.c_str(), value.c_str(), 1);
+                engine.live_env_changed();
+                std::fprintf(stderr, "strata-poly: ENV %s%s%s (%s)\n", name.c_str(), clear ? " cleared" : "=",
+                             value.c_str(), live ? "live from the next request" : "read at load or on each call");
+                std::printf("ENV ok %s=%s live=%s\n", name.c_str(), value.c_str(), live ? "yes" : "load-or-each-call");
+            } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                std::printf("ERR ENV: %s\n", e.what());
+            }
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("VRAM", 0) == 0 && (line.size() == 4 || line[4] == ' ')) {
             if (writing()) {
                 std::printf("ERR VRAM: not while batch slots are writing\n");

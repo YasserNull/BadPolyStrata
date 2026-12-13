@@ -1,6 +1,7 @@
 // src/poly/kernels.cu - see the header.  The reference for every formula is llama.cpp's graph of the model and the
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #define STRATA_Q81_FASTMATH_DIV 1
+#include "live_env.hpp"
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
 #include "strata/kernels/dp4a.hpp"
@@ -3929,10 +3930,10 @@ auto attn_compute() {
 #if defined(STRATA_USE_HIP)
     return CUBLAS_COMPUTE_32F;
 #else
-    static const bool on = [] {
+    const bool on = POLY_LIVE(bool, [] {
         const char* v = std::getenv("STRATA_POLY_BLAS_F32");
         return v && v[0] == '1';
-    }();
+    });
     return on ? CUBLAS_COMPUTE_32F_PEDANTIC : CUBLAS_COMPUTE_32F;
 #endif
 }
@@ -3948,10 +3949,10 @@ void blas_ck(cublasStatus_t s, const char* what) {
 // card without tensor cores (GTX 16, STRATA_I8M_DOT4_CUDA) its dot4 products are faster than cuBLAS's FP32 ones.  The
 // scores move by the int8 rounding of the queries and keys.
 int attn_i8_level() {
-    static const int lv = [] {
+    const int lv = POLY_LIVE(int, [] {
         const char* v = std::getenv("STRATA_POLY_ATTN_I8");
         return v && (v[0] == '1' || v[0] == '2') && !v[1] ? v[0] - '0' : 0;
-    }();
+    });
     return lv;
 }
 bool attn_i8_on() { return attn_i8_level() >= 1; }
@@ -6450,7 +6451,7 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     static const bool pairs = [] { const char* v = std::getenv("STRATA_GDN_PAIR"); return !(v && v[0] == '0'); }();
 #else
     // CUDA (local): STRATA_GDN_COLS=2 runs gdn_state_multi_kernel, two columns a warp (the same bits)
-    static const int cols = [] { const char* v = std::getenv("STRATA_GDN_COLS"); return v ? std::atoi(v) : 1; }();
+    const int cols = POLY_LIVE(int, [] { const char* v = std::getenv("STRATA_GDN_COLS"); return v ? std::atoi(v) : 1; });
     const bool pairs = cols == 2;
 #endif
     gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row_n, norm_eps);

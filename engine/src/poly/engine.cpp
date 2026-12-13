@@ -1,5 +1,6 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
+#include "live_env.hpp"
 #include "engine.hpp"
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
@@ -603,7 +604,14 @@ bool read_ahead_on() {
     }();
     return on;
 #else
-    return false;
+    // STRATA_POLY_READ_AHEAD=1 (opt-in) on Linux: the same reads, with pread().  The faults the copies to the card
+    // take come in the kernel's read-ahead windows, one at a time: Qwen3.6 UD-Q2_K_XL's 3.2 GB of VRAM experts took 33
+    // s from an empty file cache on a SATA SSD that reads the file at 345 MB/s.
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_READ_AHEAD");
+        return v && v[0] == '1';
+    }();
+    return on;
 #endif
 }
 
@@ -639,7 +647,23 @@ void read_ahead(const uint8_t* p, size_t n, const Shards& model) {
     for (int i = 1; i < threads; ++i) more.emplace_back(work);
     work();
 #else
-    (void) p, (void) n, (void) model;
+    constexpr size_t kPiece = size_t(8) << 20;
+    if (!p || n < (size_t(1) << 20)) return;
+    const auto [file, off] = model.place(p);
+    if (file < 0) return;
+    std::atomic<size_t> next{0};
+    const auto work = [&] {
+        const int fd = ::open(model.paths()[(size_t) file].c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return;
+        std::vector<uint8_t> buf(std::min(kPiece, n));
+        for (size_t at; (at = next.fetch_add(kPiece, std::memory_order_relaxed)) < n;)
+            if (::pread(fd, buf.data(), std::min(kPiece, n - at), (off_t) (off + at)) <= 0) break;
+        ::close(fd);
+    };
+    const int threads = (int) std::min<size_t>(2, (n + kPiece - 1) / kPiece);
+    std::vector<std::jthread> more;
+    for (int i = 1; i < threads; ++i) more.emplace_back(work);
+    work();
 #endif
 }
 #endif
@@ -3684,6 +3708,19 @@ void Engine::drop_all_recordings() {
 #endif
 }
 
+void Engine::live_env_changed() {
+    poly_live::changed();
+    drop_all_recordings();
+#if !defined(STRATA_GPU_METAL)
+    full_window_passes_.clear();
+    full_eval_passes_.clear();
+    for (Seq& q : seqs_) {
+        q.full_window_passes.clear();
+        q.full_eval_passes.clear();
+    }
+#endif
+}
+
 void Engine::demote_kv(bool force) {
     if (!kv_staged_ || kv_demoted_ || (!force && pos_ < opt_.kv_stage_above)) return;
     const auto t0 = std::chrono::steady_clock::now();
@@ -5887,6 +5924,36 @@ void Engine::start_async_ranker() {
 }
 
 void Engine::stop_async_ranker() {
+    // STRATA_POLY_VERIFY_EXPERTS=1 (diagnostic): every routed expert's copy in the pinned mirror and in its VRAM slot
+    // against the model file, byte for byte, at the end of the run
+    if (std::getenv("STRATA_POLY_VERIFY_EXPERTS")) {
+        cudaDeviceSynchronize();
+        long n_m = 0, bad_m = 0, n_v = 0, bad_v = 0;
+        std::vector<uint8_t> got;
+        for (int il = 0; il < (int) layers_.size(); ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.trade < 0 || !L.exp_gate) continue;
+            const size_t gu = L.gu_bytes, gu2 = L.gu2(), n = gu2 + L.d_bytes;
+            got.resize(n);
+            for (int e = 0; e < n_expert_; ++e) {
+                if (has_cold_lut(il, e)) continue;
+                const auto same = [&](const uint8_t* p) {
+                    return std::memcmp(p, L.exp_gate + (size_t) e * L.gu_stride, gu) == 0 &&
+                           std::memcmp(p + gu, L.exp_up + (size_t) e * L.u_stride, L.u_bytes) == 0 &&
+                           std::memcmp(p + gu2, L.exp_down + (size_t) e * L.d_bytes, L.d_bytes) == 0;
+                };
+                if (const uint8_t* m = mirror(il, e)) { ++n_m; if (!same(m)) { if (bad_m < 8) std::fprintf(stderr, "strata-poly: VERIFY mirror bad: layer %d expert %d\n", il, e); ++bad_m; } }
+                if (const uint8_t* v = L.slot[(size_t) e]) {
+                    ++n_v;
+                    if (cudaMemcpy(got.data(), v, n, cudaMemcpyDeviceToHost) == cudaSuccess && !same(got.data())) {
+                        if (bad_v < 8) std::fprintf(stderr, "strata-poly: VERIFY vram bad: layer %d expert %d\n", il, e);
+                        ++bad_v;
+                    }
+                }
+            }
+        }
+        std::fprintf(stderr, "strata-poly: VERIFY experts: mirror %ld bad of %ld, VRAM %ld bad of %ld\n", bad_m, n_m, bad_v, n_v);
+    }
     if (!async_rank_) return;
     {
         std::lock_guard<std::mutex> l(async_rank_->mu);
@@ -7964,7 +8031,12 @@ void Engine::follow(int written) {
         }
         // card_far_: the outgoing expert goes to its spare now, on st_, and is the mirror's at once, so that a call
         // routed on the card while the swap is on its way finds it there; the upload waits for that copy
-        if (card_far_ && s->spare) {
+        // STRATA_POLY_TRADE_KEEP_NOW=1 (opt-in) does the same on one card: otherwise the outgoing expert has neither a
+        // slot nor a copy until the upload lands, and a CPU call that meets it then reads it from the files (on a
+        // SATA SSD after the mirror dropped their pages, 50-70 ms a call).  The copy is on st_, ahead of the next
+        // router event that every CPU call waits for, so the CPU reads it complete.
+        const bool keep_now = POLY_LIVE(bool, [] { const char* v = std::getenv("STRATA_POLY_TRADE_KEEP_NOW"); return v && v[0] == '1'; });
+        if ((card_far_ || keep_now) && s->spare) {
             ck(cudaMemcpyAsync(s->spare, s->slot, layers_[(size_t) out_il].slot_bytes, cudaMemcpyDeviceToHost, cs(st_)),
                "expert upload");
             ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
@@ -12153,6 +12225,31 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     Clock::time_point t0 = Clock::now();
     ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
     stats_.route_wait_ms += ms_since(t0);
+    // STRATA_POLY_SLOWLOG=MS (diagnostic, off by default): a moe() call longer than MS ms is logged with its parts
+    static const double slowlog_ms = [] { const char* v = std::getenv("STRATA_POLY_SLOWLOG"); return v ? std::atof(v) : 0.0; }();
+    const Clock::time_point slow_t0 = t0;
+    const double slow_route = slowlog_ms > 0 ? ms_since(t0) : 0.0;
+    double slow_cpu = 0.0, slow_aside = 0.0;
+    int slow_host = 0;
+    static int64_t slow_unmirrored_all = 0, slow_host_all = 0, slow_calls = 0;
+    int slow_unmirrored = 0;
+    struct SlowLog {
+        double lim; Clock::time_point t0; const double& route; const double& cpu; const double& aside; const int& host; int il;
+        const int* unm; int64_t* unm_all; int64_t* host_all; int64_t* calls;
+        ~SlowLog() {
+            if (lim <= 0) return;
+            const double all = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (all >= lim)
+                std::fprintf(stderr, "strata slowlog: moe layer %d %.1f ms: router wait %.1f, cpu experts %.1f (%d, %d from the file), aside finish %.1f\n",
+                             il, all, route, cpu, host, *unm, aside);
+            *unm_all += *unm;
+            *host_all += host;
+            if (++*calls % 4000 == 0)
+                std::fprintf(stderr, "strata slowlog: %lld CPU expert uses so far, %lld read from the file (no RAM copy)\n",
+                             (long long) *host_all, (long long) *unm_all);
+        }
+    } slow_log{slowlog_ms, slow_t0, slow_route, slow_cpu, slow_aside, slow_host, il,
+               &slow_unmirrored, &slow_unmirrored_all, &slow_host_all, &slow_calls};
     if (block_pass_) route_block(il, h_rl_, n);
     if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
         rekeep();
@@ -12268,11 +12365,13 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 host_k[n_host] = k;
                 host_w[n_host] = rk;
                 const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
-                if (const uint8_t* m = mirror(il, (int) e))
+                if (const uint8_t* m = mirror(il, (int) e)) {
                     host[n_host++] = {m, m + L.gu_bytes, m + L.gu2(), we, t, gs, us};
-                else
+                } else {
                     host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
                                       we, t, gs, us};
+                    if (slowlog_ms > 0) ++slow_unmirrored;
+                }
             }
         }
         // Strata's STRATA_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later
@@ -12552,9 +12651,12 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         const bool aside = meanwhile && aside_;
         if (aside) aside_->start(*meanwhile);
         try {
+            const Clock::time_point slow_c0 = Clock::now();
+            slow_host += n_host;
             cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
                         x, limit, gelu_, cpu, aside ? nullptr : meanwhile, any_late ? late : nullptr, &wait,
                         situ_beta_, situ_lb_);
+            slow_cpu += ms_since(slow_c0);
         } catch (...) {
             if (aside) try {
                     aside_->finish();
@@ -12562,7 +12664,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 }
             throw;
         }
-        if (aside) aside_->finish();
+        {
+            const Clock::time_point slow_a0 = Clock::now();
+            if (aside) aside_->finish();
+            slow_aside += ms_since(slow_a0);
+        }
 #if !defined(STRATA_GPU_METAL)
         if (n_far > 0) ecard_->finish_into(cpu);
 #endif
@@ -15021,8 +15127,32 @@ void Engine::build_mirror() {
         for (size_t c = 0; c < (size_t) n_trade_; ++c) {
             if (!stride[c]) continue;
             spares[c] = 1 + (size_t) ((double) kSwapTrades * (cached_all ? (double) cached[c] / (double) cached_all : 1.0));
-            total += (want[c].size() + spares[c]) * stride[c];
         }
+        // STRATA_POLY_MIRROR_SPARES_MIB=N (opt-in): a class's spares only last while its experts in VRAM are no fewer
+        // than at load (each that leaves takes one, each that comes gives one back).  A class with few experts in VRAM
+        // gets a share of kSwapTrades too small for the drift of a decode (Qwen3.6 UD-Q2_K_XL on 6 GB: 1 and 5 spares
+        // for its IQ4_XS-down layers, and every expert of theirs that left the card was then read from the files on
+        // the SSD by the CPU, stalls of 60-150 ms).  Up to N MiB more spares cover whole classes, the smallest first,
+        // so such a class never runs out.
+        static const size_t extra_mib = [] {
+            const char* v = std::getenv("STRATA_POLY_MIRROR_SPARES_MIB");
+            return v ? (size_t) std::max(0LL, std::atoll(v)) : (size_t) 0;
+        }();
+        if (extra_mib > 0) {
+            std::vector<size_t> by((size_t) n_trade_);
+            std::iota(by.begin(), by.end(), (size_t) 0);
+            std::stable_sort(by.begin(), by.end(), [&](size_t a, size_t b) { return cached[a] < cached[b]; });
+            size_t used = 0;
+            for (size_t c : by) {
+                if (!stride[c] || cached[c] + 1 <= spares[c]) continue;
+                const size_t more = cached[c] + 1 - spares[c], bytes = more * stride[c];
+                if (used + bytes > (extra_mib << 20)) break;
+                spares[c] += more;
+                used += bytes;
+            }
+        }
+        for (size_t c = 0; c < (size_t) n_trade_; ++c)
+            if (stride[c]) total += (want[c].size() + spares[c]) * stride[c];
     };
     count_total();
     const bool relaxed_headroom = prefill_fast_enabled() || win_direct;
@@ -15261,6 +15391,10 @@ void Engine::build_mirror() {
     mirror_blocks_ = std::move(got);
     mirror_of_ = std::move(table);
     mirror_spare_ = std::move(spare);
+    if (std::getenv("STRATA_POLY_SLOWLOG"))
+        for (size_t c = 0; c < mirror_spare_.size(); ++c)
+            std::fprintf(stderr, "strata slowlog: mirror class %zu: slot %zu bytes, %zu experts, %zu spares\n", c,
+                         stride[c], want[c].size(), mirror_spare_[c].size());
     mirror_stride_ = std::move(stride);
     mirror_registered_ = same != 0;
     win_direct_mirror_ = win_direct && used_direct_io;
@@ -15419,6 +15553,13 @@ void Engine::build_mirror() {
 
 uint8_t* Engine::mirror_take(int il) {
     const int c = layers_[(size_t) il].trade;
+    if (!mirror_spare_.empty() && c >= 0 && mirror_spare_[(size_t) c].empty() && std::getenv("STRATA_POLY_SLOWLOG")) {
+        static std::vector<int64_t> fails;
+        fails.resize(mirror_spare_.size());
+        if (++fails[(size_t) c] % 100 == 1)
+            std::fprintf(stderr, "strata slowlog: mirror class %d (layer %d) has no spare: %lld evictions went to the file\n", c,
+                         il, (long long) fails[(size_t) c]);
+    }
     if (mirror_spare_.empty() || c < 0 || mirror_spare_[(size_t) c].empty()) return nullptr;
     uint8_t* s = mirror_spare_[(size_t) c].back();
     mirror_spare_[(size_t) c].pop_back();

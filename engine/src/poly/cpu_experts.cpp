@@ -1,4 +1,5 @@
 // src/poly/cpu_experts.cpp - see the header.
+#include "live_env.hpp"
 #include "cpu_experts.hpp"
 #include "cpu_iq_avx2_8row.hpp"
 
@@ -158,14 +159,14 @@ std::atomic<int> g_cpu_iq8_override{-1};
 // where the format has a four-row kernel and no several-activations kernel covers the uses, else a row a call.  Every
 // value is the bits of t.dot's for that pair, whichever way it is taken.
 int cpu_iq8_min_m(int type, bool has_dots) noexcept {
-    static const int env_min_m = [] {
+    const int env_min_m = POLY_LIVE(int, [] {
         const char* v = std::getenv("STRATA_POLY_CPU_IQ8_MIN_M");
         if (v && *v) {
             const int n = std::atoi(v);
             if (n >= 1 && n <= kUses) return n;
         }
         return 0;
-    }();
+    });
     if (env_min_m > 0) return env_min_m;
     // Types without a 4-row dot_rows_kernel (IQ2_XS, IQ3_S) or whose dot_rows_kernel tiles by <=2 / is slower
     // than 8-row AVX2/VNNI (Q4_K, IQ4_XS) win starting at m >= 2; types with a fast 4-row dot_rows_kernel
@@ -203,10 +204,10 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
 bool cpu_iq8_enabled() noexcept {
     const int ov = g_cpu_iq8_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
+    const bool env_on = POLY_LIVE(bool, [] {
         const char* v = std::getenv("STRATA_POLY_CPU_IQ8");
         return !(v != nullptr && v[0] == '0');
-    }();
+    });
     return env_on;
 }
 
@@ -568,6 +569,14 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
                  float situ_beta, float situ_lb) {
+    // STRATA_POLY_SLOWLOG=MS (diagnostic): a call longer than MS ms prints its phases
+    const double slowlog_ms = POLY_LIVE(double, [] { const char* v = std::getenv("STRATA_POLY_SLOWLOG"); return v ? std::atof(v) : 0.0; });
+    const auto slow_now = [] { return std::chrono::steady_clock::now(); };
+    const auto slow_t0 = slow_now();
+    double slow_q = 0, slow_gu = 0, slow_mw = 0;
+    const auto slow_ms = [](std::chrono::steady_clock::time_point a) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+    };
     const Rows tg = rows_of(gu_type), tu = rows_of(u_type), td = rows_of(d_type);
     const size_t gu_row = Q::row_bytes(gu_type, n_embd);
     const size_t u_row = Q::row_bytes(u_type, n_embd);
@@ -659,6 +668,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         for (int t = 0; t < rows; ++t) quantize(t);
     else
         workers.run(rows, quantize);
+    slow_q = slowlog_ms > 0 ? slow_ms(slow_t0) : 0.0;
     const size_t au_step = own_act ? au_bytes : a_bytes;
 
     // The uses of one expert next to each other (by), and where each expert's run of them starts (run).
@@ -704,8 +714,15 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     for (int u = 0; u < n_run; ++u) left_of[(size_t) u].store(gu_tasks, std::memory_order_relaxed);
     std::atomic<int>* leftp = left_of.data();
     const int first = meanwhile ? 1 : 0;   // task 0, so it is taken at once
+    const auto slow_g0 = slow_now();
+    std::atomic<int64_t> slow_mw_us{0};
     workers.run(first + n_run * gu_tasks, [&](int t) {
-        if (t < first) return (*meanwhile)();
+        if (t < first) {
+            const auto m0 = std::chrono::steady_clock::now();
+            (*meanwhile)();
+            slow_mw_us.store(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - m0).count());
+            return;
+        }
         t -= first;
         const int u = orderp[t / gu_tasks], i0 = runp[u], i1 = runp[u + 1];
         if (late && late[byp[i0]]) (*wait)(byp[i0]);
@@ -830,12 +847,27 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             }
     });
 
-    static const bool multirow_down = [] {
+    const bool multirow_down = POLY_LIVE(bool, [] {
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
         return !(v && v[0] == '0');
-    }();
+    });
     const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
     const int d_tasks = (n_embd + d_per - 1) / d_per;
+    slow_gu = slowlog_ms > 0 ? slow_ms(slow_g0) : 0.0;
+    slow_mw = slow_mw_us.load() / 1000.0;
+    const auto slow_d0 = slow_now();
+    struct SlowEnd {
+        double lim; std::chrono::steady_clock::time_point t0, d0; double q, gu, mw; int n, rows, gt, dt, dtasks;
+        ~SlowEnd() {
+            if (lim <= 0) return;
+            const auto now = std::chrono::steady_clock::now();
+            const double all = std::chrono::duration<double, std::milli>(now - t0).count();
+            if (all < lim) return;
+            std::fprintf(stderr, "strata slowlog: cpu_experts %.1f ms: quantize %.1f, gate/up %.1f (launch task %.1f), down %.1f; "
+                         "%d uses, %d rows, types %d/%d, %d down tasks\n", all, q, gu, mw,
+                         std::chrono::duration<double, std::milli>(now - d0).count(), n, rows, gt, dt, dtasks);
+        }
+    } slow_end{slowlog_ms, slow_t0, slow_d0, slow_q, slow_gu, slow_mw, n, rows, gu_type, d_type, d_tasks};
     workers.run(d_tasks, [&](int t) {
         const int r0 = t * d_per, r1 = std::min(n_embd, r0 + d_per);
         const int span = r1 - r0;

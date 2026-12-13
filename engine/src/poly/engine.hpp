@@ -476,6 +476,9 @@ struct StageKvCeiling {
 
 class Engine {
 public:
+    /// The ENV command of --serve changed a switch (live_env.hpp): the recorded launches go, as they hold the kernels
+    /// the switches chose, and are recorded again by the next request.
+    void live_env_changed();
     Engine();
     virtual ~Engine();
     Engine(const Engine&) = delete;

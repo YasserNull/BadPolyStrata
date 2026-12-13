@@ -34,6 +34,7 @@
 // NVFP4 takes the int8 kernel only with STRATA_PREFILL_NVFP4=w4a8 (nvfp4_w4a8()), on any card that has it.
 //
 // HIP on RDNA2 / RDNA3 / RDNA4: the int8 kernel too, NVFP4 included, as on Ampere (--no-prompt-int8 and STRATA_PF_I8MMA=0 turn it off).
+#include "live_env.hpp"
 #include "mmq.hpp"
 #if STRATA_POLY_X2
 #include "nvfp4_x2.hpp"
@@ -178,10 +179,10 @@ Card card() {
 // STRATA_POLY_PROMPT_BLAS=1: every product by the BLAS path, as on Turing and on an AMD card without the tiles: how that path is
 // checked on a card that has the tiles
 bool blas_only() {
-    static const bool on = [] {
+    const bool on = POLY_LIVE(bool, [] {
         const char* v = std::getenv("STRATA_POLY_PROMPT_BLAS");
         return v && v[0] == '1';
-    }();
+    });
     return on;
 }
 

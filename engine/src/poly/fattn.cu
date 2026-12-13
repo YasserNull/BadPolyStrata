@@ -3,6 +3,7 @@
 // block of keys. The stream-k fixup is never needed; each tile leaves its softmax max and sum behind
 // (fattn_mma.cuh, change 2).  A build without llama.cpp (STRATA_POLY_OWN) has the same kernel cut down to this
 // launch, from fattn_mma_d256.cuh.  Both builds compile this file with --use_fast_math, as llama.cpp's kernels are.
+#include "live_env.hpp"
 #include "fattn.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -724,10 +725,10 @@ std::atomic<int> g_fdec_xor_override{-1};
 bool fdec_xor_is_on() {
     const int ov = g_fdec_xor_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = []() {
+    const bool env_on = POLY_LIVE(bool, []() {
         const char* s = std::getenv("STRATA_POLY_FDEC_XOR");
         return !(s && s[0] == '0');
-    }();
+    });
     return env_on;
 }
 
