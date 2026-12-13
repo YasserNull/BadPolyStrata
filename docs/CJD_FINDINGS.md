@@ -1,4 +1,4 @@
-# CJD: Phase 0 code map and offline ceiling test
+# CJD: code map, offline ceiling test and the flag-gated store
 
 CJD was planned as a new guess source for `strata-poly`. It would remember what the model wrote on a topic, inside a
 chat and across chats in a `.bin` file. It would offer those tokens as guesses, and the model would check every
@@ -98,3 +98,82 @@ What could change this:
   pay.
 
 Rerun `sim.py` on a larger corpus before reopening this.
+
+## The small flag-gated version (built, measured)
+
+After the ceiling test, the smallest version was built anyway, to measure it on the card.
+
+### What it is
+
+- `--cjd-store FILE` (opt-in), `--cjd-min-match N` (default 5), `--cjd-readonly`. Code: `engine/src/poly/cjd_store.hpp`,
+  wired into `Session::generate()` in `main.cpp`. Without the flag no store exists and the loop takes its old path.
+- **Store:** the token ids of the model's kept replies, from earlier requests of the run and from FILE.
+  - Indexed by trigrams, like the in-chat lookup, holding at most 1M tokens (the oldest half is dropped when full).
+  - Asked only when the in-chat lookup has nothing to offer, and never with a draft block or Leviathan sampling.
+  - The suffix automaton still wins when it has a longer match.
+- **Policy:** its own `DraftPolicy` learns how often store guesses hold. The round costs are shared both ways
+  (`observe_forced`), so neither policy prices window sizes from fewer rounds than before.
+- **File:** `SCJD`, version 1, vocabulary size, token count, FNV-1a checksum, then the token ids.
+  - A file with the wrong magic, version, vocabulary, size or checksum, or a truncated one, is refused with a
+    message, and the store starts empty.
+  - It is saved after each request through `FILE.tmp`, fsync and rename. It holds chat content (the model's replies
+    as token ids), so it is only written where the user points the flag.
+- **Not built:** topic keys from the user's message, and branching guesses.
+
+### Tests
+
+- `poly_cjd_store_test` (CTest) passes, also under ASan/UBSan. It covers:
+  - proposals and the minimum match;
+  - no match across a request boundary;
+  - the size bound;
+  - save/load round trip;
+  - refusal of a wrong vocabulary, a flipped byte and a truncated file;
+  - a missing file loading as empty.
+- **In the engine,** a store file made for a vocabulary of 1 token was refused (`made for a vocabulary of 1 tokens,
+  not 248320; starting empty`), and generation went on.
+- **Exact output parity could not be tested.** Two runs of the same baseline with no store already write different
+  tokens (300 greedy tokens after a 4K prompt diverged at byte 235 of the id list). In the parity run with the store,
+  the store made no offer at all, so its different output was the engine's own run-to-run difference. The store only
+  changes which guesses are checked. That every shown token is still the one the model picks comes from reading the
+  code (unconfirmed static analysis), not from a test.
+- **Free writing with store guesses in the window** (the real check path; `--follow` does not exercise it):
+  - Case 0's and case 2's prompts were extended with 150 tokens of the reply, then 400 tokens were written freely.
+  - The store's guesses were taken 14 and 16 times, and 28 of 43 and 15 of 34 of their tokens were right.
+  - Both runs finished, and the text was clean C and Rust code.
+- **Learning mode** (no `--cjd-readonly`), on a copy of the store, two runs back to back:
+  - The store grew 29,962 → 30,263 → 30,390 tokens, and the second run loaded what the first saved.
+  - Each save (a 120 KB file with fsync) took 66–101 ms after the reply, before the request's end is sent.
+
+### A/B on the GTX 1660 Ti
+
+- **Setup:**
+  - 3 sessions held out: the three largest by tokens written, chosen before any run.
+  - Store: the replies of the other 22 sessions (29,962 tokens), with `--cjd-readonly`.
+  - Each case: the session's 4,000 tokens before a reply, then `--follow` of the next 600 tokens the model wrote. This
+    is a replay of known text, not free writing.
+  - 5 rounds of A (no store) and B (store) alternated, with the frozen expert profile. Config otherwise as in
+    `GTX16_BENCHMARKS.md`.
+- Script: `bench-local/t3.sh` (not committed).
+
+| Case | A median (range) tok/s | B median (range) tok/s | B/A median over pairs | B faster | Store guesses right |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 46.2 (38.8–52.4) | 46.8 (41.9–49.8) | 0.985 | 2 of 5 | 184 of 296 (62%) |
+| 1 | 47.6 (45.8–57.3) | 44.9 (42.0–48.6) | 0.942 | 1 of 5 | no offers |
+| 2 | 44.2 (39.9–46.6) | 46.5 (38.5–48.7) | 1.036 | 4 of 5 | 120 of 241 (50%) |
+| All 15 pairs | | | 0.985 | 7 of 15 | |
+
+- **No gain.** The pairs split 7 to 8, and the median ratio is 0.985.
+- This is a replay of the model's own greedy text. With sampling at a temperature, fewer store guesses would hold.
+- In case 1 the store never made an offer, so B ran exactly like A. Its pairs still came out 6% apart, which is the
+  noise on this card.
+- Case 2's +3.6% is inside that noise.
+- In cases 0 and 2 the store added about 30–40 right tokens per 600, as the ceiling test predicted. That is too few
+  to show above the noise.
+
+## Status
+
+The flag stays, opt-in and off by default. When off, the loop takes its old path. When on, read-only with a 30K-token
+store, it measured no gain and no loss. Learning mode adds a 66–101 ms save after each reply at that size; that
+cost was not measured at the 1M-token cap. It
+should be measured again on a workload with much more exact repetition between chats, or on a card where wider verify
+windows are cheap.

@@ -23,6 +23,7 @@
 #include "strata/program/bdone_drafts.hpp"
 #include "strata/quant/tmac.hpp"
 #include "strata/spec/draft_policy.hpp"
+#include "cjd_store.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -649,6 +650,13 @@ struct Session {
     bool look;                            // guess from repeats
     strata::spec::SuffixDrafter repeats;
     strata::spec::DraftPolicy policy;
+    // opt-in --cjd-store FILE: guesses from what the model wrote in earlier requests and runs, asked only when the
+    // repeats have none (cjd_store.hpp); its own policy learns how often they hold, the round costs are shared
+    std::unique_ptr<strata::poly::CjdStore> cjd;
+    std::string cjd_path;
+    bool cjd_learn = true;
+    strata::spec::DraftPolicy cjd_policy{strata::spec::DraftPolicy::kMaxT};
+    long long cjd_offers = 0, cjd_used = 0, cjd_guessed = 0, cjd_right = 0;
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     // --partial-window: the window tokens the block's guesses may fill, from 2 up while they are right (wide_cap.hpp).
     // One for the Session, so for every request and room of --serve: each answer starts at 2, and what it learned of
@@ -1131,6 +1139,8 @@ struct Session {
             repeats.append(history.data(), history.size());
         }
         if (omni_tree_on && most > 1) sam.feed(history.data(), (int) history.size());
+        const size_t cjd_from = history.size();   // the request's own tokens start here (--cjd-store learns them)
+        cjd_offers = cjd_used = cjd_guessed = cjd_right = 0;   // the log line is this request's
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
@@ -1275,6 +1285,18 @@ struct Session {
                 const bool room = draft_pos + most <= engine.max_context();
                 int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
                 int match = repeats.last_match();
+                // --cjd-store: only when the repeats have nothing, and never with a draft block or Leviathan
+                bool cjd_round = false;
+                if (cjd && offered == 0 && room && !engine.drafts() && !use_leviathan) {
+                    int cm = 0;
+                    const int ck = cjd->propose(history.data(), history.size(), most - 1, w + 1, cm);
+                    if (ck > 0) {
+                        offered = ck;
+                        match = cm;
+                        cjd_round = true;
+                        ++cjd_offers;
+                    }
+                }
                 int sam_k = 0;
                 int sam_match = 0;
                 int sam2_k = 0;
@@ -1361,6 +1383,7 @@ struct Session {
                         std::copy(sam_buf.data(), sam_buf.data() + take_k, w + 1);
                         offered = take_k;
                         match = sam_match;
+                        cjd_round = false;
                     }
                 }
                 const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
@@ -1380,7 +1403,8 @@ struct Session {
                 const bool use_prefetched = have_prefetched && guesses.has_ask_ms();
                 prefetched_draft = false;
                 if (!use_prefetched && engine.fused_draft_ready()) engine.clear_fused_draft();
-                strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                strata::spec::DraftPolicy::Pick use = cjd_round ? cjd_policy.choose(1, k, match) : policy.choose(1, k, match);
+                if (cjd_round && !use.lookup) cjd_round = false;   // its policy did not take the guesses
                 const strata::poly::PolyTreeSpec* active_tree = nullptr;
                 int dcut_sent = 0;
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
@@ -1761,8 +1785,22 @@ struct Session {
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
-                policy.observe(use.lookup, use.t, right, match,
-                               count(use.t, right + 1, engine.fused_draft_ready()));
+                if (cjd_round) {
+                    // the store's own hit rate and the round's cost go to its policy; the repeats' policy gets the cost only
+                    const double ms = count(use.t, right + 1, engine.fused_draft_ready());
+                    cjd_policy.observe(true, use.t, right, match, ms);
+                    policy.observe_forced(use.t, ms);
+                    ++cjd_used;
+                    cjd_guessed += use.t - 1;
+                    cjd_right += right;
+                } else if (cjd) {
+                    const double ms = count(use.t, right + 1, engine.fused_draft_ready());
+                    policy.observe(use.lookup, use.t, right, match, ms);
+                    cjd_policy.observe_forced(use.t, ms);
+                } else {
+                    policy.observe(use.lookup, use.t, right, match,
+                                   count(use.t, right + 1, engine.fused_draft_ready()));
+                }
                 if (omni_tree_on && most > 1 && aimd_cap > most) {
                     if (sam_match >= 6 && right >= most - 1 && more) {
                         ++sam_streak;
@@ -1801,6 +1839,17 @@ struct Session {
         }
         flush_decode_window(true);
         r.decode_ms = ms_since(t0);
+        if (cjd) {
+            const Clock::time_point c0 = Clock::now();
+            const size_t before = cjd->size();
+            if (cjd_learn && history.size() > cjd_from && std::strcmp(r.finish, "cancel") != 0)
+                cjd->add(history.data() + cjd_from, history.size() - cjd_from);
+            bool saved = false;
+            if (cjd_learn && cjd->dirty() && !cjd_path.empty()) saved = cjd->save(cjd_path, (uint32_t) engine.n_vocab());
+            std::fprintf(stderr, "strata-poly: cjd store: %lld of %lld rounds offered took its guesses, %lld of %lld guessed tokens "
+                         "right; %zu -> %zu tokens%s (%.1f ms)\n", cjd_used, cjd_offers, cjd_right, cjd_guessed, before,
+                         cjd->size(), saved ? ", saved" : "", ms_since(c0));
+        }
         return r;
     }
 };
@@ -4561,6 +4610,10 @@ void usage() {
                  "                         the block guesses 3, and 4 for GLM 5.3 Flash)\n"
                  "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
                  "                         (default 3, 0 = never)\n"
+                 "  --cjd-store FILE       opt-in: also guess from the replies of earlier requests and runs, kept\n"
+                 "                         in FILE (token ids of the model's replies), when the repeats have none\n"
+                 "  --cjd-min-match N      the store's shortest match (default 5)\n"
+                 "  --cjd-readonly         use FILE but do not learn into it or write it\n"
                  "  --partial-window N     Metal, when not every expert fits in memory and --window is not given:\n"
                  "                         a window of N (3 to 8) in place of the automatic 2.  The draft block's\n"
                  "                         guesses start at 2 tokens an answer and widen while they are right; a\n"
@@ -4998,6 +5051,9 @@ int main(int argc, char** argv) {
     Sampling s;
     bool want_serve = false;
     long long max_new = 32;
+    std::string cjd_path;
+    int cjd_min_match = 5;
+    bool cjd_readonly = false;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
@@ -5238,6 +5294,9 @@ int main(int argc, char** argv) {
         }
         else if (a == "--window") o.window = std::atoi(val());
         else if (a == "--lookup") lookup = std::atoi(val());
+        else if (a == "--cjd-store") cjd_path = val();
+        else if (a == "--cjd-min-match") cjd_min_match = std::atoi(val());
+        else if (a == "--cjd-readonly") cjd_readonly = true;
         else if (a == "--partial-window") o.partial_window = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model" || a == "--dflash2") o.draft_model = val();
@@ -5817,6 +5876,22 @@ int main(int argc, char** argv) {
         Session ss(engine, eos, cache, lookup);
         ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
                           want_lookup_aimd, batch_mtp_cap);
+        if (!cjd_path.empty()) {
+            if (ss.most <= 1) {
+                std::fprintf(stderr, "strata-poly: --cjd-store needs guesses (--window above 1, --lookup above 0): off\n");
+            } else {
+                ss.cjd = std::make_unique<strata::poly::CjdStore>(cjd_min_match, (size_t) 1 << 20);
+                std::string why;
+                if (!ss.cjd->load(cjd_path, (uint32_t) engine.n_vocab(), why)) {
+                    std::fprintf(stderr, "strata-poly: --cjd-store %s not used: %s; starting empty%s\n", cjd_path.c_str(),
+                                 why.c_str(), cjd_readonly ? "" : " (the file is replaced at the first save)");
+                }
+                ss.cjd_path = cjd_path;
+                ss.cjd_learn = !cjd_readonly;
+                std::fprintf(stderr, "strata-poly: cjd store %s: %zu tokens, minimum match %d%s\n", cjd_path.c_str(),
+                             ss.cjd->size(), std::max(3, cjd_min_match), cjd_readonly ? ", read-only" : "");
+            }
+        }
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         engine.warn_host_ram_config();
         ss.pinned = pinned;
