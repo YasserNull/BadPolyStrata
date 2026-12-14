@@ -80,6 +80,9 @@ Without `STRATA_I8M_DOT4_CUDA` the build is the normal one.
 - IQ2_XS (4 tiles): part 1's code words and scale byte read late, in `put_h` of the second half, from L1 after a
   prefetch. Spill 12 → 0 bytes; spills of all types 88 → 76. Same bits; not yet measured on a card
   ([E18](GTX16_4K_OPTIMIZATION.md#e18-iq2_xs-4-tiles-part-1-read-late-static-check-not-timed)).
+- IQ3_XXS (4 tiles): the products in 16-value halves, as IQ2_XXS's. Spill 20 → 0 bytes; spills of all types
+  76 → 56. 2% more instructions. Same bits; not yet measured on a card
+  ([E19](GTX16_4K_OPTIMIZATION.md#e19-iq3_xxs-4-tiles-the-products-16-values-at-a-time-static-check-not-timed)).
 
 ## Commits
 

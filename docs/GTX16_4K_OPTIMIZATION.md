@@ -807,3 +807,35 @@ Run `poly_mmq_paths_test` first (dump with the old build, ref with the new one).
   waits for part 1's reads, which should come from L1 (not checked).
 - **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump on the E17 build, ref on this one). Then
   the prompt speed (4K) in alternating pairs, with `-DSTRATA_I8M_NO_IQ_LATE` as the A side.
+
+## E19: IQ3_XXS, 4 tiles, the products 16 values at a time (static check, not timed)
+
+- **Found in the compiled code** (`sm_75`, `STRATA_I8M_DOT4_CUDA`): IQ3_XXS's 4-tile kernel still spilled 20
+  bytes after E12. Its loop had no spill store, so nothing waited for memory before the products, but there were 3
+  spill loads a stage.
+- **Why it matters for this model:** IQ3_XXS is one of its expert types. Grouped experts on a GTX 16 take at most 4
+  tiles, so every IQ3_XXS expert with 33–64 rows of a batch runs this kernel.
+- **Tried:**
+  - Part 1 read late, as for IQ2_XS (E18), alone: 20 → 20.
+  - The 16-value products (as IQ2_XXS's, E16) alone: 20 → 0.
+  - Both together: 20 → 4.
+  - Only the products were kept. IQ3_XXS has one scale for every 32 values, so unlike IQ2_XS it takes the path the
+    split is in.
+- **Change** (`I8M_SPLIT16`, now IQ2_XXS and IQ3_XXS):
+  - The products take a 32-value block as two 16-value halves, with the integer sums kept in between. That holds 16
+    weight registers there, not 32.
+  - Same dp4a in the same order, then the same float steps, so the same bits.
+  - `-DSTRATA_I8M_NO_SPLIT16_IQ3` builds without it for IQ3_XXS, and its code is byte-for-byte E18's.
+    `-DSTRATA_I8M_NO_SPLIT16` still turns it off for IQ2_XXS alone.
+- **Compiled result** (the 90 kernels of `i8_mma.cu`): only this one changed. The default build (without the flag)
+  is byte-for-byte the original on `sm_75` and `sm_86`.
+
+  | Kernel | Spill bytes (original → E18 → now) | Inside the loop, a stage: spill stores, spill loads (E18 → now) |
+  | --- | --- | --- |
+  | IQ3_XXS, 4 tiles | 24 → 20 → 0 | 0, 3 → 0, 0 |
+
+  All types: 816 → 76 → 56 bytes. Instructions: 4,536 → 4,624 (2% more).
+- **What to expect:** a small change, which the added instructions could cancel. Only 3 spill loads a stage were
+  removed, and they hit L1.
+- **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump on the E18 build, ref on this one). Then
+  the prompt speed (4K) in alternating pairs, with `-DSTRATA_I8M_NO_SPLIT16_IQ3` as the A side.

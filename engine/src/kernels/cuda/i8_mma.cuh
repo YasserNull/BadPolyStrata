@@ -195,13 +195,17 @@ constexpr bool I8M_AL_LATE =
 //   I8M_KQ_SHARE does for Q4_K and Q5_K.  2 registers fewer across the products.  STRATA_I8M_NO_X4_SHARE builds
 //   without it.
 // The same bytes and the same steps in the same order, so the same bits.
+// - IQ3_XXS, the same (it spilled 20 bytes; reading part 1 late, as IQ2_XS's, did not help, nor did both at once):
+//   STRATA_I8M_NO_SPLIT16_IQ3 builds without it.
 template <int T, int NJ, bool RAW>
-constexpr bool I8M_SPLIT16 =
-#if defined(STRATA_I8M_NO_SPLIT16)
-    false && T == 0 && NJ == 0 && RAW;
-#else
-    T == 16 && i8m_half_type<T>() && !RAW && NJ == 4;
+constexpr bool I8M_SPLIT16 = i8m_half_type<T>() && !RAW && NJ == 4 && (
+#if !defined(STRATA_I8M_NO_SPLIT16)
+    T == 16 ||
 #endif
+#if !defined(STRATA_I8M_NO_SPLIT16_IQ3)
+    T == 18 ||
+#endif
+    false);
 // Q5_1 and IQ3_S, half stages, 4 tiles (they spilled 32 and 20 bytes; E10's seed register took Q5_1 from 20 and
 // IQ3_S from 0): both of the above at once.  Part 1's words are read late, in put_h(S, 1), from L1 after a prefetch
 // in fetch() (as I8M_AL_LATE), and the products take 16 values at a time (as I8M_SPLIT16).  Either alone spilled as
