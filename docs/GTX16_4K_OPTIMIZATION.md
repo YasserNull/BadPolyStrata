@@ -743,3 +743,36 @@ Run `poly_mmq_paths_test` first (dump with the old build, ref with the new one).
 - **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump on the E15 build, ref on this one). Then
   the prompt speed in alternating pairs, with each opt-out as the A side, on a model whose experts are IQ2_XXS or
   IQ4_XS (in this model some experts are IQ4_XS).
+
+## E17: Q5_1 and IQ3_S, 4 tiles (static check, not timed)
+
+- **Found in the compiled code** (`sm_75`, `STRATA_I8M_DOT4_CUDA`): the 4-tile kernels spilled 32 bytes (Q5_1) and
+  20 (IQ3_S). E10's seed register is what pushed them there: Q5_1 was at 20 bytes before it, IQ3_S at 0. Their loops
+  had no spill store, so nothing waited for memory before the products. There were 4 spill loads a stage (Q5_1)
+  and 3 (IQ3_S).
+- **Tried:** each of the two earlier changes alone.
+  - The 16-value products (E16) alone: Q5_1 32 → 20, IQ3_S 20 → 28.
+  - Part 1 read late (E15) alone: IQ3_S 20 → 44.
+  - Both together: Q5_1 32 → 0, IQ3_S 20 → 4. Together is what was kept.
+- **Change** (`I8M_P1_LATE`, these two 4-tile kernels only):
+  - `fetch` no longer reads part 1's words. It brings their cache lines into L1 (a prefetch: no register, nothing to
+    wait for).
+  - `put_h(S, 1)` reads them with the same code `fetch` used: `al_read` for IQ3_S, `i8_load` for Q5_1.
+  - The products take 16 values at a time, the same code as E14 and E16.
+  - The same reads, moved, and the same steps in the same order, so the same bits.
+  - `-DSTRATA_I8M_NO_P1_LATE` builds without it, and its code is byte-for-byte E16's.
+- **Compiled result** (the 90 kernels of `i8_mma.cu`): only these 2 changed. The default build is byte-for-byte the
+  original on `sm_75` and `sm_86`.
+
+  | Kernel | Spill bytes (original → E16 → now) | Inside the loop, a stage: spill stores, spill loads (E16 → now) |
+  | --- | --- | --- |
+  | Q5_1, 4 tiles | 20 → 32 → 0 | 0, 4 → 0, 0 |
+  | IQ3_S, 4 tiles | 0 → 20 → 4 | 0, 3 → 0, 1 |
+
+  All types: 816 → 136 → 88 bytes.
+- **The cost:** more compiled instructions: Q5_1 4,597 → 4,685 (2% more), IQ3_S 4,616 → 4,800 (4% more). `put_h(S, 1)`
+  also waits for part 1's reads, which should come from L1 (not checked). Only 3–4 spill loads a stage were removed,
+  and they hit L1, with no wait. So this may well be no faster, or slower.
+- **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump on the E16 build, ref on this one). Then
+  the prompt speed in alternating pairs, with `-DSTRATA_I8M_NO_P1_LATE` as the A side, on a model that uses Q5_1 or
+  IQ3_S. Keep it only if it is faster. Neither type is in this model (UD-Q2_K_XL).

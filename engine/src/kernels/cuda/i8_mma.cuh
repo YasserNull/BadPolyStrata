@@ -202,6 +202,17 @@ constexpr bool I8M_SPLIT16 =
 #else
     T == 16 && i8m_half_type<T>() && !RAW && NJ == 4;
 #endif
+// Q5_1 and IQ3_S, half stages, 4 tiles (they spilled 32 and 20 bytes; E10's seed register took Q5_1 from 20 and
+// IQ3_S from 0): both of the above at once.  Part 1's words are read late, in put_h(S, 1), from L1 after a prefetch
+// in fetch() (as I8M_AL_LATE), and the products take 16 values at a time (as I8M_SPLIT16).  Either alone spilled as
+// much or more.  The same reads, moved, and the same steps: the same bits.  STRATA_I8M_NO_P1_LATE builds without it.
+template <int T, int NJ, bool RAW>
+constexpr bool I8M_P1_LATE =
+#if defined(STRATA_I8M_NO_P1_LATE)
+    false && T == 0 && NJ == 0 && RAW;
+#else
+    (T == 7 || T == 21) && i8m_half_type<T>() && !RAW && NJ == 4;
+#endif
 template <int T, int NJ, bool RAW>
 constexpr bool I8M_X4_SHARE =
 #if defined(STRATA_I8M_NO_X4_SHARE)
@@ -209,6 +220,9 @@ constexpr bool I8M_X4_SHARE =
 #else
     T == 23 && i8m_half_type<T>() && !RAW && NJ == 4;
 #endif
+// part 1's I8M_AL words read in put_h(S, 1): I8M_AL_LATE, and IQ3_S's I8M_P1_LATE
+template <int T, int NJ, bool RAW>
+constexpr bool I8M_AL_P1 = I8M_AL_LATE<T, NJ, RAW> || (I8M_P1_LATE<T, NJ, RAW> && I8M_AL<T, RAW>);
 template <int T> constexpr int I8M_AL_W = T == 8 ? 9 : T == 14 ? 20 : T == 11 ? 23 : T == 2 || T == 20 ? 5 : T == 16 ? 4
                                         : T == 21 ? 8 : 1;
 
@@ -884,6 +898,12 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
             I8P const q = blob + row_off_ + (size_t) S_ * 110 + 32 + 32 * (ib >> 2);
             i8m_prefetch_l1(q);
             i8m_prefetch_l1(q + 32);
+        } else if constexpr (T == 21) {
+            I8P const b = blob + row_off_ + (size_t) S_ * 110;
+            i8m_prefetch_l1(b + 2 + 8 * ib);   // (codes, qh, signs, scales: bytes 2 + 8 ib .., 66 + ib, 74 + 4 ib .., 106 ..)
+            i8m_prefetch_l1(b + 66 + ib);
+            i8m_prefetch_l1(b + 74 + 4 * ib);
+            i8m_prefetch_l1(b + 106);
         }
     };
     const auto fetch = [&](int S) {
@@ -925,7 +945,7 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                 const int S_ = S;
                 const uint32_t row_off_ = row_off;
 #endif
-                if constexpr (I8M_AL_LATE<T, NJ, RAW>) {
+                if constexpr (I8M_AL_P1<T, NJ, RAW>) {
                     if (part == 0) al_read(S_, row_off_, ib, 0);
                     else al_prefetch1(S_, row_off_, ib);
                 }
@@ -943,6 +963,14 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                     }
                 }
                 else if constexpr (T == 23) i8m_iq4xs_load(blob + row_off_, S_, ib, wraw[part]);
+                else if constexpr (I8M_P1_LATE<T, NJ, RAW>) {   // Q5_1 (IQ3_S is I8M_AL, above)
+                    if (part == 0) i8_load<T>(blob, i8_offs<T>(row_off_, ib & 3), 2 * S_ + (ib >> 2), wraw[0]);
+                    else {
+                        I8P const a = blob + 96u * (uint32_t) (2 * S_ + (ib >> 2)) + row_off_ + 24 * (ib & 3);
+                        i8m_prefetch_l1(a);
+                        i8m_prefetch_l1(a + 20);
+                    }
+                }
                 else if constexpr (T == 19) i8m_iq1s_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 39) i8m_mxfp4_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 40) i8m_nvfp4_load(blob + row_off_, S_, ib, wraw[part]);
@@ -1449,8 +1477,10 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                 if (w_in && here(S, ib)) {
                     // I8M_AL: the loader's words (i8m_q8_load, i8m_q6k_load, i8m_q3k_load) out of the aligned ones
                     uint32_t al[I8M_RAW<T>];
-                    if constexpr (I8M_AL_LATE<T, NJ, RAW>) {
+                    if constexpr (I8M_AL_P1<T, NJ, RAW>) {
                         if (part == 1) al_read(S, row_off, ib, 1);   // (fetch() brought its lines into L1)
+                    } else if constexpr (I8M_P1_LATE<T, NJ, RAW>) {   // (Q5_1: the same)
+                        if (part == 1) i8_load<T>(blob, i8_offs<T>(row_off, ib & 3), 2 * S + (ib >> 2), wraw[1]);
                     }
                     if constexpr (I8M_AL<T, RAW>) {
                         if constexpr (T == 8) {
@@ -1600,8 +1630,8 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                     }
                 }
             } else {
-                if constexpr (I8M_KQ_LATE<T, NJ, RAW> || I8M_SPLIT16<T, NJ, RAW>) {
-                // I8M_KQ_LATE, I8M_SPLIT16: a block's two 16-value halves in turn, the int sums kept between them (c), so that a thread
+                if constexpr (I8M_KQ_LATE<T, NJ, RAW> || I8M_SPLIT16<T, NJ, RAW> || I8M_P1_LATE<T, NJ, RAW>) {
+                // I8M_KQ_LATE, I8M_SPLIT16, I8M_P1_LATE: a block's two 16-value halves in turn, the int sums kept between them (c), so that a thread
                 // holds 4 weight words of each of its 4 rows at a time, not 8.  The same dp4a in the same order (the first
                 // half's from I8M_I2F_SEED, the second's from that), then the same float terms: the same bits.
 #pragma unroll UNK
