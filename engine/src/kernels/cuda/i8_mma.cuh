@@ -175,6 +175,18 @@ constexpr bool I8M_AL =
 // IQ4_NL the 5 that hold theirs (18 bytes); Q6_K the runs of ql and qh, its scale, d (part 0); Q3_K its qs run, then
 // (part 0) the runs of hmask and the scales, d; IQ2_XXS its codes' run, d (part 0); IQ3_S its codes' run, its sign
 // word's run, its qh byte, its scale byte, d (part 0)
+// With I8M_AL, Q6_K's and Q3_K's 4-tile kernels (the ones that spilled): part 1's words, the second half's, are not
+// held across the first half's products: fetch() brings their lines into L1 (a prefetch: no register, nothing to
+// wait for) and put_h(S, 1) reads them, as fetch() would have.  Q6_K's spilled an activation scale fetch() had just
+// asked for, and the spill store waited for it before the products (as Q4_K's and Q5_K's, I8M_KQ_LATE).  The same
+// bytes, so the same bits.  STRATA_I8M_NO_AL_LATE builds without it.
+template <int T, int NJ, bool RAW>
+constexpr bool I8M_AL_LATE =
+#if defined(STRATA_I8M_NO_AL_LATE)
+    false && T == 0 && NJ == 0 && RAW;
+#else
+    I8M_AL<T, RAW> && (T == 14 || T == 11) && NJ == 4;
+#endif
 template <int T> constexpr int I8M_AL_W = T == 8 ? 9 : T == 14 ? 20 : T == 11 ? 23 : T == 2 || T == 20 ? 5 : T == 16 ? 4
                                         : T == 21 ? 8 : 1;
 
@@ -788,6 +800,70 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
     // A row of 32-value blocks may end inside its last stage (Gemma 4 26B's down: 704 values): the sub-blocks past
     // its end are not read, and go in as zeros, codes and scales, so they add nothing.
     const auto here = [&](int S, int ib) { return S * 256 + ib * 32 < K; };
+    // I8M_AL: the aligned words of sub-block ib of stage S_ (part `part`), as read
+    const auto al_read = [&](int S_, uint32_t row_off_, int ib, int part) {
+        if constexpr (I8M_AL<T, RAW>) {
+            I8P const row = blob + row_off_;
+            if constexpr (T == 8) {
+                // the block from the aligned word that holds d: b 4-byte aligned, 8 words and the last code
+                // bytes as 16 bits (not past the block); b 2 past one, 9 words (from the 2 bytes before it)
+                I8P const b = row + (size_t) S_ * 272 + 34 * ib;
+                const uint32_t off = (uint32_t) ((uintptr_t) b & 2u);
+                const uint32_t* const a = (const uint32_t*) (b - off);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) wal[part][k] = __ldg(a + k);
+                wal[part][8] = off ? __ldg(a + 8) : (uint32_t) __ldg((const unsigned short*) (a + 8));
+            } else if constexpr (T == 14) {
+                I8P const b = row + (size_t) S_ * 210;
+                const int hh = ib >> 2, k4 = ib & 3;
+                i8m_ldrun_raw<8>(b + 64 * hh + 32 * (k4 & 1), wal[part]);
+                i8m_ldrun_raw<8>(b + 128 + 32 * hh, wal[part] + 9);
+                wal[part][18] = __ldg((const unsigned short*) (b + 192 + 2 * ib));
+                if (part == 0) wal[0][19] = __ldg((const unsigned short*) (b + 208));
+            } else if constexpr (T == 2 || T == 20) {   // as Q8_0's: 4 words and the last 16 bits, or 5
+                I8P const b = row + (size_t) S_ * 144 + 18 * ib;
+                const uint32_t off = (uint32_t) ((uintptr_t) b & 2u);
+                const uint32_t* const a = (const uint32_t*) (b - off);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) wal[part][k] = __ldg(a + k);
+                wal[part][4] = off ? __ldg(a + 4) : (uint32_t) __ldg((const unsigned short*) (a + 4));
+            } else if constexpr (T == 16) {
+                I8P const b = row + (size_t) S_ * 66;
+                i8m_ldrun_raw<2>(b + 2 + 8 * ib, wal[part]);   // (its last 16 bits only when it needs them: inside the block)
+                if (part == 0) wal[0][3] = __ldg((const unsigned short*) b);
+            } else if constexpr (T == 21) {
+                I8P const b = row + (size_t) S_ * 110;
+                i8m_ldrun_raw<2>(b + 2 + 8 * ib, wal[part]);
+                i8m_ldrun_raw<1>(b + 74 + 4 * ib, wal[part] + 3);
+                wal[part][5] = __ldg(b + 66 + ib);
+                wal[part][6] = __ldg(b + 106 + 2 * (ib >> 2) + ((ib & 3) >> 1));
+                if (part == 0) wal[0][7] = __ldg((const unsigned short*) b);
+            } else {   // Q3_K
+                I8P const b = row + (size_t) S_ * 110;
+                i8m_ldrun_raw<8>(b + 32 + 32 * (ib >> 2), wal[part]);
+                if (part == 0) {
+                    i8m_ldrun_raw<8>(b, wal[0] + 9);
+                    i8m_ldrun_raw<3>(b + 96, wal[0] + 18);
+                    wal[0][22] = __ldg((const unsigned short*) (b + 108));
+                }
+            }
+        }
+    };
+    // I8M_AL_LATE: part 1's lines into L1 instead (al_read() of them in put_h(S, 1))
+    const auto al_prefetch1 = [&](int S_, uint32_t row_off_, int ib) {
+        if constexpr (T == 14) {
+            I8P const b = blob + row_off_ + (size_t) S_ * 210;
+            I8P const ql = b + 64 * (ib >> 2) + 32 * ((ib & 3) & 1), qh = b + 128 + 32 * (ib >> 2);
+            i8m_prefetch_l1(ql);
+            i8m_prefetch_l1(ql + 32);
+            i8m_prefetch_l1(qh);
+            i8m_prefetch_l1(qh + 32);   // (and the scales, 192 ..)
+        } else if constexpr (T == 11) {
+            I8P const q = blob + row_off_ + (size_t) S_ * 110 + 32 + 32 * (ib >> 2);
+            i8m_prefetch_l1(q);
+            i8m_prefetch_l1(q + 32);
+        }
+    };
     const auto fetch = [&](int S) {
         if constexpr (RAW) {   // the pieces of each row's stage, 16 bytes at a time: consecutive threads, consecutive pieces
             constexpr int RB = i8m_raw_bytes(T), NP = SM::RW / 4;
@@ -827,52 +903,11 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                 const int S_ = S;
                 const uint32_t row_off_ = row_off;
 #endif
-                if constexpr (I8M_AL<T, RAW>) {
-                    I8P const row = blob + row_off_;
-                    if constexpr (T == 8) {
-                        // the block from the aligned word that holds d: b 4-byte aligned, 8 words and the last code
-                        // bytes as 16 bits (not past the block); b 2 past one, 9 words (from the 2 bytes before it)
-                        I8P const b = row + (size_t) S_ * 272 + 34 * ib;
-                        const uint32_t off = (uint32_t) ((uintptr_t) b & 2u);
-                        const uint32_t* const a = (const uint32_t*) (b - off);
-#pragma unroll
-                        for (int k = 0; k < 8; ++k) wal[part][k] = __ldg(a + k);
-                        wal[part][8] = off ? __ldg(a + 8) : (uint32_t) __ldg((const unsigned short*) (a + 8));
-                    } else if constexpr (T == 14) {
-                        I8P const b = row + (size_t) S_ * 210;
-                        const int hh = ib >> 2, k4 = ib & 3;
-                        i8m_ldrun_raw<8>(b + 64 * hh + 32 * (k4 & 1), wal[part]);
-                        i8m_ldrun_raw<8>(b + 128 + 32 * hh, wal[part] + 9);
-                        wal[part][18] = __ldg((const unsigned short*) (b + 192 + 2 * ib));
-                        if (part == 0) wal[0][19] = __ldg((const unsigned short*) (b + 208));
-                    } else if constexpr (T == 2 || T == 20) {   // as Q8_0's: 4 words and the last 16 bits, or 5
-                        I8P const b = row + (size_t) S_ * 144 + 18 * ib;
-                        const uint32_t off = (uint32_t) ((uintptr_t) b & 2u);
-                        const uint32_t* const a = (const uint32_t*) (b - off);
-#pragma unroll
-                        for (int k = 0; k < 4; ++k) wal[part][k] = __ldg(a + k);
-                        wal[part][4] = off ? __ldg(a + 4) : (uint32_t) __ldg((const unsigned short*) (a + 4));
-                    } else if constexpr (T == 16) {
-                        I8P const b = row + (size_t) S_ * 66;
-                        i8m_ldrun_raw<2>(b + 2 + 8 * ib, wal[part]);   // (its last 16 bits only when it needs them: inside the block)
-                        if (part == 0) wal[0][3] = __ldg((const unsigned short*) b);
-                    } else if constexpr (T == 21) {
-                        I8P const b = row + (size_t) S_ * 110;
-                        i8m_ldrun_raw<2>(b + 2 + 8 * ib, wal[part]);
-                        i8m_ldrun_raw<1>(b + 74 + 4 * ib, wal[part] + 3);
-                        wal[part][5] = __ldg(b + 66 + ib);
-                        wal[part][6] = __ldg(b + 106 + 2 * (ib >> 2) + ((ib & 3) >> 1));
-                        if (part == 0) wal[0][7] = __ldg((const unsigned short*) b);
-                    } else {   // Q3_K
-                        I8P const b = row + (size_t) S_ * 110;
-                        i8m_ldrun_raw<8>(b + 32 + 32 * (ib >> 2), wal[part]);
-                        if (part == 0) {
-                            i8m_ldrun_raw<8>(b, wal[0] + 9);
-                            i8m_ldrun_raw<3>(b + 96, wal[0] + 18);
-                            wal[0][22] = __ldg((const unsigned short*) (b + 108));
-                        }
-                    }
+                if constexpr (I8M_AL_LATE<T, NJ, RAW>) {
+                    if (part == 0) al_read(S_, row_off_, ib, 0);
+                    else al_prefetch1(S_, row_off_, ib);
                 }
+                else if constexpr (I8M_AL<T, RAW>) al_read(S_, row_off_, ib, part);
                 else if constexpr (T == 11) i8m_q3k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 10) i8m_q2k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 8) i8m_q8_load(blob + row_off_, S_, ib, wraw[part]);
@@ -1384,6 +1419,9 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                 if (w_in && here(S, ib)) {
                     // I8M_AL: the loader's words (i8m_q8_load, i8m_q6k_load, i8m_q3k_load) out of the aligned ones
                     uint32_t al[I8M_RAW<T>];
+                    if constexpr (I8M_AL_LATE<T, NJ, RAW>) {
+                        if (part == 1) al_read(S, row_off, ib, 1);   // (fetch() brought its lines into L1)
+                    }
                     if constexpr (I8M_AL<T, RAW>) {
                         if constexpr (T == 8) {
                             const uint32_t off = (uint32_t) ((uintptr_t) (blob + row_off + (size_t) S * 272 + 34 * ib) & 2u);

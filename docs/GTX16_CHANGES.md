@@ -65,6 +65,10 @@ Without `STRATA_I8M_DOT4_CUDA` the build is the normal one.
   No spill store left in the loop to wait for memory. Spills of all types 544 → 304 bytes. Same bits; not yet
   measured on a card
   ([E14](GTX16_4K_OPTIMIZATION.md#e14-q4_k-and-q5_k-no-spill-store-waiting-for-the-next-stages-reads-static-check-not-timed)).
+- Q6_K and Q3_K (4 tiles): the second sub-block's words are read in `put_h` of the second half, from L1 after a
+  prefetch, not held across the first half's products. The same reads, moved. Spills: Q6_K 64 → 0 bytes, Q3_K
+  68 → 0. Spills of all types 304 → 172 bytes. Same bits; not yet measured on a card
+  ([E15](GTX16_4K_OPTIMIZATION.md#e15-q6_k-and-q3_k-the-second-halfs-words-read-late-static-check-not-timed)).
 
 ## Commits
 

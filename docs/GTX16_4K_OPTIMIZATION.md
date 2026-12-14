@@ -674,3 +674,40 @@ Run `poly_mmq_paths_test` first (dump with the old build, ref with the new one).
   - The prompt speed, in alternating pairs, with `-DSTRATA_I8M_NO_KQ_LATE` as the A side. Do it once on this model
     with a prompt of 33–64 tokens, and once on a model with Q4_K or Q5_K experts.
   - If it is slower, turn it off by default.
+
+## E15: Q6_K and Q3_K, the second half's words read late (static check, not timed)
+
+- **Found in the compiled code** (`sm_75`, `STRATA_I8M_DOT4_CUDA`): after E13, Q6_K's and Q3_K's 4-tile kernels
+  still spilled 64 and 68 bytes. Each thread held the next stage's words for both of its sub-blocks across the
+  products: 39 registers for Q6_K, 32 for Q3_K.
+  - Q6_K: every stage, one spill store in the loop saved an activation scale that `fetch` had just asked for. The
+    store waited for it, so the warp waited for memory before the products (as in E14). There were also 9 spill
+    loads a stage.
+  - Q3_K: no spill store in the loop, but 10 spill loads a stage.
+- **Where it applies:** only these two 4-tile kernels; the 2-tile and 1-tile ones did not spill. In this model, Q6_K
+  is in the dense matrices, so this is for a prompt piece of 33–64 tokens; a longer piece uses the 8-tile kernel,
+  which is unchanged. In a model whose experts are Q6_K or Q3_K, every expert with 33–64 rows of a batch runs it.
+- **Change** (`I8M_AL_LATE`):
+  - Part 1's sub-block is in the second half, so its words are needed only by `put_h(S, 1)`. `fetch` no longer reads
+    them. It brings their cache lines into L1 (a prefetch: no register, nothing to wait for).
+  - `put_h(S, 1)` reads them with the same code `fetch` used (`al_read`, now one function for both).
+  - The same reads as before, moved, not more: 19 words for Q6_K, 9 for Q3_K, and 4 and 2 prefetches.
+  - `-DSTRATA_I8M_NO_AL_LATE` builds without it, and its code is byte-for-byte E14's.
+- **Same bits:** the same function reads the same bytes, at the same stage and row. In `put_h` it runs only for a
+  sub-block that is there, where `fetch`'s guarded address is the plain one. Every prefetch address is inside the
+  super-block.
+- **Compiled result** (the 90 kernels of `i8_mma.cu`): only these 2 changed; the other 88 are byte-for-byte E14's.
+  The default build (without the flag) is byte-for-byte the original on `sm_75` and `sm_86`.
+
+  | Kernel | Spill bytes (original → E14 → now) | Inside the loop, a stage: spill stores, spill loads (E14 → now) |
+  | --- | --- | --- |
+  | Q6_K, 4 tiles | 72 → 64 → 0 | 1, 9 → 0, 0 |
+  | Q3_K, 4 tiles | 88 → 68 → 0 | 0, 10 → 0, 0 |
+
+  All types: 816 → 304 → 172 bytes. Instructions about the same (Q6_K 5,644 → 5,645; Q3_K 5,652 → 5,628).
+- **What is not known:** `put_h(S, 1)` now waits for part 1's reads before its barrier. They should come from L1
+  through the prefetch. If the lines have left L1 (about 32 KB there, an estimate), they come from L2, which is
+  slower. Not checked on a card.
+- **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump on the E14 build, ref on this one). Then
+  the prompt speed in alternating pairs, with `-DSTRATA_I8M_NO_AL_LATE` as the A side and a prompt of 33–64 tokens.
+  If it is slower, turn it off by default.
