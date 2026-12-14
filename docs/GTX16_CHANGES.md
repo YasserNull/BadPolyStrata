@@ -69,6 +69,10 @@ Without `STRATA_I8M_DOT4_CUDA` the build is the normal one.
   prefetch, not held across the first half's products. The same reads, moved. Spills: Q6_K 64 → 0 bytes, Q3_K
   68 → 0. Spills of all types 304 → 172 bytes. Same bits; not yet measured on a card
   ([E15](GTX16_4K_OPTIMIZATION.md#e15-q6_k-and-q3_k-the-second-halfs-words-read-late-static-check-not-timed)).
+- IQ2_XXS (4 tiles): the products in 16-value halves, as Q4_K's and Q5_K's. IQ4_XS (4 tiles): d and the scales
+  read once for both sub-blocks. Spills: IQ2_XXS 20 → 0 bytes, IQ4_XS 20 → 4. Spills of all types 172 → 136 bytes.
+  Same bits; not yet measured on a card
+  ([E16](GTX16_4K_OPTIMIZATION.md#e16-iq2_xxs-and-iq4_xs-4-tiles-static-check-not-timed)).
 
 ## Commits
 

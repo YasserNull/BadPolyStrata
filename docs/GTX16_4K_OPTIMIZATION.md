@@ -711,3 +711,35 @@ Run `poly_mmq_paths_test` first (dump with the old build, ref with the new one).
 - **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump on the E14 build, ref on this one). Then
   the prompt speed in alternating pairs, with `-DSTRATA_I8M_NO_AL_LATE` as the A side and a prompt of 33–64 tokens.
   If it is slower, turn it off by default.
+
+## E16: IQ2_XXS and IQ4_XS, 4 tiles (static check, not timed)
+
+- **Found in the compiled code** (`sm_75`, `STRATA_I8M_DOT4_CUDA`): both 4-tile kernels spilled 20 bytes. Their
+  loops had no spill store, so nothing waited for memory before the products, but there were 3 spill loads a stage.
+  This is small next to E14 and E15.
+- **Tried and dropped:** reading part 1's words late, as E15 does for Q6_K and Q3_K. The compiler then spilled more,
+  not less (IQ2_XXS 20 → 60 bytes, IQ4_XS 20 → 32). For these two types, the pressure is not in the next stage's words.
+- **Change:**
+  - **IQ2_XXS** (`I8M_SPLIT16`): the products take a 32-value block as two 16-value halves, the same code as Q4_K's
+    and Q5_K's (E14). That holds 16 weight registers there, not 32. Same dp4a in the same order, then the same float
+    steps. `-DSTRATA_I8M_NO_SPLIT16` builds without it.
+  - **IQ4_XS** (`I8M_X4_SHARE`): d and the scale bytes belong to the super-block, so they are the same words for both
+    of a thread's sub-blocks (a stage is one super-block). Part 0 reads them; part 1 reads only its 16 code bytes, and
+    `put_h` takes the rest from part 0. E11 does the same for Q4_K and Q5_K. That is 2 registers and 2 reads fewer a
+    stage. Part 1's sub-block is there only when part 0's is (its index is higher), so part 0's words are always
+    real ones. `-DSTRATA_I8M_NO_X4_SHARE` builds without it.
+  - The other split (IQ2_XXS's) did not help IQ4_XS (20 → 20), so each type takes only its own change.
+- **Compiled result** (the 90 kernels of `i8_mma.cu`): only these 2 changed. With both opt-outs, the code is
+  byte-for-byte E15's. The default build is byte-for-byte the original on `sm_75` and `sm_86`.
+
+  | Kernel | Spill bytes (original → E15 → now) | Inside the loop, a stage: spill stores, spill loads (E15 → now) |
+  | --- | --- | --- |
+  | IQ2_XXS, 4 tiles | 44 → 20 → 0 | 0, 3 → 0, 0 |
+  | IQ4_XS, 4 tiles | 48 → 20 → 4 | 0, 3 → 0, 1 |
+
+  All types: 816 → 172 → 136 bytes. Instructions: IQ2_XXS 4,392 → 4,488 (2% more), IQ4_XS 4,460 → 4,436.
+- **What to expect:** less than E14 and E15. No wait was removed here, only 3 spill loads a stage, which hit L1.
+  IQ2_XXS's added instructions could take that back, so measure it before keeping it.
+- **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump on the E15 build, ref on this one). Then
+  the prompt speed in alternating pairs, with each opt-out as the A side, on a model whose experts are IQ2_XXS or
+  IQ4_XS (in this model some experts are IQ4_XS).

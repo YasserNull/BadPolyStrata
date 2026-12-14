@@ -187,6 +187,28 @@ constexpr bool I8M_AL_LATE =
 #else
     I8M_AL<T, RAW> && (T == 14 || T == 11) && NJ == 4;
 #endif
+// Half stages, 4 tiles (they spilled 20 bytes, read back in the loop every stage):
+// - IQ2_XXS: the products a block's two 16-value halves at a time, as Q4_K's and Q5_K's (I8M_KQ_LATE in
+//   multiply_hf()): 16 weight registers held there, not 32.  STRATA_I8M_NO_SPLIT16 builds without it.
+// - IQ4_XS: d and the scale bytes (i8_load's r[4], r[5]) are the super-block's, the same words for both of a
+//   thread's sub-blocks (the stage is one super-block): part 0 reads them, part 1 only its 16 code bytes, as
+//   I8M_KQ_SHARE does for Q4_K and Q5_K.  2 registers fewer across the products.  STRATA_I8M_NO_X4_SHARE builds
+//   without it.
+// The same bytes and the same steps in the same order, so the same bits.
+template <int T, int NJ, bool RAW>
+constexpr bool I8M_SPLIT16 =
+#if defined(STRATA_I8M_NO_SPLIT16)
+    false && T == 0 && NJ == 0 && RAW;
+#else
+    T == 16 && i8m_half_type<T>() && !RAW && NJ == 4;
+#endif
+template <int T, int NJ, bool RAW>
+constexpr bool I8M_X4_SHARE =
+#if defined(STRATA_I8M_NO_X4_SHARE)
+    false && T == 0 && NJ == 0 && RAW;
+#else
+    T == 23 && i8m_half_type<T>() && !RAW && NJ == 4;
+#endif
 template <int T> constexpr int I8M_AL_W = T == 8 ? 9 : T == 14 ? 20 : T == 11 ? 23 : T == 2 || T == 20 ? 5 : T == 16 ? 4
                                         : T == 21 ? 8 : 1;
 
@@ -912,6 +934,14 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                 else if constexpr (T == 10) i8m_q2k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 8) i8m_q8_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 14) i8m_q6k_load(blob + row_off_, S_, ib, wraw[part]);
+                else if constexpr (I8M_X4_SHARE<T, NJ, RAW>) {   // (part 1: its codes, i8m_iq4xs_load's r[0 .. 3])
+                    if (part == 0) i8m_iq4xs_load(blob + row_off_, S_, ib, wraw[0]);
+                    else {
+                        I8P b = blob + row_off_ + (size_t) S_ * 136;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) wraw[part][k] = i8_ldw(b + 8 + 16 * ib + 4 * k);
+                    }
+                }
                 else if constexpr (T == 23) i8m_iq4xs_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 19) i8m_iq1s_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 39) i8m_mxfp4_load(blob + row_off_, S_, ib, wraw[part]);
@@ -1488,7 +1518,14 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                             }
                             i8_pack<T>(r, ib, w);
                         } else {
-                            i8_pack<T>(src, ib, w);
+                            if constexpr (I8M_X4_SHARE<T, NJ, RAW>) {   // (fetch(): this part's codes, part 0's d and scales)
+                                uint32_t r[I8NR<T>];
+#pragma unroll
+                                for (int k = 0; k < I8NR<T>; ++k) r[k] = k < 4 ? wraw[part][k] : wraw[0][k];
+                                i8_pack<T>(r, ib, w);
+                            } else {
+                                i8_pack<T>(src, ib, w);
+                            }
                         }
                         i8_convert<T>(w, grid_rd, (const uint2*) s_sg, kv, q, m0, m1, base, ib, &mn);
                         f0 = base * (float) m0;
@@ -1563,8 +1600,8 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                     }
                 }
             } else {
-                if constexpr (I8M_KQ_LATE<T, NJ, RAW>) {
-                // I8M_KQ_LATE: a block's two 16-value halves in turn, the int sums kept between them (c), so that a thread
+                if constexpr (I8M_KQ_LATE<T, NJ, RAW> || I8M_SPLIT16<T, NJ, RAW>) {
+                // I8M_KQ_LATE, I8M_SPLIT16: a block's two 16-value halves in turn, the int sums kept between them (c), so that a thread
                 // holds 4 weight words of each of its 4 rows at a time, not 8.  The same dp4a in the same order (the first
                 // half's from I8M_I2F_SEED, the second's from that), then the same float terms: the same bits.
 #pragma unroll UNK
