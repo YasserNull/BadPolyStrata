@@ -143,6 +143,12 @@ measured task averages: IQ2_S 95.3%, Q2_K_XL 96.0%, IQ3_XXS 100.2%, IQ3_S 98.4% 
 
     python terminal/setup.py --family qwen4-gsq --model IQ3_XXS --yes --no-start
 
+## The qwen4-phone pack (experimental)
+
+`strata-poly` can also read the pack of [qwen4-phone](https://github.com/off-grid-ai/qwen4-phone): the same model with
+its routed experts in a 2-bit format of its own (NVQ2), 8.6 GB for all of them. The experts run on the CPU. It is
+opt-in (`--nvq-experts`, `--dense-gguf`) and not yet run with the real pack: [qwen4-phone.md](qwen4-phone.md).
+
 ## Tokenizer, thinking and API behavior
 
 - **Tokenizer (`tokenizer.ggml.pre = "qwen4"`):** 248,320-token tiktoken vocabulary (`ignore_merges = true`). Setup

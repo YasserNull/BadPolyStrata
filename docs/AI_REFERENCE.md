@@ -43,6 +43,7 @@ The installer's `--family` names (`START-HERE.bat --help`). Each model's sizes, 
 | Qwen3.6-35B-A3B on the Strata project's engine | `strata` | `qwen36-strata` | [QWEN36.md](QWEN36.md) |
 | Qwen4-35B-A3B (Windows/Linux CUDA & HIP; macOS Apple Silicon Metal) | `strata-poly` | `qwen4` | [qwen4.md](models/qwen4.md) |
 | Qwen4-35B-A3B GSQ-RCO, ISTA-DASLab's 2-3 bit builds of the same model | `strata-poly` | `qwen4-gsq` | [qwen4.md](models/qwen4.md#gsq-rco-builds---family-qwen4-gsq) |
+| Qwen4-35B-A3B qwen4-phone pack, 2-bit NVQ2 experts on the CPU (experimental, opt-in; not yet run with the real pack) | `strata-poly` | none: `terminal/tools/qwen4_phone_pack.py` | [qwen4-phone.md](models/qwen4-phone.md) |
 
 Coder, Swift, Gyro, NVFP4 and OrcaRouter are Qwen3.8-Flash-Next variants, not separate models. `qwen36` and
 `qwen36-strata` are the same model on the two engines ([BACKENDS.md](BACKENDS.md#qwen36-on-two-engines)).
