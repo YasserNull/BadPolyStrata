@@ -775,4 +775,5 @@ Run `poly_mmq_paths_test` first (dump with the old build, ref with the new one).
   and they hit L1, with no wait. So this may well be no faster, or slower.
 - **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump on the E16 build, ref on this one). Then
   the prompt speed in alternating pairs, with `-DSTRATA_I8M_NO_P1_LATE` as the A side, on a model that uses Q5_1 or
-  IQ3_S. Keep it only if it is faster. Neither type is in this model (UD-Q2_K_XL).
+  IQ3_S. Keep it only if it is faster. Neither type is among the types this file lists for this model (UD-Q2_K_XL);
+  that list was not checked again against the file for this change.
