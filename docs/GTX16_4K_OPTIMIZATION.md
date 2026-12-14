@@ -460,10 +460,45 @@ Both sides with the best config (E1, `AHEAD=0`, `ROWS4`, `IQ_SLOT_ILP=8`), no sw
   spill less: IQ4_XS 23 → 10, Q8_0 19 → 6. All of them sit in the stage's load and store code (`fetch` / `put`), a
   few each half stage, not in the dp4a blocks.
 - **Already there before this change:** Q5_K's 4-tile kernel spills 236 bytes and Q4_K's 108, at the 128-register
-  cap. That is the next thing to look at for experts of those types.
+  cap. E11 below takes this on.
 - **Still to do on the card:**
   1. Bit check: run `poly_mmq_paths_test` with `STRATA_MMQ_TEST_DUMP=DIR` on the old build, then the new one with
      `STRATA_MMQ_TEST_REF=DIR`. Any `OTHER BYTES` line means the output changed.
   2. Kernel time, then the 4K and 16K prompt speed, in alternating pairs.
 
   **Expected (an estimate, not a measurement):** a few percent on the int8 kernel, more on IQ2_XS than on Q5_K.
+
+## E11: Q4_K and Q5_K, the shared header words read once (static check, not timed)
+
+- **Where these kernels run:** dense launches of more than 64 rows take the 8-tile kernel (up to 245 registers, no
+  spill). Grouped experts take at most 4 tiles, and so do dense launches of 33–64 rows. In this model (UD-Q2_K_XL)
+  the dense matrices are Q5_K and Q6_K and the experts IQ2_XS and IQ3_XXS. So the Q5_K 4-tile kernel runs only for
+  prompts of 33–64 tokens (short follow-ups), and Q4_K's not at all. Models with Q4_K or Q5_K experts (Q4_K_M,
+  UD-Q4_K_XL) run every expert through them.
+- **Cause:** the 128-register cap (2 blocks an SM). Each thread holds the next stage's 2 sub-blocks in registers
+  during the products. For Q5_K that is 20 words a sub-block: 8 code words, 4 header words (d, dmin, the 12 scale
+  bytes) and 8 qh words. Q4_K has 12 (no qh). A stage of 256 values is one super-block, so both sub-blocks share
+  the header and the qh words. They were read and held twice: the compiled code has 97 four-byte loads.
+- **Change** (`I8M_KQ_SHARE`, half stages only): part 0 reads all of its words. The other part reads only its 8
+  code words, and `put_h()` gives it part 0's header and qh. That's 12 fewer registers held for Q5_K and 4 for Q4_K.
+  The decode gets the same words, so the output is the same bits. `-DSTRATA_I8M_NO_KQ_SHARE` builds without it (its
+  code is byte-for-byte E10's).
+- **Compiled code** (`sm_75`, `STRATA_I8M_DOT4_CUDA`; "before" is the original, before E10):
+
+  | Kernel | Spill bytes | Local loads and stores a stage | 4-byte global loads |
+  | --- | --- | --- | --- |
+  | Q5_K, 4 tiles | 236 → 156 | 74 → 43 | 97 → 73 |
+  | Q5_K, 2 tiles | 52 → 8 | | |
+  | Q5_K, 1 tile | 4 → 0 | | |
+  | Q4_K, 4 tiles | 108 → 100 | 26 → 24 | 65 → 57 |
+
+  A stage has 1,024 dp4a a thread, and none of the remaining spills is inside the dp4a blocks.
+- **Tried, not kept:** a smaller unroll of the products (`STRATA_I8M_UNK=1`). Without a spill on IQ3_XXS (52 → 0),
+  Q8_0, IQ4_NL and others, but Q5_K and Q4_K still spill (128, 68 bytes). Fewer unrolled products may cost more than
+  the spill saves: this needs timing on the card, so it stays a build option.
+- **What's left:** the 64 registers Q5_K's 4-tile kernel holds across the products (accumulators 16, next stage's
+  weights 28, activations 16, their scales 4) plus the products' own operands (about 50) do not fit in 128. Removing
+  the rest needs a choice that only a timing can make: one block an SM without spills (`-DSTRATA_I8M_MINB=1`), or
+  fewer weight rows held at once.
+- **Still to do on the card:** the same bit check as E10 (`poly_mmq_paths_test`, dump then ref), then the kernel
+  time for Q5_K and Q4_K experts.

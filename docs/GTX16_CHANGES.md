@@ -49,6 +49,9 @@ Without `STRATA_I8M_DOT4_CUDA` the build is the normal one.
 - Each dp4a chain starts at the magic number (0x4B400000) instead of 0, so the int-to-float needs no add of its
   own. The integer is the same, so the output is the same bits. Not yet measured on a card; see
   [the static check](GTX16_4K_OPTIMIZATION.md#e10-int8-prompt-kernel-the-magic-add-folded-into-the-dp4a-chain-static-check-not-timed).
+- Q4_K and Q5_K: a thread reads and holds the header words (and Q5_K's qh) its two sub-blocks share once, not
+  twice. Q5_K's 4-tile kernel spills 156 bytes, not 236. Same bits; not yet measured on a card
+  ([E11](GTX16_4K_OPTIMIZATION.md#e11-q4_k-and-q5_k-the-shared-header-words-read-once-static-check-not-timed)).
 
 ## Commits
 

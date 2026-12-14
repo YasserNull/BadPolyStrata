@@ -114,6 +114,17 @@ __host__ __device__ constexpr bool i8m_half_type() {
 #endif
 template <int T>
 __host__ __device__ constexpr int i8m_min_blocks(int nj) { return i8m_half_type<T>() && nj <= 4 ? STRATA_I8M_MINB : 1; }
+// Half stages, Q4_K / Q5_K: the header and qh words a thread's sub-blocks share are read and held once (fetch()), not
+// once a sub-block: 4 registers fewer for Q4_K, 12 for Q5_K, held across the products (the 4-tile kernels were at
+// the 128-register cap and spilled).  The same words go into the same decode, so the same bits.
+// STRATA_I8M_NO_KQ_SHARE builds without it.
+template <int T, bool RAW>
+constexpr bool I8M_KQ_SHARE =
+#if defined(STRATA_I8M_NO_KQ_SHARE)
+    false && T == 0 && RAW;
+#else
+    (T == 12 || T == 13) && i8m_half_type<T>() && !RAW;
+#endif
 
 // An integer sum of products as a float, exactly (float) c for |c| < 2^22 (a block's 32 products of int8 codes are
 // within 32 * 127 * 128), by the float's bits and one subtraction: Turing's I2F takes a quarter of the FP32 rate.
@@ -747,6 +758,17 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                 else if constexpr (T == 19) i8m_iq1s_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 39) i8m_mxfp4_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 40) i8m_nvfp4_load(blob + row_off_, S_, ib, wraw[part]);
+                else if constexpr (I8M_KQ_SHARE<T, RAW>) {
+                    // Q4_K / Q5_K, half stages: a stage is one super-block, so its header (d, dmin, the 12 scale bytes)
+                    // and Q5_K's 32 qh bytes are the same words for every part: part 0 reads them, the others only
+                    // their 32 code bytes (i8_load's q), and put_h() takes the rest from part 0
+                    if (part == 0) i8_load<T>(blob, i8_offs<T>(row_off_, ib & 3), 2 * S_ + (ib >> 2), wraw[0]);
+                    else {
+                        I8P const q = blob + (uint32_t) S_ * (T == 12 ? 144u : 176u) + row_off_ + (T == 12 ? 16u : 48u) + 32u * (uint32_t) (ib >> 1);
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) wraw[part][k] = i8_ldw(q + 4 * k);
+                    }
+                }
                 else i8_load<T>(blob, i8_offs<T>(row_off_, ib & 3), 2 * S_ + (ib >> 2), wraw[part]);
             }
         }
@@ -1215,7 +1237,14 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                         uint32_t w[I8NW<T>];
                         int m0, m1;
                         float base;
-                        i8_pack<T>(wraw[part], ib, w);
+                        if constexpr (I8M_KQ_SHARE<T, RAW>) {   // (fetch(): this part's codes, part 0's header and qh)
+                            uint32_t r[I8NR<T>];
+#pragma unroll
+                            for (int k = 0; k < I8NR<T>; ++k) r[k] = k < 8 ? wraw[part][k] : wraw[0][k];
+                            i8_pack<T>(r, ib, w);
+                        } else {
+                            i8_pack<T>(wraw[part], ib, w);
+                        }
                         i8_convert<T>(w, grid_rd, (const uint2*) s_sg, kv, q, m0, m1, base, ib, &mn);
                         f0 = base * (float) m0;
                         f1 = base * (float) m1;
