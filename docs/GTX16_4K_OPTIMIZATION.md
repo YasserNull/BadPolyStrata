@@ -585,3 +585,44 @@ python terminal/tools/ab_engine.py <config>.json A:exe=<old strata-poly> B:exe=<
 
 Run `poly_mmq_paths_test` first (dump with the old build, ref with the new one). If B is slower, build with
 `-DSTRATA_I8M_NO_IQ_SHARE` or `-DSTRATA_I8M_NO_KQ_SHARE` to find which part.
+
+## E13: the next stage's reads no longer wait before the products (Q8_0, Q6_K, Q3_K), and fewer spills (static check, not timed)
+
+- **Found in the compiled code** (`sm_75`, `STRATA_I8M_DOT4_CUDA`): the loaders of Q8_0, Q6_K and Q3_K
+  (`i8m_ldrun`) read whole aligned words and shift them into place right away, in `fetch`. A shift needs the loaded
+  words, so the warp waited for the next stage's reads at that point, before the products those reads were issued
+  ahead of. In every tile size the order was: loads, then shifts, then dp4a. IQ2_XS and IQ3_XXS (E12) already shift
+  in `put`.
+- **Why it matters for this model:** dense Q6_K goes through it when reading a prompt. So do the attention keys under
+  `STRATA_POLY_ATTN_I8=1`, as Q8_0.
+- **Change** (`I8M_AL`, half stages only):
+  - **Q8_0, Q6_K, Q3_K:** `fetch` keeps the aligned words as read (`wal`), and `put_h` shifts them, after the
+    products. The compiled code now has the loads followed directly by the dp4a, with the shifts between the
+    barriers of `put_h`.
+  - **Q8_0:** its 34-byte block (d, then the codes) is read as the 9 aligned words that hold it: d comes from the
+    first word, with no load of its own.
+  - **Q4_0 / IQ4_NL:** same as Q8_0, 5 words for 18 bytes, where 16-bit pairs took 9 registers.
+  - **IQ2_XXS / IQ3_S:** codes as whole words (as E12).
+  - **d shared:** Q3_K's hmask, scales and d, and the d of Q6_K, IQ2_XXS and IQ3_S, are read once for both of a
+    thread's sub-blocks.
+  - `-DSTRATA_I8M_NO_AL` builds without it, and its code is byte-for-byte E12's.
+- **Same bits:** a CPU copy of the old loaders and of the new `fetch` + `put_h` gave the same words in all 1,920
+  cases: Q4_0, Q8_0, Q3_K, Q6_K, IQ2_XXS, IQ3_S, every sub-block, 2 stages, 4 matrix alignments, 5 rows. The same
+  check confirms no new read goes past its block, or before the aligned word holding the block's first byte.
+- **Spill bytes**, 4-tile kernels unless marked (the original, before E10 → now, after E10–E13):
+
+  | Type | Original | Now | Type | Original | Now |
+  | --- | --- | --- | --- | --- | --- |
+  | Q5_K | 236 | 156 | Q8_0 | 40 | 8 |
+  | Q5_K (2 tiles) | 52 | 8 | Q2_0 | 40 | 4 |
+  | Q4_K | 108 | 100 | Q5_0 | 32 | 4 |
+  | Q3_K | 88 | 68 | IQ2_XXS | 44 | 20 |
+  | Q6_K | 72 | 64 | IQ4_XS | 48 | 20 |
+  | IQ3_XXS | 24 | 20 | IQ2_XS | 0 | 12 |
+  | IQ3_S | 0 | 20 | Q5_1 | 20 | 32 |
+
+  All types: 816 → 544 bytes. IQ2_XS, IQ3_S and Q5_1 spill more than at first; that's E10's seed register, and the
+  seed removes an integer add for every 4 or 8 dp4a in the products.
+- **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump then ref), and the prompt speed (4K and
+  16K) in alternating pairs with `-DSTRATA_I8M_NO_AL` as the A side. The gain expected from the removed wait is an
+  estimate, not a measurement: a few percent on the Q6_K and Q8_0 kernels.

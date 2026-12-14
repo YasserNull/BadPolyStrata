@@ -56,6 +56,10 @@ Without `STRATA_I8M_DOT4_CUDA` the build is the normal one.
   both sub-blocks. IQ3_XXS's 4-tile kernel spills 20 bytes (52 after the change above, 24 at first). Same bits;
   not yet measured on a card
   ([E12](GTX16_4K_OPTIMIZATION.md#e12-iq2_xs-and-iq3_xxs-aligned-code-reads-and-a-shared-d-static-check-not-timed)).
+- Q8_0, Q6_K and Q3_K: the next stage's weights are shifted into place after the products, not before, so the
+  reads no longer stop the warp before the products. Q4_0, IQ4_NL, IQ2_XXS and IQ3_S are read as whole words.
+  Spills of all types 816 → 544 bytes. Same bits; not yet measured on a card
+  ([E13](GTX16_4K_OPTIMIZATION.md#e13-the-next-stages-reads-no-longer-wait-before-the-products-q8_0-q6_k-q3_k-and-fewer-spills-static-check-not-timed)).
 
 ## Commits
 
