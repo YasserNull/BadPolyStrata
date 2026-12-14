@@ -626,3 +626,51 @@ Run `poly_mmq_paths_test` first (dump with the old build, ref with the new one).
 - **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump then ref), and the prompt speed (4K and
   16K) in alternating pairs with `-DSTRATA_I8M_NO_AL` as the A side. The gain expected from the removed wait is an
   estimate, not a measurement: a few percent on the Q6_K and Q8_0 kernels.
+
+## E14: Q4_K and Q5_K, no spill store waiting for the next stage's reads (static check, not timed)
+
+- **Found in the compiled code** (`sm_75`, `STRATA_I8M_DOT4_CUDA`): after E11, Q4_K's and Q5_K's 4-tile kernels
+  still spilled. The values they spilled were the next stage's words, which `fetch` had just asked for. A spill
+  store needs its word, so every stage the warp waited for the card's memory right after `fetch`, before the
+  products those reads were made ahead of. That is the same kind of wait E13 removed for other types.
+  - Per stage, inside the loop: Q4_K had 5 such spill stores and 19 spill loads. Q5_K had 11 and 32.
+- **Where it applies:** the kernels of 4 tiles of 16 rows, and Q5_K's of 2 (they were the ones that spilled).
+  - Grouped experts on a GTX 16 never take more than 4 tiles. So in a model whose experts are Q4_K or Q5_K, every
+    expert with 33–64 rows of a batch runs these kernels.
+  - In this model (UD-Q2_K_XL), Q5_K is in the dense matrices. They take 4 tiles only for a prompt piece of 33–64
+    tokens, and 2 tiles for 17–32. A longer piece uses the 8-tile kernel, which is unchanged.
+- **Change** (`I8M_KQ_LATE`, those kernels only):
+  - `fetch` keeps in registers only part 0's 32 code bytes. It asks for the cache lines of the header (and Q5_K's
+    qh) and of part 1's codes to be brought into L1. That is a prefetch: it holds no register, and nothing waits for it.
+  - `put_h` reads the header (and qh) there for each half, and part 1's codes for the second half.
+  - The products take a 32-value block as two 16-value halves, with the integer sums kept in between: 16 weight
+    registers at a time, not 32. Same dp4a in the same order, then the same float steps.
+  - Moving part 1's reads to before the first half's products was tried and dropped. The activations for the second
+    half are held there too, so it spilled more.
+  - `-DSTRATA_I8M_NO_KQ_LATE` builds without it, and its code is byte-for-byte E13's.
+- **Same bits:** the bytes are the same, and so are the integer and float steps. A CPU copy of the old reads
+  (`i8_load`) and the new ones gave the same words in all 48,000 cases: Q4_K and Q5_K, every sub-block, up to 8
+  stages, up to 6 rows, 65 matrix offsets. Every new read stays inside its row's super-block of that stage.
+- **Compiled result** (the 90 kernels of `i8_mma.cu`): only these 3 changed. The other 87 are byte-for-byte E13's.
+
+  | Kernel | Spill bytes (original → E13 → now) | Inside the loop, a stage: spill stores, spill loads (E13 → now) |
+  | --- | --- | --- |
+  | Q4_K, 4 tiles | 108 → 100 → 12 | 5, 19 → 0, 2 |
+  | Q5_K, 4 tiles | 236 → 156 → 12 | 11, 32 → 0, 2 |
+  | Q5_K, 2 tiles | 52 → 8 → 0 | 0, 2 → 0, 0 |
+
+  All types: 816 → 544 → 304 bytes. The 2 spill loads left in the loop are values that do not change between
+  stages, so they do not wait for memory.
+- **The cost, and what is not known:** `put_h` now reads 4 words more a stage for Q4_K (24, not 20) and 12 more
+  for Q5_K (40, not 28). Before each barrier of `put_h`, the warp waits for those reads. They should come from L1
+  through the prefetch, about as fast as the spill loads they replace. Whether the prefetched lines are still in L1
+  by then has not been checked on a card. Two blocks use about 48 KB of shared memory a multiprocessor, which
+  leaves L1 about 32 KB (an estimate from the sizes, not a measurement). If they are not, they come from
+  L2, which is slower. In the 4-tile kernels, the number of compiled instructions went up by 2% (Q4_K 4,701 → 4,789; Q5_K
+  4,845 → 4,925).
+- **Still to do on the card:**
+  - The bit check: `poly_mmq_paths_test` with `STRATA_MMQ_TEST_DUMP=DIR` on the E13 build, then
+    `STRATA_MMQ_TEST_REF=DIR` on this one.
+  - The prompt speed, in alternating pairs, with `-DSTRATA_I8M_NO_KQ_LATE` as the A side. Do it once on this model
+    with a prompt of 33–64 tokens, and once on a model with Q4_K or Q5_K experts.
+  - If it is slower, turn it off by default.

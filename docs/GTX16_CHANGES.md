@@ -60,6 +60,11 @@ Without `STRATA_I8M_DOT4_CUDA` the build is the normal one.
   reads no longer stop the warp before the products. Q4_0, IQ4_NL, IQ2_XXS and IQ3_S are read as whole words.
   Spills of all types 816 → 544 bytes. Same bits; not yet measured on a card
   ([E13](GTX16_4K_OPTIMIZATION.md#e13-the-next-stages-reads-no-longer-wait-before-the-products-q8_0-q6_k-q3_k-and-fewer-spills-static-check-not-timed)).
+- Q4_K and Q5_K (4 tiles, and Q5_K's 2): the next stage keeps only one sub-block's codes in registers. The header
+  and the other codes are read in `put_h`, from L1 after a prefetch. Spills: Q4_K 100 → 12 bytes, Q5_K 156 → 12.
+  No spill store left in the loop to wait for memory. Spills of all types 544 → 304 bytes. Same bits; not yet
+  measured on a card
+  ([E14](GTX16_4K_OPTIMIZATION.md#e14-q4_k-and-q5_k-no-spill-store-waiting-for-the-next-stages-reads-static-check-not-timed)).
 
 ## Commits
 

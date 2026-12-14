@@ -125,6 +125,21 @@ constexpr bool I8M_KQ_SHARE =
 #else
     (T == 12 || T == 13) && i8m_half_type<T>() && !RAW;
 #endif
+// With I8M_KQ_SHARE, the kernels that still spilled (Q4_K's and Q5_K's of 4 tiles, Q5_K's of 2): what they spilled
+// was the next stage's words fetch() had just asked for, and a spill store waits for its word to arrive, so the warp
+// waited for the card's memory before the products those words were read ahead of.  Here fetch() keeps in registers
+// only part 0's 32 code bytes, and has the cache lines of the header (and qh) and of part 1's code bytes brought into
+// L1 (a prefetch: no register, nothing to wait for); put_h() reads the header there, and in the second half part 1's
+// codes: 4 (Q4_K) or 12 (Q5_K) registers fewer across the products, and 8 more.  The products take a block's two
+// 16-value halves in turn (I8M_KQ_LATE in multiply_hf()), 4 registers fewer there.  The same bytes and the same
+// dp4a and float steps in the same order, so the same bits.  STRATA_I8M_NO_KQ_LATE builds without it.
+template <int T, int NJ, bool RAW>
+constexpr bool I8M_KQ_LATE =
+#if defined(STRATA_I8M_NO_KQ_LATE)
+    false && T == 0 && NJ == 0 && RAW;
+#else
+    I8M_KQ_SHARE<T, RAW> && (NJ == 4 || (T == 13 && NJ == 2));
+#endif
 // Half stages, IQ2_XS / IQ3_XXS: their super-blocks (74, 98 bytes) leave a sub-block's 8 code bytes only 2-byte
 // aligned, read as four 16-bit loads that each hold a register until put() joins them.  Read instead as the 3
 // aligned words that hold them (fetch()) and shifted into place in put_h(): 3 registers, 3 loads.  And d, the
@@ -384,6 +399,14 @@ __device__ __forceinline__ void i8m_ldrun(I8P p, uint32_t (&out)[N]) {
     w[N] = sh ? i8_ld16(b + 4 * N) : 0u;
 #pragma unroll
     for (int k = 0; k < N; ++k) out[k] = __funnelshift_r(w[k], w[k + 1], sh);
+}
+// Bring the cache line of p into L1 (no register, nothing to wait for).
+__device__ __forceinline__ void i8m_prefetch_l1(I8P p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+    asm volatile("prefetch.global.L1 [%0];" ::"l"(__cvta_generic_to_global((const void*) p)));
+#else
+    (void) p;
+#endif
 }
 // i8m_ldrun in two halves: the aligned words as read (N + 1, the last 0 for an aligned run), then the shift
 // (I8M_AL).  __ldg: the aligned address hides from the compiler that these are the read-only weights.
@@ -878,7 +901,19 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                     // Q4_K / Q5_K, half stages: a stage is one super-block, so its header (d, dmin, the 12 scale bytes)
                     // and Q5_K's 32 qh bytes are the same words for every part: part 0 reads them, the others only
                     // their 32 code bytes (i8_load's q), and put_h() takes the rest from part 0
-                    if (part == 0) i8_load<T>(blob, i8_offs<T>(row_off_, ib & 3), 2 * S_ + (ib >> 2), wraw[0]);
+                    if constexpr (I8M_KQ_LATE<T, NJ, RAW>) {
+                        I8P const sb = blob + (uint32_t) S_ * (T == 12 ? 144u : 176u) + row_off_;
+                        I8P const q = sb + (T == 12 ? 16u : 48u) + 32u * (uint32_t) (ib >> 1);
+                        if (part == 0) {
+#pragma unroll
+                            for (int k = 0; k < 8; ++k) wraw[0][k] = __ldg((const uint32_t*) q + k);
+                            i8m_prefetch_l1(sb);   // (the header and qh: bytes 0 .. 15, 0 .. 47 of the super-block)
+                            if constexpr (T == 13) i8m_prefetch_l1(sb + 44);
+                        } else {   // (part 1's codes: read in put_h(S, 1))
+                            i8m_prefetch_l1(q);
+                            i8m_prefetch_l1(q + 28);
+                        }
+                    } else if (part == 0) i8_load<T>(blob, i8_offs<T>(row_off_, ib & 3), 2 * S_ + (ib >> 2), wraw[0]);
                     else {
                         I8P const q = blob + (uint32_t) S_ * (T == 12 ? 144u : 176u) + row_off_ + (T == 12 ? 16u : 48u) + 32u * (uint32_t) (ib >> 1);
 #pragma unroll
@@ -1404,8 +1439,15 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                             i8_pack<T>(r, ib, w);
                         } else if constexpr (I8M_KQ_SHARE<T, RAW>) {   // (fetch(): this part's codes, part 0's header and qh)
                             uint32_t r[I8NR<T>];
+                            if constexpr (I8M_KQ_LATE<T, NJ, RAW>) {   // (the header, then Q5_K's qh: i8_load's r[8 ..])
+                                const uint32_t* const sb = (const uint32_t*) (blob + (uint32_t) S * (T == 12 ? 144u : 176u) + row_off);
+                                const uint32_t* const q = sb + (T == 12 ? 4 : 12) + 8 * (ib >> 1);
 #pragma unroll
-                            for (int k = 0; k < I8NR<T>; ++k) r[k] = k < 8 ? wraw[part][k] : wraw[0][k];
+                                for (int k = 0; k < I8NR<T>; ++k) r[k] = k >= 8 ? __ldg(sb + (k - 8)) : part == 0 ? wraw[0][k] : __ldg(q + k);
+                            } else {
+#pragma unroll
+                                for (int k = 0; k < I8NR<T>; ++k) r[k] = k < 8 ? wraw[part][k] : wraw[0][k];
+                            }
                             i8_pack<T>(r, ib, w);
                         } else {
                             i8_pack<T>(src, ib, w);
@@ -1483,6 +1525,62 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                     }
                 }
             } else {
+                if constexpr (I8M_KQ_LATE<T, NJ, RAW>) {
+                // I8M_KQ_LATE: a block's two 16-value halves in turn, the int sums kept between them (c), so that a thread
+                // holds 4 weight words of each of its 4 rows at a time, not 8.  The same dp4a in the same order (the first
+                // half's from I8M_I2F_SEED, the second's from that), then the same float terms: the same bits.
+#pragma unroll UNK
+                for (int kb = 0; kb < 4; ++kb) {
+                    uint4 wv[4];
+                    float w[4], mn[4];
+                    int c[4][TJ];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int r = wg + 16 * i;
+                        wv[i] = *(const uint4*) (s_w + r * LDW + 8 * kb);
+                    }
+#pragma unroll
+                    for (int j = 0; j < TJ; ++j) {
+                        const int m = ag + 16 * j;
+                        if (!FULL && 16 * j + ag0 >= ntok) break;
+                        const uint4 xa = *(const uint4*) (s_x + m * LDW + 8 * kb);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            c[i][j] = __dp4a((int) xa.w, (int) wv[i].w, __dp4a((int) xa.z, (int) wv[i].z,
+                                      __dp4a((int) xa.y, (int) wv[i].y, __dp4a((int) xa.x, (int) wv[i].x, I8M_I2F_SEED))));
+                    }
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int r = wg + 16 * i;
+                        wv[i] = *(const uint4*) (s_w + r * LDW + 8 * kb + 4);
+                        mn[i] = 0.0f;
+                        if constexpr (SM::PK) {
+                            const float2 v = *(const float2*) (s_ws + r * LDS + 2 * kb);
+                            w[i] = v.x;
+                            mn[i] = v.y;
+                        } else {
+                            w[i] = s_ws[r * LDS + kb];
+                            if constexpr (HAS_MIN) mn[i] = s_wm[r * LDB + kb];
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < TJ; ++j) {
+                        const int m = ag + 16 * j;
+                        if (!FULL && 16 * j + ag0 >= ntok) break;
+                        const uint4 xb = *(const uint4*) (s_x + m * LDW + 8 * kb + 4);
+                        const float xs = s_xq[kb * XSTR + m];
+                        float sm = 0.0f;
+                        if constexpr (HAS_MIN) sm = s_xq[kb * XSTR + MT + m];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int ci = __dp4a((int) xb.w, (int) wv[i].w, __dp4a((int) xb.z, (int) wv[i].z,
+                                           __dp4a((int) xb.y, (int) wv[i].y, __dp4a((int) xb.x, (int) wv[i].x, c[i][j]))));
+                            acc[i][j] = fmaf(i8m_i2f_seeded(ci), w[i] * xs, acc[i][j]);
+                            if constexpr (HAS_MIN) acc[i][j] = fmaf(mn[i], sm, acc[i][j]);
+                        }
+                    }
+                }
+                } else {
 #pragma unroll UNK
                 for (int kb = 0; kb < 4; ++kb) {   // a 32-value block of the half
                     uint4 wa[4], wb[4];
@@ -1516,6 +1614,7 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                             if constexpr (HAS_MIN) acc[i][j] = fmaf(mn[i], sm, acc[i][j]);
                         }
                     }
+                }
                 }
             }
         }
