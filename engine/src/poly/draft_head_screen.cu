@@ -1444,4 +1444,48 @@ void draft_head_screen_sample_topk16(const float* top_val, const int32_t* top_to
     check_screen_err("sample_topk16");
 }
 
+
+// ============================================================================
+// Main-head picks from the screen (Qwen35 STRATA_POLY_HEAD_SCREEN): {token, 1.0f} pairs, and the check counts
+// ============================================================================
+
+namespace {
+
+__global__ void screen_write_picks_kernel(const int32_t* __restrict__ tok, int rows, int32_t* __restrict__ out) {
+    const int r = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= rows) return;
+    const int32_t t = tok[r];
+    out[2 * r] = t >= 0 ? t : 0;           // no candidate at all (every score not finite): row 0, as likeliest()
+    out[2 * r + 1] = __float_as_int(1.0f);
+}
+
+__global__ void screen_count_misses_kernel(const int32_t* __restrict__ full, const int32_t* __restrict__ tok,
+                                           int rows, unsigned long long* counters) {
+    if (threadIdx.x != 0) return;
+    unsigned long long miss = 0;
+    for (int r = 0; r < rows; ++r) {
+        const int32_t t = tok[r] >= 0 ? tok[r] : 0;
+        miss += full[2 * r] != t;
+    }
+    atomicAdd(counters, (unsigned long long) rows);
+    if (miss) atomicAdd(counters + 1, miss);
+}
+
+}  // namespace
+
+void draft_head_screen_write_picks(const int32_t* tok, int rows, void* out_pairs, void* stream) {
+    if (rows <= 0) return;
+    screen_write_picks_kernel<<<(rows + 31) / 32, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        tok, rows, static_cast<int32_t*>(out_pairs));
+    check_screen_err("write_picks");
+}
+
+void draft_head_screen_count_misses(const void* full_pairs, const int32_t* tok, int rows,
+                                    unsigned long long* counters, void* stream) {
+    if (rows <= 0) return;
+    screen_count_misses_kernel<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const int32_t*>(full_pairs), tok, rows, counters);
+    check_screen_err("count_misses");
+}
+
 }  // namespace strata::poly

@@ -10,6 +10,10 @@
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#include "draft_head_screen.hpp"
+#include "vram_physical.hpp"
+#endif
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #endif
@@ -45,6 +49,15 @@ void Qwen35::begin_pass() {
 }
 
 Qwen35::~Qwen35() {
+    if (head_screen_count_h_) {   // STRATA_POLY_HEAD_SCREEN=check: what the run counted
+        if (st_) cudaStreamSynchronize(cs(st_));
+        const volatile unsigned long long* c = head_screen_count_h_;
+        const unsigned long long n = c[0], d = c[1];
+        std::fprintf(stderr,
+                     "strata-poly: STRATA_POLY_HEAD_SCREEN=check: %llu picks compared, %llu differ from the full head "
+                     "(%.4f%%)\n",
+                     n, d, n ? 100.0 * (double) d / (double) n : 0.0);
+    }
     for (auto& p : basinkvs_) if (p) p->destroy();
     basinkvs_.clear();
     basin_store_.reset();
@@ -2166,6 +2179,100 @@ size_t Qwen35::cow_prefix_bytes(uint64_t id) const {
 
 void Qwen35::release_cow_prefix(uint64_t id) {
     if (basin_store_ && id != 0) basin_store_->release_prefix(id);
+}
+
+// STRATA_POLY_HEAD_SCREEN.  The greedy pick (eval_picks(), window(), step_picks()) reads the whole output matrix,
+// 286 MB of Q4_K for Qwen3.6-35B-A3B's 248,320 rows: 1.25 ms a token on a GTX 1660 Ti (docs/GTX16_4K_OPTIMIZATION.md,
+// E4).  The screen (draft_head_screen.cu, the drafters' since W1-B) scores a 2-bit copy of every row instead, 152 MiB
+// for those rows, with dp4a on sm_75 and int8 mma from sm_80, then scores the rows within 12 logits of its best again
+// from the matrix itself (128 at most) and picks the best of those, the lower row on a tie.
+//
+// Not the same bits as the full head.  The pick is the full head's when the full head's best row is among the rows
+// scored again; nothing proves it is, and the rows scored again use fp32 inputs where lin() uses q8_1, so a near tie
+// can go the other way.  check measures how often the picks differ on a real run, and changes no pick.
+void Qwen35::prepare_lm_head() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (head_screen_) return;
+    const char* e = std::getenv("STRATA_POLY_HEAD_SCREEN");
+    if (!e || !*e || std::strcmp(e, "0") == 0) return;
+    const int mode = std::strcmp(e, "1") == 0 ? 1 : std::strcmp(e, "check") == 0 ? 2 : 0;
+    if (mode == 0) {
+        std::fprintf(stderr, "strata-poly: STRATA_POLY_HEAD_SCREEN=%s not understood (1 or check): off\n", e);
+        return;
+    }
+    if (!output_.p) return;   // a layer split's card without the output matrix
+    const int n_in = output_.n_in;
+    const int64_t n_rows = n_vocab_;
+    if (output_.n_out != n_vocab_ || output_.scale != 1.0f || !draft_head_screen_supported(output_.type, n_in)) {
+        std::fprintf(stderr,
+                     "strata-poly: STRATA_POLY_HEAD_SCREEN skipped: output matrix type %u, %d x %d, not one the "
+                     "screen takes (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K; width 512, 1024, 2048 or 3072)\n",
+                     (unsigned) output_.type, output_.n_out, n_in);
+        return;
+    }
+    const size_t screen_b = draft_head_screen_bytes(n_in, n_rows);
+    const size_t scratch_b = draft_head_screen_topk_scratch_bytes(n_rows, kHeadScreenRows);
+    const size_t xq_b = (size_t) kHeadScreenRows * kernels::native_q8_1_bytes(n_in);
+    const size_t logits_b = mode == 2 ? (size_t) kHeadScreenRows * (size_t) n_rows * sizeof(float) : 0;
+    const size_t need = screen_b + scratch_b + xq_b + logits_b + 2 * (size_t) kHeadScreenRows * 4;
+    sync_st("head screen");
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);
+    constexpr size_t kGuardBytes = size_t(512) << 20;
+    if (free_b < need + kGuardBytes) {
+        std::fprintf(stderr, "strata-poly: STRATA_POLY_HEAD_SCREEN skipped (need %.0f MiB + 512 MiB guard, %.0f MiB free)\n",
+                     need / 1048576.0, free_b / 1048576.0);
+        return;
+    }
+    head_screen_ = dmalloc(screen_b, "the head screen");
+    head_screen_scratch_ = dmalloc(scratch_b, "the head screen");
+    head_screen_xq_ = dmalloc(xq_b, "the head screen");
+    head_screen_val_ = (float*) dmalloc((size_t) kHeadScreenRows * sizeof(float), "the head screen");
+    head_screen_tok_ = (int32_t*) dmalloc((size_t) kHeadScreenRows * sizeof(int32_t), "the head screen");
+    if (mode == 2) {
+        head_screen_logits_ = (float*) dmalloc(logits_b, "the head screen check");
+        head_screen_count_h_ = (unsigned long long*) hmalloc(2 * sizeof(unsigned long long), "the head screen check", true);
+        head_screen_count_h_[0] = head_screen_count_h_[1] = 0;
+        void* dp = nullptr;
+        ck(cudaHostGetDevicePointer(&dp, head_screen_count_h_, 0), "the head screen check");
+        head_screen_count_d_ = (unsigned long long*) dp;
+    }
+    draft_head_screen_pack(output_.p, output_.type, n_in, n_rows, nullptr, n_rows, head_screen_, st_);
+    sync_st("head screen pack");
+    head_screen_mode_ = mode;
+    std::fprintf(stderr,
+                 "strata-poly: STRATA_POLY_HEAD_SCREEN=%s active (type %u, %lld x %d, %.1f MiB 2-bit copy%s)\n", e,
+                 (unsigned) output_.type, (long long) n_rows, n_in, screen_b / 1048576.0,
+                 mode == 2 ? ", picks stay the full head's" : "");
+#endif
+}
+
+bool Qwen35::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!head_screen_mode_ || !h || !out || rows < 1 || rows > kHeadScreenRows || opt_.dump) return false;
+    const int n_in = output_.n_in;
+    // rows of n_in back to back: one flat vector gives the same blocks as `rows` columns (q8_1 blocks of 32)
+    kernels::native_quantize_q8_1(h, head_screen_xq_, n_in * rows, 1, st_);
+    draft_head_screen_topk(head_screen_, output_.p, output_.type, head_screen_xq_, h, n_in, n_vocab_, rows, 1, 1.0f,
+                           nullptr, head_screen_scratch_, head_screen_val_, head_screen_tok_, st_);
+    if (head_screen_mode_ == 1) {
+        draft_head_screen_write_picks(head_screen_tok_, rows, out, st_);
+        return true;
+    }
+    // check: the picks are the full head's, as without the switch; the screen's are only compared with them
+    lin(output_, h, head_screen_logits_, rows);
+    finish_logits(head_screen_logits_, rows);
+    likeliest_rows(head_screen_logits_, n_vocab_, rows, out, st_);
+    draft_head_screen_count_misses(out, head_screen_tok_, rows, head_screen_count_d_, st_);
+    return true;
+#else
+    (void) h, (void) rows, (void) out;
+    return false;
+#endif
 }
 
 }  // namespace strata::poly

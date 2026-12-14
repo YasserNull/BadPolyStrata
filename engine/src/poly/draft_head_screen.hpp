@@ -128,6 +128,15 @@ void draft_head_screen_sample_topk16(const float* top_val, const int32_t* top_to
                                      uint64_t seed, uint64_t counter, int32_t* out_id, float* out_prob,
                                      int32_t* out_q_ids, float* out_q_p, void* stream);
 
+/// The main head's picks from `draft_head_screen_topk(..., k = 1, ...)`'s tokens: `rows` pairs {token, 1.0f} (the layout
+/// of kernels' Likeliest) into `out_pairs`; a token of -1 (no finite score) becomes 0.  Device pointers; capturable.
+void draft_head_screen_write_picks(const int32_t* tok, int rows, void* out_pairs, void* stream);
+
+/// STRATA_POLY_HEAD_SCREEN=check: counters[0] += rows, counters[1] += the rows whose full-head pick (`full_pairs`,
+/// Likeliest pairs) is not the screen's token (`tok`, k = 1).  `counters` may be mapped host memory.  Capturable.
+void draft_head_screen_count_misses(const void* full_pairs, const int32_t* tok, int rows,
+                                    unsigned long long* counters, void* stream);
+
 #else
 
 inline void draft_head_screen_pack(const void*, uint32_t, int, int64_t, const int32_t*, int64_t, void*, void*) {}
@@ -135,6 +144,8 @@ inline void draft_head_screen_topk(const void*, const void*, uint32_t, const voi
                                    int, float, const int32_t*, void*, float*, int32_t*, void*) {}
 inline void draft_head_screen_top1(const void*, const void*, uint32_t, const void*, const float*, int, int64_t, float,
                                    const int32_t*, void*, int32_t*, float*, float*, void*) {}
+inline void draft_head_screen_write_picks(const int32_t*, int, void*, void*) {}
+inline void draft_head_screen_count_misses(const void*, const int32_t*, int, unsigned long long*, void*) {}
 
 #endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
 

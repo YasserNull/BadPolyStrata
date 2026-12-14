@@ -839,3 +839,36 @@ Run `poly_mmq_paths_test` first (dump with the old build, ref with the new one).
   removed, and they hit L1.
 - **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump on the E18 build, ref on this one). Then
   the prompt speed (4K) in alternating pairs, with `-DSTRATA_I8M_NO_SPLIT16_IQ3` as the A side.
+
+## E20: a 2-bit screen for the output head's greedy pick (static check, not built, not timed)
+
+- **Why:** the greedy pick reads the whole output head every token: Q4_K, 248,320 × 2048, 286 MB, 1.25 ms with
+  `STRATA_POLY_MMVQ_ROWS4=1` (E4), about 8% of a token at 63 tok/s. Only the best row is needed.
+- **Idea**, from basalt (`q80_screen`): keep a 2-bit copy of every row, score all rows from the copy, then score
+  again from the real head only the rows near the copy's best, and pick the best of those.
+- **What was there already:** `draft_head_screen.cu` does exactly this for the drafters (DMTP, DFlash2), with a dp4a
+  path for `sm_75`, and it takes Q4_K heads of width 2048. Qwen3.5/3.6's own pick did not use it.
+- **Change** (`STRATA_POLY_HEAD_SCREEN`, Qwen3.5/3.6 only, CUDA only):
+  - At load, before the expert cache is sized, the head is packed into the 2-bit copy (152 MiB for this model).
+  - `=1`: the pick (`eval_picks()`, `window()`, `step_picks()`, up to 32 rows a call) comes from the screen. All rows
+    are scored from the copy in one read; every row within 12 logits of the copy's best (up to 8 a 32-row tile,
+    128 in all) is scored again from the head in fp32; the best wins, the lower row on a tie.
+  - `=check`: the picks stay the full head's, so the output is unchanged. The screen runs beside it, and the engine
+    prints `STRATA_POLY_HEAD_SCREEN=check: N picks compared, M differ` when it closes. Slower than both.
+  - Off (unset or `0`): nothing is packed or allocated, and every pick is the full head's as before.
+- **Not the same bits.** The pick is the full head's when the full head's best row is among the rows scored again.
+  Nothing proves that it is: a 2-bit copy's score can be off by more than 12 logits in theory. Also, the rows are
+  scored again with fp32 inputs, where the full head uses q8_1 inputs, so two rows that nearly tie can swap.
+  `check` measures how often this happens on real text.
+- **Expected gain (estimate):** the copy is 159 MB against 286 MB. At the head kernel's 182–230 GB/s that is
+  0.7–0.9 ms against 1.25 ms, so 0.35–0.5 ms a token, about 2–3%. The 152 MiB come out of the expert cache, which
+  can cost some of that back in expert misses. This is lower than the 0.6–0.7 ms in the first estimate, which did not
+  count the copy's scales.
+- **Not done here:** this container has no CUDA, so the code was not compiled. The existing kernel test
+  (`draft_head_screen_test`) covers the screen itself on random weights.
+- **To do on the card:**
+  1. Build, then run `draft_head_screen_test`.
+  2. A normal writing run with `STRATA_POLY_HEAD_SCREEN=check`, without `--follow` (with `--follow` the pick is not
+     made on the card). Read the `differ` line at the end. Any difference changes the text from that token on.
+  3. If it says 0 or very close: A/B in alternating pairs, A without the switch, B with `=1`, both with
+     `STRATA_POLY_MMVQ_ROWS4=1`. Compare tok/s and VRAM hits.

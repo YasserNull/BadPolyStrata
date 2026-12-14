@@ -90,6 +90,10 @@ protected:
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
+    // Opt-in STRATA_POLY_HEAD_SCREEN: the greedy pick from a 2-bit copy of the output matrix (draft_head_screen),
+    // the rows near its best scored again from the matrix itself.  Off: nothing is built and every pick is lin()'s.
+    void prepare_lm_head() override;
+    bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 
 private:
     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
@@ -231,7 +235,18 @@ private:
     uint16_t* basin_stage_k_ = nullptr;
     uint16_t* basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;
-
+    // STRATA_POLY_HEAD_SCREEN (prepare_lm_head()): 1 picks from the screen; check picks from the full output matrix
+    // as before, scores the screen beside it and counts where the two picks differ (printed when the engine closes)
+    int head_screen_mode_ = 0;                      ///< 0 off, 1 the screen's pick, 2 check
+    void* head_screen_ = nullptr;                   ///< the 2-bit copy of output_ (draft_head_screen_bytes())
+    void* head_screen_scratch_ = nullptr;           ///< draft_head_screen_topk()'s scratch for kHeadScreenRows columns
+    void* head_screen_xq_ = nullptr;                ///< its q8_1 inputs, kHeadScreenRows rows (xq_ stays the step's)
+    float* head_screen_val_ = nullptr;              ///< the best exact logit a row (k = 1)
+    int32_t* head_screen_tok_ = nullptr;            ///< its token
+    float* head_screen_logits_ = nullptr;           ///< check: the full head's logits, kHeadScreenRows rows
+    unsigned long long* head_screen_count_h_ = nullptr;   ///< check: {rows compared, rows that differ}, mapped
+    unsigned long long* head_screen_count_d_ = nullptr;   ///< ...its device address
+    static constexpr int kHeadScreenRows = 32;      ///< rows a call at most (native_quantize_q8_1's columns)
 };
 
 }  // namespace strata::poly
