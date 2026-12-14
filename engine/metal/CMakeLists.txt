@@ -286,7 +286,7 @@ if(STRATA_METAL_POLY)
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_quant)
   add_executable(strata-poly ${S}/poly/cold_lut_cache.cpp ${S}/poly/main.cpp ${S}/poly/engine.cpp ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp
     ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
-    ${S}/poly/kolibri1.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
+    ${S}/poly/kolibri1.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/nvq2.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
     ${S}/poly/conversation_disk_store.cpp ${S}/poly/win_direct_io.cpp
     ${S}/ngram/ple_reader.cpp ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
     ${S}/core/conversation_memory.cpp ${S}/core/conversation_file.cpp ${S}/spec/draft_policy.cpp
@@ -489,7 +489,7 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   add_test(NAME poly_wide_cap_test COMMAND poly_wide_cap_test)
   set_tests_properties(poly_wide_cap_test PROPERTIES LABELS "metal;poly;cpu")
   find_package(Threads REQUIRED)
-  add_executable(poly_cpu_x4_test ${S}/poly/cpu_x4_test.cpp ${S}/poly/cpu_experts.cpp)
+  add_executable(poly_cpu_x4_test ${S}/poly/cpu_x4_test.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/nvq2.cpp)
   target_include_directories(poly_cpu_x4_test PRIVATE ${S}/poly)
   target_link_libraries(poly_cpu_x4_test PRIVATE strata_quant Threads::Threads)
   add_test(NAME poly_cpu_x4_test COMMAND poly_cpu_x4_test)

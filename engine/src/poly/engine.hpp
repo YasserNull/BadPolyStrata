@@ -17,6 +17,7 @@
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
+#include "nvq2.hpp"
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
 #include "cpu_experts_sme.hpp"
 #endif
@@ -303,6 +304,12 @@ struct Options {
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
     std::vector<int> stage_vram_pool_mib; ///< optional per-stage VRAM pool caps (MiB) for --layer-split elastic KV
+    std::string nvq_experts;      ///< --nvq-experts PATH (opt-in): every layer's routed experts from an NVQ2 file
+                                  ///< (nvq2.hpp: the qwen4-phone pack's .nvq) in place of the GGUF's, computed on the
+                                  ///< CPU (gpu_experts is turned off); empty: the GGUF's experts, as before
+    std::vector<std::string> dense_overrides;   ///< --dense-gguf A,B,... (opt-in): a tensor that one of these GGUF
+                                  ///< files has is taken from the first of them that has it, ahead of the model's own
+                                  ///< files (the qwen4-phone pack's dense files); empty: none, as before
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -1357,6 +1364,10 @@ protected:
     float shape_f(const char* key) const;
     void load_shape();
     void read_expert_weights(const Shards& source, int il, Layer& L) const;
+    /// --nvq-experts: maps the file, turns the GPU's expert cache off and refuses the options that need GGUF experts.
+    void open_nvq_experts();
+    /// --nvq-experts: the router's expert count in place of a pruned trunk's metadata, and the file's shapes checked.
+    void check_nvq_shape();
     void load_moe(int il, bool shared = true);
     void alloc();
     void shared_scratch();
@@ -1803,6 +1814,7 @@ protected:
     Options opt_;
     std::unique_ptr<Shards> gg_;
     std::unique_ptr<Shards> dg_;      ///< Options::draft_model, while the draft block is read from it
+    std::unique_ptr<Nvq2File> nvq_;   ///< Options::nvq_experts, mapped for the whole run (open_nvq_experts())
     const Shards* block_ = nullptr;   ///< the file the draft block is in: gg_ or dg_
     std::shared_ptr<Workers> workers_;   ///< on several cards, one for all of them: they take turns
     std::unique_ptr<Aside> aside_;       ///< hands the card a call's cached experts while the workers do the CPU's

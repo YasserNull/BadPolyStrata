@@ -4642,6 +4642,10 @@ void usage() {
                  "  --expert-profile FILE  expert use counts: read to choose the cached experts, written back on\n"
                  "                         exit and by --serve after an answer, every 10 s at most\n"
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
+                 "  --nvq-experts PATH     opt-in, qwen4exp: the routed experts from an NVQ2 file (the qwen4-phone\n"
+                 "                         pack's .nvq) in place of the GGUF's; they run on the CPU (docs/models/qwen4-phone.md)\n"
+                 "  --dense-gguf A,B,...   opt-in: a tensor one of these GGUF files has is taken from the first of\n"
+                 "                         them that has it, ahead of the model's own files (the pack's dense files)\n"
                  "  --any-node             on a PC with several NUMA nodes, let the CPU threads run on any of them\n"
                  "                         (default: on the node whose memory holds most of the experts)\n"
                  "  --pin-workers MODE     Linux: keep each CPU thread on one CPU.  auto: one thread a performance\n"
@@ -5257,6 +5261,16 @@ int main(int argc, char** argv) {
         }
         else if (a == "--shared-prefix-dir") cache.shared_prefix_dir = val();
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
+        else if (a == "--nvq-experts") o.nvq_experts = val();
+        else if (a == "--dense-gguf") {
+            std::stringstream list(val());
+            for (std::string item; std::getline(list, item, ',');)
+                if (!item.empty()) o.dense_overrides.push_back(item);
+            if (o.dense_overrides.empty()) {
+                std::fprintf(stderr, "strata-poly: --dense-gguf needs one or more files, separated by commas\n");
+                std::exit(2);
+            }
+        }
         else if (a == "--any-node") o.stay_near = false;
         else if (a == "--pin-workers") o.pin_workers = val();
         else if (a == "--lock-experts") o.lock_experts = true;

@@ -324,8 +324,10 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
 // metadata, and a tensor is in the file that lists it.
 class Shards {
 public:
+    /// overrides (--dense-gguf, opt-in): GGUF files whose tensors come first, the first of them that has a tensor
+    /// winning; the metadata stays the model's (the first file's).  Empty: as without.
     explicit Shards(const std::string& path, const std::vector<std::string>& extras = {},
-                    bool allow_missing_tail = false) {
+                    bool allow_missing_tail = false, const std::vector<std::string>& overrides = {}) {
         files_.push_back(std::make_unique<GgufFile>(path));
         paths_.push_back(path);
         // --shard PATH (repeatable): renamed or metadata-stripped splits name their
@@ -370,7 +372,24 @@ public:
             for (const TensorInfo& t : f->tensors())
                 if (!where_.emplace(t.name, Where{&t, f.get()}).second)
                     throw std::runtime_error("tensor " + t.name + " is in two of the model's files");
+        for (const auto& p : overrides) {
+            files_.push_back(std::make_unique<GgufFile>(p));
+            paths_.push_back(p);
+            const GgufFile* f = files_.back().get();
+            for (const TensorInfo& t : f->tensors()) {
+                const auto it = where_.find(t.name);
+                if (it == where_.end()) {
+                    where_.emplace(t.name, Where{&t, f, true});
+                    ++overridden_;
+                } else if (!it->second.over) {   // ahead of the model's own file; an earlier override keeps its own
+                    it->second = Where{&t, f, true};
+                    ++overridden_;
+                }
+            }
+        }
     }
+    /// Tensors taken from the override files (they are counted once, by the file that wins).
+    size_t overridden() const { return overridden_; }
 
     const MetaValue* get(const std::string& key) const { return files_[0]->get(key); }
     const std::vector<std::string>& paths() const { return paths_; }
@@ -427,10 +446,12 @@ private:
     struct Where {
         const TensorInfo* t;
         const GgufFile* file;
+        bool over = false;   ///< from an override file
     };
     std::vector<std::unique_ptr<GgufFile>> files_;
     std::vector<std::string> paths_;
     std::unordered_map<std::string, Where> where_;
+    size_t overridden_ = 0;
 };
 
 }  // namespace strata::poly

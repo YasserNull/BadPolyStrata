@@ -4393,6 +4393,7 @@ void Engine::load_shape() {
     n_ff_exp_ = shape_i("expert_feed_forward_length");
     const MetaValue* shexp = meta_in(*gg_, "expert_shared_feed_forward_length");
     n_ff_shexp_ = shexp ? (int) shexp->u : n_ff_exp_;
+    if (nvq_) check_nvq_shape();
 
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
@@ -4411,7 +4412,66 @@ void Engine::load_shape() {
     }
 }
 
+// --nvq-experts (opt-in): the qwen4-phone pack's NVQ2 experts.  They have CPU products only (nvq2.hpp), so the
+// card keeps no experts: what --no-gpu-experts does.  The options below read or copy experts in a GGUF's types and
+// are refused rather than left to meet a type they do not know.
+void Engine::open_nvq_experts() {
+    if (!nvq2_type_free())
+        throw std::runtime_error("--nvq-experts: the quant table now has a type numbered " + std::to_string(kTypeNVQ2) +
+                                 "; NVQ2 needs another number (nvq2.hpp)");
+    const auto refuse = [](bool on, const char* what) {
+        if (on) throw std::runtime_error(std::string("--nvq-experts cannot be used with ") + what);
+    };
+    refuse(opt_.cold_lut || opt_.cold_q2_lut, "--cold-lut or --cold-q2-lut");
+    refuse(opt_.expert_gpu >= 0, "--expert-gpu");
+    refuse(!opt_.layer_split.empty(), "--layer-split");
+    refuse(opt_.lock_experts, "--lock-experts");
+    nvq_ = std::make_unique<Nvq2File>(opt_.nvq_experts);
+    if (opt_.gpu_experts)
+        std::fprintf(stderr, "strata-poly: --nvq-experts: the routed experts run on the CPU (as --no-gpu-experts)\n");
+    opt_.gpu_experts = false;
+    std::fprintf(stderr, "strata-poly: --nvq-experts %s: %d layers of %d experts, NVQ2 products on %s\n",
+                 opt_.nvq_experts.c_str(), nvq_->n_layer(), nvq_->n_expert(), nvq2_isa());
+}
+
+// A trunk pruned to fewer experts (the qwen4-phone pack's was pruned to 192 a layer) still says so in its metadata,
+// while its router, from --dense-gguf, and the NVQ2 file have every expert: the router decides, and must agree with
+// the file.
+void Engine::check_nvq_shape() {
+    const TensorInfo* gate = nullptr;
+    int at = -1;
+    for (int il = 0; il < n_layer_ && !gate; ++il)
+        if ((gate = tensor_in(*gg_, il, "ffn_gate_inp.weight"))) at = il;
+    if (!gate || gate->shape.size() != 2 || (int64_t) gate->shape[0] != n_embd_)
+        throw std::runtime_error("--nvq-experts: the model has no router of " + std::to_string(n_embd_) + " inputs" +
+                                 (gate ? " (" + gate->name + " is " + shape_of(*gate) + ")" : std::string()));
+    const int routed = (int) gate->shape[1];
+    if (routed != nvq_->n_expert())
+        throw std::runtime_error("--nvq-experts: " + blk(at, "ffn_gate_inp.weight") + " routes to " +
+                                 std::to_string(routed) + " experts, " + opt_.nvq_experts + " has " +
+                                 std::to_string(nvq_->n_expert()) +
+                                 ": give the router of all of them with --dense-gguf (router-e256.gguf in the pack)");
+    if (routed != n_expert_) {
+        std::fprintf(stderr, "strata-poly: --nvq-experts: the file's metadata says %d experts, its router and the NVQ2 "
+                             "file have %d: %d it is\n", n_expert_, routed, routed);
+        n_expert_ = routed;
+    }
+    nvq_->check_shapes(n_layer_, n_embd_, n_ff_exp_);
+}
+
 void Engine::read_expert_weights(const Shards& g, int il, Layer& L) const {
+    // --nvq-experts: the model's layers' experts from the NVQ2 file (the draft block's, after them, from its GGUF)
+    if (nvq_ && &g == gg_.get() && il < n_layer_) {
+        const Nvq2File::Entry eg = nvq_->entry(il, 0), eu = nvq_->entry(il, 1), ed = nvq_->entry(il, 2);
+        L.gu_type = L.u_type = L.d_type = kTypeNVQ2;
+        L.gu_bytes = L.gu_stride = (size_t) eg.expert_bytes;
+        L.u_bytes = L.u_stride = (size_t) eu.expert_bytes;
+        L.d_bytes = (size_t) ed.expert_bytes;
+        L.exp_gate = nvq_->data(il, 0);
+        L.exp_up = nvq_->data(il, 1);
+        L.exp_down = nvq_->data(il, 2);
+        return;
+    }
     auto exps = [&](const char* n, int64_t n_in, int64_t rows) -> const TensorInfo& {
         const TensorInfo* t = tensor_in(g, il, n);
         if (!t) throw std::runtime_error("the GGUF has no tensor " + blk(il, n));
@@ -4469,7 +4529,8 @@ void Engine::load_moe(int il, bool shared) {
 
     read_expert_weights(block_ && il >= n_layer_ ? *block_ : *gg_, il, L);
     L.gu_step = L.gu2();
-    if (L.mixed() || L.gu_step % 16 != 0) {   // Flint NanoPlus: 335,872 + 270,336 bytes, whole blocks of neither IQ2_S (82) nor IQ2_XXS (66); 16B for cp.async
+    // (NVQ2 experts are never staged to the card: no block size to round to)
+    if (L.gu_type != kTypeNVQ2 && (L.mixed() || L.gu_step % 16 != 0)) {   // Flint NanoPlus: 335,872 + 270,336 bytes, whole blocks of neither IQ2_S (82) nor IQ2_XXS (66); 16B for cp.async
         const size_t unit = std::lcm(std::lcm(type_block_bytes(L.gu_type), type_block_bytes(L.u_type)),
                                      size_t(16));
         L.gu_step = (L.gu_step + unit - 1) / unit * unit;
@@ -4577,6 +4638,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     const bool qwen4 = name == "qwen4exp";
     if (!o.ple_gguf.empty() && !qwen4)
         throw std::runtime_error("--ple-gguf is supported only for qwen4exp; this is a '" + name + "' model");
+    if (!o.nvq_experts.empty() && !qwen4)
+        throw std::runtime_error("--nvq-experts is supported only for qwen4exp (the qwen4-phone pack); this is a '" +
+                                 name + "' model");
     if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
         name != "laguna" && name != "inkling2_loop" &&
         name != "inkling2")
@@ -8257,7 +8321,11 @@ void Engine::load(const Options& o) {
     if (requested_stream_stage)
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
-    gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty());
+    gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty(), opt_.dense_overrides);
+    if (!opt_.dense_overrides.empty())
+        std::fprintf(stderr, "strata-poly: --dense-gguf: %zu tensors from %zu files, ahead of the model's own\n",
+                     gg_->overridden(), opt_.dense_overrides.size());
+    if (!opt_.nvq_experts.empty()) open_nvq_experts();
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !is_external_draft(opt_.draft_model))
         dg_ = std::make_unique<Shards>(opt_.draft_model);
 #if defined(STRATA_GPU_METAL)
@@ -9284,6 +9352,8 @@ void Engine::load(const Options& o) {
             for (size_t i = 0; i < v.size(); ++i)
                 if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
         }
+        // the NVQ2 experts' file, so that the RAM pool reads them as it reads a GGUF's
+        if (nvq_) views_.push_back({nvq_->base(), (size_t) nvq_->size(), nvq_->path()});
     }
     build_cold_lut(lut_budget_bytes, have_selected_lut ? &selected_lut_experts : nullptr);
     if (!bounded_pinned_ && !soft_mmap_ && (opt_.cold_lut || opt_.cold_q2_lut)) init_unbounded_cold_pool(false);

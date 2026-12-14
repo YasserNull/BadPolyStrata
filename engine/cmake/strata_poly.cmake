@@ -261,6 +261,33 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   endif()
   target_link_libraries(strata_poly_mmq PUBLIC strata_poly_cpu_iq8)
 
+  # NVQ2 routed experts (--nvq-experts, the qwen4-phone pack's .nvq): reader and CPU products.  Every target that
+  # builds cpu_experts.cpp links strata_poly_cpu_iq8, so it carries them.  Contraction off in both files: an FMA in
+  # one and not the other would change a product's last bit (nvq2_test checks that AVX2 and scalar agree).
+  add_library(strata_poly_nvq2 STATIC src/poly/nvq2.cpp)
+  target_include_directories(strata_poly_nvq2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(strata_poly_nvq2 PUBLIC strata_quant)
+  if(NOT MSVC)
+    set_source_files_properties(src/poly/nvq2.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  endif()
+  if(STRATA_CPU_X86)
+    target_sources(strata_poly_nvq2 PRIVATE src/poly/nvq2_avx2.cpp)
+    target_compile_definitions(strata_poly_nvq2 PRIVATE STRATA_POLY_HAVE_NVQ2_AVX2=1)
+    if(MSVC)
+      set_source_files_properties(src/poly/nvq2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+      set_source_files_properties(src/poly/nvq2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    endif()
+  endif()
+  if(TARGET strata_poly_cpu_iq8)
+    get_target_property(_poly_iq8_kind strata_poly_cpu_iq8 TYPE)
+    if(_poly_iq8_kind STREQUAL "INTERFACE_LIBRARY")
+      target_link_libraries(strata_poly_cpu_iq8 INTERFACE strata_poly_nvq2)
+    else()
+      target_link_libraries(strata_poly_cpu_iq8 PUBLIC strata_poly_nvq2)
+    endif()
+  endif()
+
   if(STRATA_ENABLE_CUDA)
     # Opt-in Qwen4 CUDA SM80+ kernels (QSA v3 TC attention, GDN prompt, QSA select v2).
     # qwen4_qsa_tc.cu is built as an OBJECT library with 12x -> 12xa so Blackwell sm_120a uses native
@@ -684,6 +711,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_test(NAME poly_dflash2_test COMMAND poly_dflash2_test)
   set_tests_properties(poly_dflash2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # the pool of the CPU experts, without a model
+  # NVQ2 experts without a model or a GPU: the reader, the products and cpu_experts() on them
+  add_executable(poly_nvq2_test src/poly/nvq2_test.cpp src/poly/cpu_experts.cpp)
+  target_link_libraries(poly_nvq2_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
+  add_test(NAME poly_nvq2_test COMMAND poly_nvq2_test)
+  add_test(NAME poly_nvq2_test_scalar COMMAND poly_nvq2_test)   # the products as a CPU without AVX2 takes them
+  set_tests_properties(poly_nvq2_test_scalar PROPERTIES ENVIRONMENT "STRATA_FORCE_ISA=sse")
+
   add_executable(poly_workers_test src/poly/workers_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_workers_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
   add_test(NAME poly_workers_test COMMAND poly_workers_test)

@@ -78,7 +78,7 @@ add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp ${_poly_
             ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
             ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
-            ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/spill.cpp
+            ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/nvq2.cpp ${_poly_src}/poly/spill.cpp
             ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp ${_poly_src}/poly/win_direct_io.cpp ${_poly_src}/ngram/ple_reader.cpp ${_poly_src}/platform/direct_file.cpp
             ${_poly_src}/core/conversation_memory.cpp ${_poly_src}/core/conversation_file.cpp
             ${_poly_src}/platform/memory.cpp)
@@ -91,6 +91,11 @@ if(STRATA_CPU_X86)
   target_sources(strata_poly_sycl_engine PRIVATE ${_poly_src}/poly/cpu_iq2xs_avx2.cpp)
   set_source_files_properties(${_poly_src}/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_property(SOURCE ${_poly_src}/poly/cpu_experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_HAVE_IQ2XS_AVX2=1)
+  # NVQ2 experts' AVX2 products (--nvq-experts); contraction off in both files, as in cmake/strata_poly.cmake
+  target_sources(strata_poly_sycl_engine PRIVATE ${_poly_src}/poly/nvq2_avx2.cpp)
+  set_source_files_properties(${_poly_src}/poly/nvq2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  set_source_files_properties(${_poly_src}/poly/nvq2.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
+                              COMPILE_DEFINITIONS STRATA_POLY_HAVE_NVQ2_AVX2=1)
 endif()
 target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_kernels strata_poly_sycl_gpu strata_spec strata_quant
                       Threads::Threads ${CMAKE_DL_LIBS})

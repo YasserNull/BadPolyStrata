@@ -2,6 +2,7 @@
 #include "live_env.hpp"
 #include "cpu_experts.hpp"
 #include "cpu_iq_avx2_8row.hpp"
+#include "nvq2.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <mutex>
 #include <numeric>
+#include <stdexcept>
 #include <utility>
 
 namespace strata::poly {
@@ -550,6 +552,19 @@ void Aside::finish() {
 }
 
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err) {
+    // NVQ2 (nvq2.hpp): all three matrices of the format, in whole 256-value activation blocks
+    if (gu_type == (int) kTypeNVQ2 || d_type == (int) kTypeNVQ2) {
+        if (gu_type != d_type) {
+            err = "NVQ2 experts need gate, up and down all NVQ2";
+            return false;
+        }
+        if (n_embd % kNvq2ActBlock || n_ff % kNvq2ActBlock) {
+            err = "NVQ2 experts need rows of whole 256 values, not " + std::to_string(n_embd) + " and " +
+                  std::to_string(n_ff);
+            return false;
+        }
+        return true;
+    }
     for (const int type : {gu_type, d_type}) {
         const Rows t = rows_of(type);
         if (t.dot == nullptr) {
@@ -569,6 +584,15 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
                  float situ_beta, float situ_lb) {
+    // NVQ2 experts (the qwen4-phone pack's .nvq file) have products of their own; no GGUF tensor has the type
+    if (gu_type == (int) kTypeNVQ2 || u_type == (int) kTypeNVQ2 || d_type == (int) kTypeNVQ2) {
+        if (gu_type != u_type || gu_type != d_type)
+            throw std::runtime_error("NVQ2 experts need gate, up and down all NVQ2, not types " + std::to_string(gu_type) +
+                                     ", " + std::to_string(u_type) + " and " + std::to_string(d_type));
+        nvq2_experts(workers, experts, n, rows, n_embd, n_ff, x, limit, gelu, out, meanwhile, late, wait, situ_beta,
+                     situ_lb);
+        return;
+    }
     // STRATA_POLY_SLOWLOG=MS (diagnostic): a call longer than MS ms prints its phases
     const double slowlog_ms = POLY_LIVE(double, [] { const char* v = std::getenv("STRATA_POLY_SLOWLOG"); return v ? std::atof(v) : 0.0; });
     const auto slow_now = [] { return std::chrono::steady_clock::now(); };
