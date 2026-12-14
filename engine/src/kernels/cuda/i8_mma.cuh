@@ -223,6 +223,16 @@ constexpr bool I8M_X4_SHARE =
 // part 1's I8M_AL words read in put_h(S, 1): I8M_AL_LATE, and IQ3_S's I8M_P1_LATE
 template <int T, int NJ, bool RAW>
 constexpr bool I8M_AL_P1 = I8M_AL_LATE<T, NJ, RAW> || (I8M_P1_LATE<T, NJ, RAW> && I8M_AL<T, RAW>);
+// IQ2_XS, 4 tiles (E10's seed register took it from 0 to 12 spill bytes): part 1's words read late, in put_h(S, 1),
+// from L1 after a prefetch in fetch(), as I8M_AL_LATE.  The same reads, moved: the same bits.
+// STRATA_I8M_NO_IQ_LATE builds without it.
+template <int T, int NJ, bool RAW>
+constexpr bool I8M_IQ_LATE =
+#if defined(STRATA_I8M_NO_IQ_LATE)
+    false && T == 0 && NJ == 0 && RAW;
+#else
+    I8M_IQ_SHARE<T, RAW> && T == 17 && NJ == 4;
+#endif
 template <int T> constexpr int I8M_AL_W = T == 8 ? 9 : T == 14 ? 20 : T == 11 ? 23 : T == 2 || T == 20 ? 5 : T == 16 ? 4
                                         : T == 21 ? 8 : 1;
 
@@ -906,6 +916,26 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
             i8m_prefetch_l1(b + 106);
         }
     };
+    // I8M_IQ_SHARE: the aligned code words, the scale byte (IQ2_XS) or sign word (IQ3_XXS) of sub-block ib of stage
+    // S_ (part `part`), and part 0 d
+    const auto iq_read = [&](int S_, uint32_t row_off_, int ib, int part) {
+        if constexpr (I8M_IQ_SHARE<T, RAW>) {
+            I8P const sb = blob + (uint32_t) S_ * I8M_IQ_BB<T> + row_off_;   // the stage's super-block
+            const uint32_t wp = (uint32_t) (ib & 3), par = (uint32_t) (ib >> 2);
+            // (__ldg: the address arithmetic hides from the compiler that these are the read-only weights)
+            I8P const c = sb + 2 + 32 * par + 8 * wp;
+            const uint32_t* const ca = (const uint32_t*) (c - ((uintptr_t) c & 3));   // (inside the super-block)
+            wraw[part][0] = __ldg(ca);
+            wraw[part][1] = __ldg(ca + 1);
+            wraw[part][2] = __ldg(ca + 2);
+            if constexpr (T == 17) wraw[part][3] = __ldg(sb + 66 + 4 * par + wp);
+            else {
+                const unsigned short* const sg = (const unsigned short*) (sb + 66 + 16 * par + 4 * wp);
+                wraw[part][3] = (uint32_t) __ldg(sg) | ((uint32_t) __ldg(sg + 1) << 16);
+            }
+            if (part == 0) wraw[0][5] = __ldg((const unsigned short*) sb);
+        }
+    };
     const auto fetch = [&](int S) {
         if constexpr (RAW) {   // the pieces of each row's stage, 16 bytes at a time: consecutive threads, consecutive pieces
             constexpr int RB = i8m_raw_bytes(T), NP = SM::RW / 4;
@@ -974,22 +1004,15 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                 else if constexpr (T == 19) i8m_iq1s_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 39) i8m_mxfp4_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 40) i8m_nvfp4_load(blob + row_off_, S_, ib, wraw[part]);
-                else if constexpr (I8M_IQ_SHARE<T, RAW>) {
-                    I8P const sb = blob + (uint32_t) S_ * I8M_IQ_BB<T> + row_off_;   // the stage's super-block
-                    const uint32_t wp = (uint32_t) (ib & 3), par = (uint32_t) (ib >> 2);
-                    // (__ldg: the address arithmetic hides from the compiler that these are the read-only weights)
-                    I8P const c = sb + 2 + 32 * par + 8 * wp;
-                    const uint32_t* const ca = (const uint32_t*) (c - ((uintptr_t) c & 3));   // (inside the super-block)
-                    wraw[part][0] = __ldg(ca);
-                    wraw[part][1] = __ldg(ca + 1);
-                    wraw[part][2] = __ldg(ca + 2);
-                    if constexpr (T == 17) wraw[part][3] = __ldg(sb + 66 + 4 * par + wp);
-                    else {
-                        const unsigned short* const sg = (const unsigned short*) (sb + 66 + 16 * par + 4 * wp);
-                        wraw[part][3] = (uint32_t) __ldg(sg) | ((uint32_t) __ldg(sg + 1) << 16);
+                else if constexpr (I8M_IQ_LATE<T, NJ, RAW>) {
+                    if (part == 0) iq_read(S_, row_off_, ib, 0);
+                    else {   // (part 1: its 3 code words and its scale byte, read in put_h(S, 1))
+                        I8P const sb = blob + (uint32_t) S_ * I8M_IQ_BB<T> + row_off_;
+                        i8m_prefetch_l1(sb + 2 + 32 * (ib >> 2) + 8 * (ib & 3));
+                        i8m_prefetch_l1(sb + 66 + 4 * (ib >> 2) + (ib & 3));
                     }
-                    if (part == 0) wraw[0][5] = __ldg((const unsigned short*) sb);
                 }
+                else if constexpr (I8M_IQ_SHARE<T, RAW>) iq_read(S_, row_off_, ib, part);
                 else if constexpr (I8M_KQ_SHARE<T, RAW>) {
                     // Q4_K / Q5_K, half stages: a stage is one super-block, so its header (d, dmin, the 12 scale bytes)
                     // and Q5_K's 32 qh bytes are the same words for every part: part 0 reads them, the others only
@@ -1528,6 +1551,9 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                         int m0, m1;
                         float base;
                         if constexpr (I8M_IQ_SHARE<T, RAW>) {   // (fetch(): the aligned words, put back as i8_load reads them)
+                            if constexpr (I8M_IQ_LATE<T, NJ, RAW>) {
+                                if (part == 1) iq_read(S, row_off, ib, 1);   // (fetch() brought its lines into L1)
+                            }
                             const uint32_t sh = 8u * (uint32_t) (((uintptr_t) blob + row_off + (uint32_t) S * I8M_IQ_BB<T> + 2) & 3);
                             uint32_t r[I8NR<T>] = {0, 0, 0, 0, 0, 0};
                             r[0] = __funnelshift_r(wraw[part][0], wraw[part][1], sh);

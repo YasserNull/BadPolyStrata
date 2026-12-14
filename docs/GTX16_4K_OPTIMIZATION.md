@@ -777,3 +777,33 @@ Run `poly_mmq_paths_test` first (dump with the old build, ref with the new one).
   the prompt speed in alternating pairs, with `-DSTRATA_I8M_NO_P1_LATE` as the A side, on a model that uses Q5_1 or
   IQ3_S. Keep it only if it is faster. Neither type is among the types this file lists for this model (UD-Q2_K_XL);
   that list was not checked again against the file for this change.
+
+## E18: IQ2_XS, 4 tiles, part 1 read late (static check, not timed)
+
+- **Found in the compiled code** (`sm_75`, `STRATA_I8M_DOT4_CUDA`): IQ2_XS's 4-tile kernel spilled 12 bytes. It
+  was at 0 before E10's seed register. Its loop had no spill store, so nothing waited for memory before the
+  products, but there were 2 spill loads a stage.
+- **Why it matters for this model:** IQ2_XS is one of its expert types. Grouped experts on a GTX 16 take at most 4
+  tiles, so every IQ2_XS expert with 33–64 rows of a batch runs this kernel.
+- **Tried and dropped:** the 16-value products of E16. IQ2_XS has a scale for every 16 values, so its products
+  already take 16 values at a time (the `TWO` path), and it changed nothing.
+- **Change** (`I8M_IQ_LATE`, this kernel only):
+  - `fetch` no longer reads part 1's 3 code words and scale byte. It brings their cache lines into L1 (a prefetch:
+    no register, nothing to wait for).
+  - `put_h(S, 1)` reads them with the same code `fetch` used (`iq_read`, now one function for both), as E15 does for
+    Q6_K and Q3_K.
+  - The same reads, moved, so the same bits.
+  - `-DSTRATA_I8M_NO_IQ_LATE` builds without it, and its code is byte-for-byte E17's. The move to one function
+    changed nothing in IQ3_XXS's code either.
+- **Compiled result** (the 90 kernels of `i8_mma.cu`): only this one changed. The default build is byte-for-byte
+  the original on `sm_75` and `sm_86`.
+
+  | Kernel | Spill bytes (original → E17 → now) | Inside the loop, a stage: spill stores, spill loads (E17 → now) |
+  | --- | --- | --- |
+  | IQ2_XS, 4 tiles | 0 → 12 → 0 | 0, 2 → 0, 0 |
+
+  All types: 816 → 88 → 76 bytes. Instructions: 5,456 → 5,499 (1% more).
+- **What to expect:** a small change. Only 2 spill loads a stage were removed, and they hit L1. `put_h(S, 1)` now
+  waits for part 1's reads, which should come from L1 (not checked).
+- **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump on the E17 build, ref on this one). Then
+  the prompt speed (4K) in alternating pairs, with `-DSTRATA_I8M_NO_IQ_LATE` as the A side.
