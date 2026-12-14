@@ -539,3 +539,49 @@ Both sides with the best config (E1, `AHEAD=0`, `ROWS4`, `IQ_SLOT_ILP=8`), no sw
   66 + wp and 70 + wp) cannot share one aligned read.
 - **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump then ref, as in E10), then the expert
   kernel time and the 4K and 16K prompt speed, in alternating pairs.
+
+## Writing (decode): static review, no code change, and the A/B to run next
+
+No GPU in this session, so nothing here is measured. What was checked by reading the code and the compiled
+`sm_75` code (CUDA 12.6):
+
+- **The token is already picked on the card.** For greedy writing, `likeliest()` / `try_bitplane_picks()` copy back
+  one `Likeliest`, not the 0.95 MB of logits (GTX16_PLAN item 12 is done).
+- **Dense Q5_K / Q6_K / Q4_K at one token** run `native_mmvq.cu`'s kernels, the port of ggml's mmvq ("oracle":
+  ggml's sum order, pinned). It's an upstream file, and E4 and E5 already measured its row-per-block options
+  (`MMVQ_ROWS4` for the head only; shared-memory staging slower). No static gain found.
+- **IQ2_XS cached experts** (`mmvq_slots_staged_ilp_kernel`, the `MmvqIds` variant): the weights are read with
+  generic loads (`LD.E.U16`), not global read-only ones (`LDG….CONSTANT`). The pointer comes through a struct and
+  loses its address space. Same bytes either way. On a kernel bound by memory reads the effect is likely small, and
+  it is an upstream file, so it's left as a lead to time (`__ldg` on those reads), not changed.
+- **No dp4a-side waste like E10:** a row's int-to-float is one `I2F` per row, not per block.
+
+### Settings last measured before E1 (when SSD stalls hid differences)
+
+They were "noise" at 40–47 tok/s. Now that the card is the limit (63–66), re-test each against the current best
+config, 4 rounds, one switch at a time:
+
+```
+python terminal/tools/ab_engine.py <config>.json A: \
+  "B:xargs=--vram-reserve-mib;256" \
+  "C:xargs=--expert-swaps;32" \
+  "D:STRATA_POLY_SWAP_NOWAIT=1" \
+  "E:xargs=--kv;q8_0" \
+  --rounds 4 --max-new 600 --long-words 3000
+```
+
+- `xargs` is appended after the config's arguments, and `strata-poly` takes the last value of a flag, so `--kv q8_0`
+  overrides the config's `--kv q4_0`.
+- `SWAP_NOWAIT` can change greedy answers run to run (GTX16_CHANGES). Keep it only if the top-1 check (`--follow`
+  with `--top-probs`) stays at the run-to-run level.
+- `--vram-reserve-mib 256` leaves less VRAM free: watch for out-of-memory with the desktop open.
+
+### The prompt kernel builds (E10–E12), same tool
+
+```
+python terminal/tools/ab_engine.py <config>.json A:exe=<old strata-poly> B:exe=<new strata-poly> \
+  --rounds 4 --max-new 100 --long-words 6000
+```
+
+Run `poly_mmq_paths_test` first (dump with the old build, ref with the new one). If B is slower, build with
+`-DSTRATA_I8M_NO_IQ_SHARE` or `-DSTRATA_I8M_NO_KQ_SHARE` to find which part.
