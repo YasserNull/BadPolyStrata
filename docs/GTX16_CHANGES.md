@@ -52,6 +52,10 @@ Without `STRATA_I8M_DOT4_CUDA` the build is the normal one.
 - Q4_K and Q5_K: a thread reads and holds the header words (and Q5_K's qh) its two sub-blocks share once, not
   twice. Q5_K's 4-tile kernel spills 156 bytes, not 236. Same bits; not yet measured on a card
   ([E11](GTX16_4K_OPTIMIZATION.md#e11-q4_k-and-q5_k-the-shared-header-words-read-once-static-check-not-timed)).
+- IQ2_XS and IQ3_XXS: a sub-block's codes are read as 3 aligned words, not four 16-bit pieces, and `d` once for
+  both sub-blocks. IQ3_XXS's 4-tile kernel spills 20 bytes (52 after the change above, 24 at first). Same bits;
+  not yet measured on a card
+  ([E12](GTX16_4K_OPTIMIZATION.md#e12-iq2_xs-and-iq3_xxs-aligned-code-reads-and-a-shared-d-static-check-not-timed)).
 
 ## Commits
 

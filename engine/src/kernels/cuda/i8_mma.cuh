@@ -125,6 +125,21 @@ constexpr bool I8M_KQ_SHARE =
 #else
     (T == 12 || T == 13) && i8m_half_type<T>() && !RAW;
 #endif
+// Half stages, IQ2_XS / IQ3_XXS: their super-blocks (74, 98 bytes) leave a sub-block's 8 code bytes only 2-byte
+// aligned, read as four 16-bit loads that each hold a register until put() joins them.  Read instead as the 3
+// aligned words that hold them (fetch()) and shifted into place in put_h(): 3 registers, 3 loads.  And d, the
+// super-block's, once for both of a thread's sub-blocks.  3 registers fewer held across the products; the same
+// bytes, so the same bits.  STRATA_I8M_NO_IQ_SHARE builds without it.
+template <int T, bool RAW>
+constexpr bool I8M_IQ_SHARE =
+#if defined(STRATA_I8M_NO_IQ_SHARE)
+    false && T == 0 && RAW;
+#else
+    (T == 17 || T == 18) && i8m_half_type<T>() && !RAW;
+#endif
+// (the words wraw[][] holds then: 0-2 the aligned code words, 3 IQ2_XS's scale byte / IQ3_XXS's scale and sign
+// word, 5 (part 0 only) d)
+template <int T> constexpr uint32_t I8M_IQ_BB = T == 17 ? 74u : 98u;
 
 // An integer sum of products as a float, exactly (float) c for |c| < 2^22 (a block's 32 products of int8 codes are
 // within 32 * 127 * 128), by the float's bits and one subtraction: Turing's I2F takes a quarter of the FP32 rate.
@@ -758,6 +773,22 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                 else if constexpr (T == 19) i8m_iq1s_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 39) i8m_mxfp4_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 40) i8m_nvfp4_load(blob + row_off_, S_, ib, wraw[part]);
+                else if constexpr (I8M_IQ_SHARE<T, RAW>) {
+                    I8P const sb = blob + (uint32_t) S_ * I8M_IQ_BB<T> + row_off_;   // the stage's super-block
+                    const uint32_t wp = (uint32_t) (ib & 3), par = (uint32_t) (ib >> 2);
+                    // (__ldg: the address arithmetic hides from the compiler that these are the read-only weights)
+                    I8P const c = sb + 2 + 32 * par + 8 * wp;
+                    const uint32_t* const ca = (const uint32_t*) (c - ((uintptr_t) c & 3));   // (inside the super-block)
+                    wraw[part][0] = __ldg(ca);
+                    wraw[part][1] = __ldg(ca + 1);
+                    wraw[part][2] = __ldg(ca + 2);
+                    if constexpr (T == 17) wraw[part][3] = __ldg(sb + 66 + 4 * par + wp);
+                    else {
+                        const unsigned short* const sg = (const unsigned short*) (sb + 66 + 16 * par + 4 * wp);
+                        wraw[part][3] = (uint32_t) __ldg(sg) | ((uint32_t) __ldg(sg + 1) << 16);
+                    }
+                    if (part == 0) wraw[0][5] = __ldg((const unsigned short*) sb);
+                }
                 else if constexpr (I8M_KQ_SHARE<T, RAW>) {
                     // Q4_K / Q5_K, half stages: a stage is one super-block, so its header (d, dmin, the 12 scale bytes)
                     // and Q5_K's 32 qh bytes are the same words for every part: part 0 reads them, the others only
@@ -1237,7 +1268,15 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                         uint32_t w[I8NW<T>];
                         int m0, m1;
                         float base;
-                        if constexpr (I8M_KQ_SHARE<T, RAW>) {   // (fetch(): this part's codes, part 0's header and qh)
+                        if constexpr (I8M_IQ_SHARE<T, RAW>) {   // (fetch(): the aligned words, put back as i8_load reads them)
+                            const uint32_t sh = 8u * (uint32_t) (((uintptr_t) blob + row_off + (uint32_t) S * I8M_IQ_BB<T> + 2) & 3);
+                            uint32_t r[I8NR<T>] = {0, 0, 0, 0, 0, 0};
+                            r[0] = __funnelshift_r(wraw[part][0], wraw[part][1], sh);
+                            r[1] = __funnelshift_r(wraw[part][1], wraw[part][2], sh);
+                            if constexpr (T == 17) { r[2] = wraw[0][5]; r[3] = wraw[part][3]; }
+                            else { r[2] = wraw[part][3]; r[3] = wraw[0][5]; }
+                            i8_pack<T>(r, ib, w);
+                        } else if constexpr (I8M_KQ_SHARE<T, RAW>) {   // (fetch(): this part's codes, part 0's header and qh)
                             uint32_t r[I8NR<T>];
 #pragma unroll
                             for (int k = 0; k < I8NR<T>; ++k) r[k] = k < 8 ? wraw[part][k] : wraw[0][k];

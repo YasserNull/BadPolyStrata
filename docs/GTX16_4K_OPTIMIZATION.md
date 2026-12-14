@@ -502,3 +502,40 @@ Both sides with the best config (E1, `AHEAD=0`, `ROWS4`, `IQ_SLOT_ILP=8`), no sw
   fewer weight rows held at once.
 - **Still to do on the card:** the same bit check as E10 (`poly_mmq_paths_test`, dump then ref), then the kernel
   time for Q5_K and Q4_K experts.
+
+## E12: IQ2_XS and IQ3_XXS, aligned code reads and a shared d (static check, not timed)
+
+- **Why these matter:** they are this model's experts, and grouped experts always run on the kernels of 1–4 tiles,
+  which are held to 128 registers. With E10's seed register the 4-tile kernels spilled: IQ2_XS 0 → 16 bytes,
+  IQ3_XXS 24 → 52.
+- **Cause:** their super-blocks are 74 and 98 bytes, so a sub-block's 8 code bytes are only 2-byte aligned. A
+  4-byte word was read as two 16-bit loads, and each load holds a full register until `put` joins them: 4 registers
+  for 8 bytes. Also `d` (the super-block's scale) was read and held once per sub-block, though both of a thread's
+  sub-blocks share it.
+- **Change** (`I8M_IQ_SHARE`, half stages only):
+  - `fetch` reads the 3 aligned 4-byte words that hold the 8 bytes. `put_h` shifts them into place
+    (`__funnelshift_r` by 8 × (address mod 4)).
+  - `d` is read once, by part 0.
+  - The loads use `__ldg`: computing the aligned address hid from the compiler that these are read-only weights,
+    and it had dropped the read-only cache (`LDG.E.SYS`, not `.CONSTANT`).
+  - `-DSTRATA_I8M_NO_IQ_SHARE` builds without it, and its code is byte-for-byte E11's.
+- **Same bits:** the words are the same bytes. A CPU check of the reconstruction against the old 16-bit loads passed
+  all 1,344 cases (both block sizes, every sub-block, every row alignment). The same check confirms the aligned
+  reads stay inside the super-block.
+- **Compiled code** (`sm_75`, `STRATA_I8M_DOT4_CUDA`, 4 tiles):
+
+  | | Original | After E10 | Now |
+  | --- | --- | --- | --- |
+  | IQ2_XS spill bytes | 0 | 16 | 12 |
+  | IQ2_XS local loads and stores in a stage | 0 | 3 | 2 |
+  | IQ2_XS weight loads (whole kernel) | 20 × 16-bit + 4 × 8-bit | same | 12 × 32-bit + 2 × 16-bit + 4 × 8-bit |
+  | IQ3_XXS spill bytes | 24 | 52 | **20** |
+  | IQ3_XXS local loads and stores in a stage | 4 | 7 | 3 |
+  | IQ3_XXS weight loads (whole kernel) | 28 × 16-bit | same | 12 × 32-bit + 10 × 16-bit |
+
+  The 1- and 2-tile kernels do not spill, before or after. None of the spills is in the dp4a blocks.
+- **IQ2_XS still has 2 local ops a stage more than at first.** E10's seed removes 256 integer adds a stage on that
+  type (a scale per 16 values: one add per 4 dp4a), so the seed stays. Its two scale bytes per thread (bytes
+  66 + wp and 70 + wp) cannot share one aligned read.
+- **Still to do on the card:** the bit check (`poly_mmq_paths_test`, dump then ref, as in E10), then the expert
+  kernel time and the 4K and 16K prompt speed, in alternating pairs.
