@@ -119,6 +119,11 @@ __host__ __device__ constexpr int i8m_min_blocks(int nj) { return i8m_half_type<
 // within 32 * 127 * 128), by the float's bits and one subtraction: Turing's I2F takes a quarter of the FP32 rate.
 template <bool B> struct I8mTag { static constexpr bool value = B; };
 __device__ __forceinline__ float i8m_i2f(int c) { return __int_as_float(c + 0x4B400000) - 12582912.0f; }
+// The same with the 0x4B400000 already in c: a dp4a chain that starts from I8M_I2F_SEED instead of 0 gives
+// 0x4B400000 + sum, the very integer i8m_i2f() makes, without its add (on Turing an IADD3 on the integer pipe, the
+// one the dp4a run on: one more for every 8 of them, or every 4 for a type with a scale per 16).  Same bits.
+constexpr int I8M_I2F_SEED = 0x4B400000;
+__device__ __forceinline__ float i8m_i2f_seeded(int c) { return __int_as_float(c) - 12582912.0f; }
 
 template <int T, int NJ, int WR, bool RAW = false>
 struct I8mSmem {
@@ -1055,6 +1060,12 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
         int c = __dp4a((int) xa.w, (int) wa.w, __dp4a((int) xa.z, (int) wa.z, __dp4a((int) xa.y, (int) wa.y, __dp4a((int) xa.x, (int) wa.x, 0))));
         return __dp4a((int) xb.w, (int) wb.w, __dp4a((int) xb.z, (int) wb.z, __dp4a((int) xb.y, (int) wb.y, __dp4a((int) xb.x, (int) wb.x, c))));
     };
+    // dot8() + 0x4B400000, for i8m_i2f_seeded() (the half stages' products)
+    const auto dot8s = [](const uint4& xa, const uint4& xb, const uint4& wa, const uint4& wb) {
+        int c = __dp4a((int) xa.w, (int) wa.w, __dp4a((int) xa.z, (int) wa.z, __dp4a((int) xa.y, (int) wa.y, __dp4a((int) xa.x, (int) wa.x, I8M_I2F_SEED))));
+        return __dp4a((int) xb.w, (int) wb.w, __dp4a((int) xb.z, (int) wb.z, __dp4a((int) xb.y, (int) wb.y, __dp4a((int) xb.x, (int) wb.x, c))));
+    };
+    (void) dot8s;
     const auto multiply = [&]() {
         if constexpr (TWO) {
 #pragma unroll 2
@@ -1272,8 +1283,8 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
                             const int c = __dp4a((int) xq.w, (int) wq[i].w, __dp4a((int) xq.z, (int) wq[i].z,
-                                          __dp4a((int) xq.y, (int) wq[i].y, __dp4a((int) xq.x, (int) wq[i].x, 0))));
-                            acc[i][j] = fmaf(i8m_i2f(c), w[i] * xs, acc[i][j]);
+                                          __dp4a((int) xq.y, (int) wq[i].y, __dp4a((int) xq.x, (int) wq[i].x, I8M_I2F_SEED))));
+                            acc[i][j] = fmaf(i8m_i2f_seeded(c), w[i] * xs, acc[i][j]);
                         }
                     }
                 }
@@ -1307,7 +1318,7 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR), i8m_min_blocks<T>(NJ))
                         if constexpr (HAS_MIN) sm = s_xq[kb * XSTR + MT + m];
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
-                            acc[i][j] = fmaf(i8m_i2f(dot8(xa, xb, wa[i], wb[i])), w[i] * xs, acc[i][j]);
+                            acc[i][j] = fmaf(i8m_i2f_seeded(dot8s(xa, xb, wa[i], wb[i])), w[i] * xs, acc[i][j]);
                             if constexpr (HAS_MIN) acc[i][j] = fmaf(mn[i], sm, acc[i][j]);
                         }
                     }

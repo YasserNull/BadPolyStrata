@@ -430,3 +430,40 @@ Both sides with the best config (E1, `AHEAD=0`, `ROWS4`, `IQ_SLOT_ILP=8`), no sw
 - **Through the server**, a 2,209-token system prompt saved, the server restarted, the prefix loaded from disk:
   "title of the second section" → "Verified baseline and hardware" (correct; before the fix "## 2. Core Principles").
 - The shared-prefix cache is on again in `dev-q2-fix.json`. Files saved before the fix were deleted.
+
+## E10: int8 prompt kernel, the magic add folded into the dp4a chain (static check, not timed)
+
+- **Why:** reading a prompt spends 73% of its kernel time in `i8m_kernel` (nsys above). In the half-stage products,
+  each 32-value block's sum was turned into a float as `int_as_float(c + 0x4B400000) - 12582912`. The compiled code
+  (CUDA 12.6, `sm_75`, `cuobjdump -sass`) starts every dp4a chain at 0 and then runs a separate
+  `IADD3 c, c, 0x4b400000`. That add runs on the integer pipe, which the dp4a also use: one more op for every 8
+  dp4a, or for every 4 on Q6_K, Q3_K and IQ2_XS (a scale per 16 values).
+- **Change:** start the chain at `0x4B400000` (`I8M_I2F_SEED`) and drop the add (`i8m_i2f_seeded`). `__dp4a(a, b, c)`
+  is `c` plus the four products, so the chain gives `0x4B400000 + sum`, the same integer as before. The float is the
+  same bits. The sum stays within ±32 × 127 × 128, so nothing overflows.
+- **Scope:** only the half-stage products (`multiply_hf`). That code exists only in a `STRATA_I8M_DOT4_CUDA` build.
+  Without the flag, the compiled code for `sm_75` and `sm_86` is byte-for-byte the same as before (checked by
+  comparing the SASS).
+- **Compiled code, before → after** (whole kernel, `sm_75`, `STRATA_I8M_DOT4_CUDA`):
+
+  | Kernel (type, tile) | Instructions | Integer-pipe ops | Magic adds |
+  | --- | --- | --- | --- |
+  | IQ2_XS, 4 tiles of 16 rows | 5928 → 5448 | 1419 → 932 | 512 → 18 |
+  | IQ3_XXS, 4 tiles | 4768 → 4536 | 1141 → 897 | 256 → 10 |
+  | Q6_K, 8 tiles | 2744 → 2616 | 1373 → 1244 | 128 → 1 |
+  | Q5_K, 8 tiles | 3360 → 3232 | 1173 → 1042 | 128 → 1 |
+  | Q4_K, 8 tiles | 3224 → 3096 | 1084 → 957 | 128 → 1 |
+
+  The magic adds left over set up the seed register outside the dp4a blocks.
+- **Cost:** the seed takes a register. The tiles held to 128 registers (2 blocks an SM, 4 tiles of 16 rows) spill a
+  little more on some types: IQ2_XS 0 → 8 local loads and stores, IQ3_XXS 12 → 23, Q5_K 113 → 117. On others they
+  spill less: IQ4_XS 23 → 10, Q8_0 19 → 6. All of them sit in the stage's load and store code (`fetch` / `put`), a
+  few each half stage, not in the dp4a blocks.
+- **Already there before this change:** Q5_K's 4-tile kernel spills 236 bytes and Q4_K's 108, at the 128-register
+  cap. That is the next thing to look at for experts of those types.
+- **Still to do on the card:**
+  1. Bit check: run `poly_mmq_paths_test` with `STRATA_MMQ_TEST_DUMP=DIR` on the old build, then the new one with
+     `STRATA_MMQ_TEST_REF=DIR`. Any `OTHER BYTES` line means the output changed.
+  2. Kernel time, then the 4K and 16K prompt speed, in alternating pairs.
+
+  **Expected (an estimate, not a measurement):** a few percent on the int8 kernel, more on IQ2_XS than on Q5_K.

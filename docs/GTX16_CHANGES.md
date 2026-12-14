@@ -46,6 +46,9 @@ Without `STRATA_I8M_DOT4_CUDA` the build is the normal one.
 - IQ2_XS's codebook is read from shared memory. The int-to-float uses a magic-number trick. Whole tiles skip the
   row checks.
 - Grouped experts use at most 4 tiles of 16 rows (experts with few tokens were 2× slower with bigger tiles).
+- Each dp4a chain starts at the magic number (0x4B400000) instead of 0, so the int-to-float needs no add of its
+  own. The integer is the same, so the output is the same bits. Not yet measured on a card; see
+  [the static check](GTX16_4K_OPTIMIZATION.md#e10-int8-prompt-kernel-the-magic-add-folded-into-the-dp4a-chain-static-check-not-timed).
 
 ## Commits
 
