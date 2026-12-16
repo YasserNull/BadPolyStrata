@@ -3829,6 +3829,93 @@ gdn_state_multi_kernel(const float* __restrict__ qkv, const float* __restrict__ 
 }
 
 
+// gdn_state_multi_kernel with the block's tokens staged: every warp of gdn_state_multi_kernel reads the token's whole
+// query and key (2 x dim floats) from L2 for its NC columns, 64 warps a head the same values, about 2 GB of L2 reads
+// for a 1,024-token prompt batch of Qwen3.6's 32 heads.  Here the block (NW warps, NW x NC columns of one head) loads
+// T tokens' query, key, its columns' values and the gates into shared memory together, then every warp walks them
+// from there.  Each column's products and sums are gdn_state_multi_kernel's, in its order: the same bits.
+template <int PER, int NC, int NW, int T>
+__global__ void __launch_bounds__(NW * 32)
+gdn_state_tile_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+                      float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
+                      float* __restrict__ snap, size_t stride, unsigned snaps) {
+    constexpr int D = PER * WARP, BC = NW * NC;   // a head's values, the block's columns
+    __shared__ float sq[T][D], sk_[T][D], sv[T][BC], sdc[T], ssh[T];
+    const int per_head = D / BC, h = blockIdx.x / per_head, hk = h % k_heads;
+    const int j0 = (blockIdx.x % per_head) * BC, warp = int(threadIdx.x / WARP), j = j0 + warp * NC;
+    const int lane = threadIdx.x & (WARP - 1);
+    const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
+    const size_t mine = (size_t(h) * dim + j) * dim;
+    float c[NC][PER];
+#pragma unroll
+    for (int u = 0; u < NC; ++u)
+#pragma unroll
+        for (int k = 0; k < PER; ++k) c[u][k] = s[mine + size_t(u) * dim + lane + k * WARP];
+    for (int r0 = 0; r0 < rows; r0 += T) {
+        const int nt = min(T, rows - r0);
+        __syncthreads();
+        for (int i = threadIdx.x; i < nt * D; i += NW * WARP) {
+            const int t = i / D, e = i % D;
+            const float* x = qkv + size_t(r0 + t) * row_n;
+            sq[t][e] = x[size_t(hk) * dim + e];
+            sk_[t][e] = x[keys + size_t(hk) * dim + e];
+        }
+        for (int i = threadIdx.x; i < nt * BC; i += NW * WARP) {
+            const int t = i / BC, e = i % BC;
+            sv[t][e] = qkv[size_t(r0 + t) * row_n + 2 * keys + size_t(h) * dim + j0 + e];
+        }
+        for (int t = threadIdx.x; t < nt; t += NW * WARP) {
+            sdc[t] = decay[size_t(r0 + t) * n_head + h];
+            ssh[t] = share[size_t(r0 + t) * n_head + h];
+        }
+        __syncthreads();
+        for (int t = 0; t < nt; ++t) {
+            const int row = r0 + t;
+            const float da = sdc[t], sa = ssh[t];
+            float qa[PER], ka[PER];
+#pragma unroll
+            for (int k = 0; k < PER; ++k) qa[k] = sq[t][lane + k * WARP], ka[k] = sk_[t][lane + k * WARP];
+            float sk[NC];
+#pragma unroll
+            for (int u = 0; u < NC; ++u) {
+                sk[u] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < PER; ++k) sk[u] = __fmaf_rn(__fmul_rn(da, c[u][k]), ka[k], sk[u]);
+            }
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1)
+#pragma unroll
+                for (int u = 0; u < NC; ++u) sk[u] += __shfl_xor_sync(0xffffffff, sk[u], o, WARP);
+            float d[NC], ov[NC];
+#pragma unroll
+            for (int u = 0; u < NC; ++u) d[u] = __fmul_rn(__fsub_rn(sv[t][warp * NC + u], sk[u]), sa), ov[u] = 0.0f;
+            float* m = snap_of(snap, stride, snaps, row);
+#pragma unroll
+            for (int k = 0; k < PER; ++k) {
+                const int i = lane + k * WARP;
+#pragma unroll
+                for (int u = 0; u < NC; ++u) {
+                    const float n = __fmaf_rn(da, c[u][k], __fmul_rn(ka[k], d[u]));
+                    c[u][k] = n;
+                    if (m) m[mine + size_t(u) * dim + i] = n;
+                    ov[u] = __fmaf_rn(n, qa[k], ov[u]);
+                }
+            }
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1)
+#pragma unroll
+                for (int u = 0; u < NC; ++u) ov[u] += __shfl_xor_sync(0xffffffff, ov[u], o, WARP);
+            if (lane == 0)
+#pragma unroll
+                for (int u = 0; u < NC; ++u) out[size_t(row) * d_inner + size_t(h) * dim + j + u] = ov[u];
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < NC; ++u)
+#pragma unroll
+        for (int k = 0; k < PER; ++k) s[mine + size_t(u) * dim + lane + k * WARP] = c[u][k];
+}
+
 // The state's update for each sequence of a step, blockIdx.y the sequence: gdn_state_reg_kernel's code (PER > 0) or
 // gdn_state_kernel's on its rows and state.
 template <int PER>
@@ -6647,6 +6734,17 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     case 4:
+#if !defined(__HIP_PLATFORM_AMD__)
+        // STRATA_GDN_TILE (default 1; 0: gdn_state_multi_kernel as before): the block's tokens staged in shared
+        // memory, 16 warps x 4 columns, 2 blocks a head.  GTX 1660 Ti: the scan 4.77 -> 4.18 ms a 1,024-token batch,
+        // the same bits; Qwen3.6 mini prompts +1.5%.
+        if (pairs && dim == 128 && (snap_fmt == 0 || !snap || !sn) &&
+            POLY_LIVE(int, [] { const char* v = std::getenv("STRATA_GDN_TILE"); return v ? std::atoi(v) : 1; }) != 0) {
+            gdn_state_tile_kernel<4, 4, 16, 16><<<n_head * (dim / 64), 16 * WARP, 0, cs(stream)>>>(
+                qkv, alpha, beta, s, out, dim, n_head, k_heads, rows, static_cast<float*>(snap), stride, sn);
+            break;
+        }
+#endif
         if (pairs && dim % 16 == 0 && (snap_fmt == 0 || !snap || !sn)) {
             gdn_state_multi_kernel<4, 2><<<n_head * (dim / 16), 8 * WARP, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head,
                                                                                           k_heads, rows, static_cast<float*>(snap), stride, sn);
