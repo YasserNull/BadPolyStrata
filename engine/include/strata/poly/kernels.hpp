@@ -250,6 +250,29 @@ void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float 
                        const ExpertScales* scales = nullptr);
 #if !defined(STRATA_GPU_METAL)
 /// swiglu_clamp_rows fused with Q8_1 quantization directly into q8 (requires n % 32 == 0, bitwise native_quantize_q8_1).
+/// swiglu_clamp's values into out and, quantized as native_quantize_q8_1 quantizes out, into q8 (n % 32 == 0).
+void swiglu_clamp_q8(const float* gate, const float* up, float* out, void* q8, int n, float limit, void* stream);
+/// STRATA_POLY_FUSE_SWIGLU_Q8 (live, default on; =0 off): decode's SwiGLU and the down product's quantization in one launch
+bool fuse_swiglu_q8();
+
+/// --lora: a LoRA adapter's term on routed experts, up to 32 of them a launch.  Each matrix is A (rank x n_in) and
+/// B (n_out x rank), F16, an expert's after the previous one's.  e[j]: slot j's expert, row[j]: its token's row of x
+/// (or of h for down), y[j]: where the term is added.
+constexpr int kLoraSlots = 32;
+struct LoraSlots {
+    int e[kLoraSlots];
+    int row[kLoraSlots];
+    float* y[kLoraSlots];
+};
+/// gate|up: y[j] holds gate (n_ff values) then up (n_ff); adds scale * B (A x) to each.  ag/bg gate's, au/bu up's.
+void lora_gu_rows(const void* ag, const void* bg, const void* au, const void* bu, const LoraSlots& s, int m,
+                  const float* x, int n_embd, int n_ff, int rank, float scale, void* stream);
+/// a dense matrix's: y row t (n_out values, t < n) += scale * B (A x row t), x rows of n_in values
+void lora_dense_rows(const void* a, const void* b, const float* x, float* y, int n, int n_in, int n_out, int rank,
+                     float scale, void* stream);
+/// down: y[j] (n_embd values) += scale * B (A h_row[j]), h rows of n_ff values.
+void lora_down_rows(const void* ad, const void* bd, const LoraSlots& s, int m, const float* h, int n_ff, int n_embd,
+                    int rank, float scale, void* stream);
 void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream,
                           const ExpertScales* scales = nullptr);
 #endif

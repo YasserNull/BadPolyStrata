@@ -26,6 +26,7 @@
 #include "strata/poly/vram_budget.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -304,6 +305,9 @@ struct Options {
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
     std::vector<int> stage_vram_pool_mib; ///< optional per-stage VRAM pool caps (MiB) for --layer-split elastic KV
+    std::string lora;             ///< --lora PATH (opt-in): a LoRA adapter GGUF of the routed experts (llama.cpp's
+                                  ///< ffn_{gate,up,down}_exps.weight.lora_a/_b), applied at run time
+    float lora_scale = -1.f;      ///< --lora-scale F: the adapter's scale (default its alpha / rank)
     std::string nvq_experts;      ///< --nvq-experts PATH (opt-in): every layer's routed experts from an NVQ2 file
                                   ///< (nvq2.hpp: the qwen4-phone pack's .nvq) in place of the GGUF's, computed on the
                                   ///< CPU (gpu_experts is turned off); empty: the GGUF's experts, as before
@@ -325,6 +329,15 @@ struct Dev {
     int n_in = 0, n_out = 0;
     float scale = 1.0f;   ///< on the product: an NVFP4 matrix's global scale (Engine::global_scale())
     bool planar = false;  ///< Metal opt-in: repacked in-place to 128-bit aligned Planar Q8_0 (STRATA_METAL_PLANAR_Q8=1)
+    const struct DenseLora* lora = nullptr;   ///< --lora: this matrix's adapter, added by lin() / lin_pair(); null: none
+};
+
+/// --lora on a dense matrix: A (rank x n_in) and B (n_out x rank), F16 on the card; y += scale B (A x).
+struct DenseLora {
+    void* a = nullptr;
+    void* b = nullptr;
+    int rank = 0;
+    float scale = 1.f;
 };
 
 /// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
@@ -348,6 +361,8 @@ struct Layer {
     uint32_t u_type = 0;
     size_t u_bytes = 0, u_stride = 0;
     bool mixed() const { return u_type != gu_type; }
+    /// gate and up go as two matrices of n_ff rows: a mixed layer, or NVQ2 (up has codebooks of its own ahead of its rows)
+    bool split_gu() const { return mixed() || gu_type == kTypeNVQ2; }
     size_t gu2() const { return gu_bytes + u_bytes; }   ///< an expert's gate and up: where its down starts in a slot
     size_t gu_step = 0;   ///< from a staged expert's gate|up to the next one's: gu2(), and in a mixed layer whole
                           ///< blocks of both types, since MMQ takes the stride in blocks (Mmq::mul)
@@ -1425,6 +1440,8 @@ protected:
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
+    void lin_pair_base(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
+    void lora_dense(const Dev& w, const float* x, float* y, int n, int rows_per_x = 0);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
     /// Products of one x, nothing writing x between them: in the scope a prompt's lin() quantizes x once for the
     /// products of one type (SYCL: Mmq::quantize() writes the same halves each time, so the same bits).  Scopes nest.
@@ -1814,6 +1831,23 @@ protected:
     Options opt_;
     std::unique_ptr<Shards> gg_;
     std::unique_ptr<Shards> dg_;      ///< Options::draft_model, while the draft block is read from it
+    // --lora (open_lora()): the adapter's file, its F32 matrices a layer (A/B of gate, up, down; null where none),
+    // each expert's six pointers for the CPU experts, and the F16 copy on the card
+    std::unique_ptr<GgufFile> lora_file_;
+    std::vector<std::array<const float*, 6>> lora_h_;       ///< a layer's: the first expert's A/B, gate up down
+    std::vector<std::array<const float*, 6>> lora_e_;       ///< (il * n_expert + e): that expert's
+    std::vector<std::array<void*, 6>> lora_d_;              ///< a layer's F16 matrices on the card
+    int lora_rank_ = 0;
+    float lora_scale_ = 1.f;
+    long long lora_gpu_uses_ = 0, lora_routed_uses_ = 0;    ///< the coverage check printed at the end
+    bool lora_on() const { return lora_rank_ > 0; }
+    std::map<std::string, const DenseLora*> lora_by_name_;   ///< a tensor uploaded twice shares one copy
+    std::deque<DenseLora> lora_dense_;                      ///< the dense matrices' adapters (Dev::lora points here)
+    long long lora_dense_calls_ = 0;
+    int lora_dense_skipped_ = 0;
+    /// upload()'s: the adapter of the tensor `t`, or null (opens --lora's file the first time)
+    const DenseLora* dense_lora_for(const TensorInfo& t, int64_t n_in, int64_t n_out);
+    void open_lora();
     std::unique_ptr<Nvq2File> nvq_;   ///< Options::nvq_experts, mapped for the whole run (open_nvq_experts())
     const Shards* block_ = nullptr;   ///< the file the draft block is in: gg_ or dg_
     std::shared_ptr<Workers> workers_;   ///< on several cards, one for all of them: they take turns

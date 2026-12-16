@@ -17,6 +17,7 @@
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -580,6 +581,28 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
     return true;
 }
 
+namespace {
+int g_lora_rank = 0;
+float g_lora_scale = 1.f;
+std::atomic<long long> g_lora_uses{0};
+// sum over i < n of a[i] * x[i], 8 accumulators (vectorizes without reassociation flags)
+float lora_dot(const float* a, const float* x, int n) {
+    float s[8] = {};
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        for (int k = 0; k < 8; ++k) s[k] += a[i + k] * x[i + k];
+    float acc = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    for (; i < n; ++i) acc += a[i] * x[i];
+    return acc;
+}
+}  // namespace
+
+void cpu_lora_set(int rank, float scale) {
+    g_lora_rank = rank;
+    g_lora_scale = scale;
+}
+long long cpu_lora_uses() { return g_lora_uses.load(); }
+
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
@@ -695,6 +718,31 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     slow_q = slowlog_ms > 0 ? slow_ms(slow_t0) : 0.0;
     const size_t au_step = own_act ? au_bytes : a_bytes;
 
+    // --lora: t = A x of gate and up for every use with an adapter (lt: gate's rank values, up's, then down's,
+    // filled after the gate/up products)
+    const int lr = g_lora_rank;
+    bool any_lora = false;
+    for (int i = 0; i < n && lr > 0; ++i) any_lora = any_lora || experts[i].lora != nullptr;
+    static thread_local std::vector<float> lora_t;
+    float* ltp = nullptr;
+    const float lscale = g_lora_scale;
+    if (any_lora) {
+        lora_t.assign((size_t) n * 3 * lr, 0.f);
+        ltp = lora_t.data();
+        workers.run(n, [&](int j) {
+            const CpuExpert& ej = experts[j];
+            if (!ej.lora) return;
+            const float* xt = x + (size_t) ej.row * n_embd;
+            float* t = ltp + (size_t) j * 3 * lr;
+            for (int k = 0; k < lr; ++k) {
+                t[k] = lora_dot(ej.lora[0] + (size_t) k * n_embd, xt, n_embd);
+                t[lr + k] = lora_dot(ej.lora[2] + (size_t) k * n_embd, xt, n_embd);
+            }
+        });
+        int c = 0;
+        for (int i = 0; i < n; ++i) c += experts[i].lora != nullptr;
+        g_lora_uses += c;
+    }
     // The uses of one expert next to each other (by), and where each expert's run of them starts (run).
     by.resize((size_t) n);
     std::iota(by.begin(), by.end(), 0);
@@ -824,6 +872,19 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     products(tu, n_embd, nr, m, us_tile + q, e.up + (size_t) (r0 + q) * u_row, u_row, aus);
                     q += nr;
                 }
+                if (e.lora) {   // --lora: gate and up get scale * B t before the activation
+                    for (int k = 0; k < m; ++k) {
+                        const float* t = ltp + (size_t) byp[i + k] * 3 * lr;
+                        for (int q = 0; q < span; ++q) {
+                            const float* bg = e.lora[1] + (size_t) (r0 + q) * lr;
+                            const float* bu = e.lora[3] + (size_t) (r0 + q) * lr;
+                            float dg = 0.f, du = 0.f;
+                            for (int c = 0; c < lr; ++c) dg += bg[c] * t[c], du += bu[c] * t[lr + c];
+                            gs_tile[q][k] += lscale * dg;
+                            us_tile[q][k] += lscale * du;
+                        }
+                    }
+                }
                 for (int k = 0; k < m; ++k, ++i) {
                     const int j = byp[i];
                     float* dst = hp + (size_t) j * n_ff + r0;
@@ -866,6 +927,10 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                                       hlutp + (size_t) j * h_lut_b, hlscp + (size_t) j * h_blk_d,
                                       hlxsp + (size_t) j * h_blk_d, tmac_isa);
                 } else {
+                    if (e.lora) {   // --lora: down's t = A h from the float row
+                        float* t = ltp + (size_t) j * 3 * lr + 2 * lr;
+                        for (int k = 0; k < lr; ++k) t[k] = lora_dot(e.lora[4] + (size_t) k * n_ff, hp + (size_t) j * n_ff, n_ff);
+                    }
                     hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
                 }
             }
@@ -1030,6 +1095,18 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 r += nr;
             }
         }
+        if (any_lora)   // --lora: down's scale * B t on each use's value
+            for (int j = 0; j < n; ++j) {
+                const CpuExpert& ej = experts[j];
+                if (!ej.lora) continue;
+                const float* t = ltp + (size_t) j * 3 * lr + 2 * lr;
+                for (int q = 0; q < span; ++q) {
+                    const float* bd = ej.lora[5] + (size_t) (r0 + q) * lr;
+                    float d = 0.f;
+                    for (int c = 0; c < lr; ++c) d += bd[c] * t[c];
+                    one[(size_t) q * n + j] += lscale * d;
+                }
+            }
         // a token's sum in the order its experts were given: the order it has in a call of its own
         for (int q = 0; q < span; ++q) {
             const float* s = one.data() + (size_t) q * n;

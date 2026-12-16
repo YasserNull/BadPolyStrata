@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "../../poly/live_env.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -6051,13 +6052,156 @@ __global__ void __launch_bounds__(128) mmvq_slots_staged_ilp_kernel(S slots, siz
         }
     }
 }
-int slot_ilp() {
-    static const int r = [] {
+// mmvq_slots_staged_ilp_kernel with WPB warps a block sharing one staged codebook and LR rows a warp
+// (STRATA_IQ_SLOT_SHAPE=WPBxLR, live: 8x8, 16x8, 4x16, 8x16): fewer copies of the codebook and fewer blocks.  Each row's
+// lane sums and warp_sum are the same, so the same bits.
+template<int TY, typename S, int R, int WPB, int LR>
+__global__ void __launch_bounds__(WPB * 32) mmvq_slots_staged_shape_kernel(S slots, size_t row_bytes, int n_in, int n_out) {
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, true>::value);
+    const uint32_t* s_grid = stage_iq_grid<TY, true>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, WPB * 32);
+    const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    using F = Fmt<TY>;
+    using SP = Split<TY>;
+    const int lane = threadIdx.x, nb = n_in / F::qk;
+    const int base = (blockIdx.x * WPB + threadIdx.y) * LR;
+    const block_q8_1* x = (const block_q8_1*) at.x;
+    for (int r0 = 0; r0 < LR; r0 += R) {
+        if (base + r0 >= n_out) return;
+        float s[R];
+        const uint8_t* rowp[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            s[r] = 0.0f;
+            const int row = min(base + r0 + r, n_out - 1);
+            rowp[r] = (const uint8_t*) at.w + (size_t) row * row_bytes;
+        }
+        for (int k = lane; k < nb * F::ipb; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            typename SP::W w[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) w[r] = SP::template load<true>(rowp[r], kbx, iqs, s_grid);
+#pragma unroll
+            for (int r = 0; r < R; ++r) s[r] += SP::apply(w[r], x + kbx * (F::qk / 32), iqs);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) s[r] = warp_sum(s[r]);
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                if (base + r0 + r < n_out) at.y[base + r0 + r] = s[r];
+        }
+    }
+}
+// STRATA_IQ2XS_FAST (live, default on; =0 off): mmvq_slots_staged_ilp_kernel<17, S, 8>'s products, faster.  Its time
+// was the codebook's 8-byte shared reads at random rows (27 us of 45 for 8 experts without them, GTX 1660 Ti): here
+// an entry is one 32-bit word of byte selectors (see s_sel).  A sign goes into the dot, not onto the codebook bytes:
+// for s a byte of 0 or -1, sum(+-g * u) = dp4a(g, u ^ s) - dp4a(g, s) exactly (integers), where Split<17> builds +-g
+// with __vcmpne4 and __vsub4.  x's 8 words and scale are read once for the warp's 8 rows, not once a row.  Every sum
+// is the same integer, then Split<17>::apply's expression: the same bits.
+template<typename S>
+__global__ void __launch_bounds__(128) mmvq_slots_iq2xs_fast_kernel(S slots, size_t row_bytes, int n_in, int n_out) {
+    constexpr int R = 8;
+    // The codebook's bytes are 0x08, 0x19 and 0x2B: an entry's 8 are 8 nibbles of 0, 1 or 2, byte selectors of
+    // __byte_perm(0x002B1908, 0, .), one 32-bit word where the table had two (half the shared reads' bank conflicts).
+    __shared__ uint32_t s_sel[512];
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    for (int i = tid; i < 512; i += 128) {
+        const uint2 e = ((const uint2*) iq2xs_grid)[i];
+        uint32_t sel = 0;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t v = ((b < 4 ? e.x : e.y) >> (8 * (b & 3))) & 0xFF;
+            sel |= (v == 0x08 ? 0u : v == 0x19 ? 1u : 2u) << (4 * b);
+        }
+        s_sel[i] = sel;
+    }
+    __syncthreads();
+    const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    using F = Fmt<17>;
+    const int lane = threadIdx.x, nb = n_in / F::qk;
+    const int base = (blockIdx.x * 4 + threadIdx.y) * kLaneRows;
+    const block_q8_1* x = (const block_q8_1*) at.x;
+    if (base >= n_out) return;
+    float acc[R];
+    const block_iq2_xs* rowp[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        acc[r] = 0.0f;
+        const int row = min(base + r, n_out - 1);
+        rowp[r] = (const block_iq2_xs*) ((const uint8_t*) at.w + (size_t) row * row_bytes);
+    }
+    for (int k = lane; k < nb * F::ipb; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        int2 q[R];
+        uint8_t sc[R];
+        float dw[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const block_iq2_xs* b = rowp[r] + kbx;
+            q[r] = make_int2(get_int_b2(b->qs, iqs + 0), get_int_b2(b->qs, iqs + 1));
+            sc[r] = b->scales[iqs / 2];
+            dw[r] = __half2float(b->d);
+        }
+        const block_q8_1* bq8 = x + kbx * (F::qk / 32) + iqs / 2;
+        int u[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = get_int_b4(bq8->qs, j);
+        const float d8 = __low2float(bq8->ds);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint16_t* q2 = (const uint16_t*) &q[r];
+            int sp[2] = {0, 0}, sn[2] = {0, 0};
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t sel = s_sel[q2[l] & 0x1FF];
+                const uint2 g = make_uint2(__byte_perm(0x002B1908u, 0u, sel & 0xFFFF), __byte_perm(0x002B1908u, 0u, sel >> 16));
+                // the masks of unpack_ksigns' 8 bits: a byte of 0xFF where its bit is set (a nonzero byte of t gets
+                // its high bit from t + 0x7F, with no carry out of the byte: t's bytes are at most 0x80)
+                const uint32_t v = unpack_ksigns((uint8_t) (q2[l] >> 9));
+                const uint32_t t0 = v & 0x08040201u, t1 = v & 0x80402010u;
+                const uint2 m = make_uint2((((t0 + 0x7F7F7F7Fu) | t0) & 0x80808080u) >> 7 & 0x01010101u,
+                                           (((t1 + 0x7F7F7F7Fu) | t1) & 0x80808080u) >> 7 & 0x01010101u);
+                const uint2 mm = make_uint2(m.x * 0xFFu, m.y * 0xFFu);
+                const int h = l / 2;   // words 0-3 make sumi0, 4-7 sumi1
+                sp[h] = ggml_cuda_dp4a((int) g.x, u[2 * l] ^ (int) mm.x, sp[h]);
+                sn[h] = ggml_cuda_dp4a((int) g.x, (int) mm.x, sn[h]);
+                sp[h] = ggml_cuda_dp4a((int) g.y, u[2 * l + 1] ^ (int) mm.y, sp[h]);
+                sn[h] = ggml_cuda_dp4a((int) g.y, (int) mm.y, sn[h]);
+            }
+            const int sumi0 = sp[0] - sn[0], sumi1 = sp[1] - sn[1];
+            const int ls0 = sc[r] & 0x0F, ls1 = sc[r] >> 4;
+            const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+            const float d = dw[r] * d8;
+            acc[r] += d * sumi;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = warp_sum(acc[r]);
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (base + r < n_out) at.y[base + r] = acc[r];
+    }
+}
+static bool iq2xs_fast() {
+    return POLY_LIVE(bool, [] { const char* v = std::getenv("STRATA_IQ2XS_FAST"); return !(v && v[0] == '0'); });
+}
+static int slot_shape() {   // 0: off; else WPB * 100 + LR
+    return POLY_LIVE(int, [] {
+        const char* v = std::getenv("STRATA_IQ_SLOT_SHAPE");
+        if (!v) return 0;
+        int a = 0, b = 0;
+        if (std::sscanf(v, "%dx%d", &a, &b) != 2) return 0;
+        const int c = a * 100 + b;
+        return c == 808 || c == 1608 || c == 416 || c == 816 ? c : 0;
+    });
+}
+int slot_ilp() {   // live (ENV STRATA_IQ_SLOT_ILP)
+    return POLY_LIVE(int, [] {
         const char* v = std::getenv("STRATA_IQ_SLOT_ILP");
         const int n = v ? std::atoi(v) : 0;
         return n == 2 || n == 4 || n == 8 ? n : 0;
-    }();
-    return r;
+    });
 }
 // The same bits are shown on sm_75 (Turing; poly_iq_slot_lanes_test), so unset it is on there only, and the other
 // cards keep mmvq_slots_kernel until they are checked, as iq3_lanes_on() does for the IQ3 kernels.
@@ -6514,7 +6658,7 @@ void slots_of(int t, const S& slots, int count, int n_in, int n_out, void* strea
     if ((t == 21 || t == 18) && slots.lanes && !g_old_kernels && iq3_lanes_on()) {
         // STRATA_IQ3_LANES_R=8|16 (local): more rows a warp (each lane still takes at most one call of a row of 512
         // values or less, so the same bits; for longer rows the order of a lane's calls is unchanged too)
-        static const int rr = [] { const char* v = std::getenv("STRATA_IQ3_LANES_R"); const int n = v ? std::atoi(v) : 4; return n == 8 || n == 16 ? n : 4; }();
+        const int rr = POLY_LIVE(int, [] { const char* v = std::getenv("STRATA_IQ3_LANES_R"); const int n = v ? std::atoi(v) : 4; return n == 8 || n == 16 ? n : 4; });
         if (rr != 4 && t == 18) {
             const cudaStream_t s2 = (cudaStream_t) stream;
             if (rr == 8) mmvq_slots_iq3_kernel<18, 8, S><<<dim3((unsigned) ((n_out + 31) / 32), (unsigned) count), block, 0, s2>>>(slots, rb, n_in, n_out);
@@ -6524,6 +6668,7 @@ void slots_of(int t, const S& slots, int count, int n_in, int n_out, void* strea
         }
         constexpr int R = 4;   // 72 calls a 2304 row: 4 rows are 9 full passes over the lanes
         const dim3 g4((unsigned) ((n_out + 4 * R - 1) / (4 * R)), (unsigned) count);
+
         if (t == 21) mmvq_slots_iq3_kernel<21, R, S><<<g4, block, 0, (cudaStream_t) stream>>>(slots, rb, n_in, n_out);
         else mmvq_slots_iq3_kernel<18, R, S><<<g4, block, 0, (cudaStream_t) stream>>>(slots, rb, n_in, n_out);
         check("iq_mmvq_slots");
@@ -6535,6 +6680,21 @@ void slots_of(int t, const S& slots, int count, int n_in, int n_out, void* strea
         slot_lanes_on()) {
         const dim3 g8((unsigned) ((n_out + 4 * kLaneRows - 1) / (4 * kLaneRows)), (unsigned) count);
         const cudaStream_t s = (cudaStream_t) stream;
+        if (t == 17 && slot_ilp() == 8 && iq2xs_fast()) {
+            mmvq_slots_iq2xs_fast_kernel<S><<<g8, block, 0, s>>>(slots, rb, n_in, n_out);
+            check("iq_mmvq_slots");
+            return;
+        }
+        if (t == 17 && slot_ilp() == 8 && slot_shape()) {
+            const int sh = slot_shape(), wpb = sh / 100, lr = sh % 100;
+            const dim3 gs((unsigned) ((n_out + wpb * lr - 1) / (wpb * lr)), (unsigned) count), bs(32, (unsigned) wpb);
+            if (sh == 808) mmvq_slots_staged_shape_kernel<17, S, 8, 8, 8><<<gs, bs, 0, s>>>(slots, rb, n_in, n_out);
+            else if (sh == 1608) mmvq_slots_staged_shape_kernel<17, S, 8, 16, 8><<<gs, bs, 0, s>>>(slots, rb, n_in, n_out);
+            else if (sh == 416) mmvq_slots_staged_shape_kernel<17, S, 8, 4, 16><<<gs, bs, 0, s>>>(slots, rb, n_in, n_out);
+            else mmvq_slots_staged_shape_kernel<17, S, 8, 8, 16><<<gs, bs, 0, s>>>(slots, rb, n_in, n_out);
+            check("iq_mmvq_slots");
+            return;
+        }
         if (t == 17 && slot_ilp()) {
             if (slot_ilp() == 2) mmvq_slots_staged_ilp_kernel<17, S, 2><<<g8, block, 0, s>>>(slots, rb, n_in, n_out);
             else if (slot_ilp() == 4) mmvq_slots_staged_ilp_kernel<17, S, 4><<<g8, block, 0, s>>>(slots, rb, n_in, n_out);

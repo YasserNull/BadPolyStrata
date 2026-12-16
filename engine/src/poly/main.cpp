@@ -3767,7 +3767,8 @@ int serve(Session& ss) {
             static const char* const kLive[] = {"STRATA_POLY_CPU_IQ8", "STRATA_POLY_CPU_IQ8_MIN_M", "STRATA_POLY_SLOWLOG",
                                                 "STRATA_EXPERIMENT_DOWN_MULTIROW", "STRATA_POLY_BLAS_F32",
                                                 "STRATA_POLY_ATTN_I8", "STRATA_GDN_COLS", "STRATA_POLY_FDEC_XOR",
-                                                "STRATA_POLY_PROMPT_BLAS", "STRATA_POLY_TRADE_KEEP_NOW"};
+                                                "STRATA_POLY_PROMPT_BLAS", "STRATA_POLY_TRADE_KEEP_NOW", "STRATA_POLY_TIMING", "STRATA_POLY_MMVQ_WROW",
+                                                "STRATA_POLY_MMVQ_WROW_RPB", "STRATA_POLY_MMVQ_ROWS4", "STRATA_POLY_GEMV_W512", "STRATA_IQ_SLOT_ILP", "STRATA_IQ3_LANES_R", "STRATA_POLY_HEAD_ROWS", "STRATA_POLY_SCREEN_NOPF", "STRATA_POLY_SCREEN_COMPACT", "STRATA_POLY_MMVQ_RW5", "STRATA_POLY_MMVQ_RW6", "STRATA_POLY_MMVQ_SMALLK_WROW", "STRATA_IQ_SLOT_SHAPE", "STRATA_IQ2XS_FAST", "STRATA_POLY_SWAP_NOWAIT", "STRATA_POLY_FUSE_SWIGLU_Q8", "STRATA_POLY_SLOTS_WRW", "STRATA_POLY_SLOTS_RW", "STRATA_POLY_SLOTS_RW6", "STRATA_POLY_MMVQ_RW4"};
             bool live = false;
             for (const char* k : kLive) live = live || name == k;
             try {
@@ -4642,6 +4643,8 @@ void usage() {
                  "  --expert-profile FILE  expert use counts: read to choose the cached experts, written back on\n"
                  "                         exit and by --serve after an answer, every 10 s at most\n"
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
+                 "  --lora PATH            opt-in: a LoRA adapter GGUF of the routed experts (gate/up/down lora_a, lora_b), applied\n"
+                 "                         at run time on the card and the CPU; --lora-scale F (default alpha / rank)\n"
                  "  --nvq-experts PATH     opt-in, qwen4exp: the routed experts from an NVQ2 file (the qwen4-phone\n"
                  "                         pack's .nvq) in place of the GGUF's; they run on the CPU (docs/models/qwen4-phone.md)\n"
                  "  --dense-gguf A,B,...   opt-in: a tensor one of these GGUF files has is taken from the first of\n"
@@ -5262,6 +5265,8 @@ int main(int argc, char** argv) {
         else if (a == "--shared-prefix-dir") cache.shared_prefix_dir = val();
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
         else if (a == "--nvq-experts") o.nvq_experts = val();
+        else if (a == "--lora") o.lora = val();
+        else if (a == "--lora-scale") o.lora_scale = (float) std::atof(val());
         else if (a == "--dense-gguf") {
             std::stringstream list(val());
             for (std::string item; std::getline(list, item, ',');)

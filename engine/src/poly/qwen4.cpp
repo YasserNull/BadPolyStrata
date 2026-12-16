@@ -1,5 +1,6 @@
 // src/poly/qwen4.cpp - Qwen4 MoE (llama.cpp architecture "qwen4exp") forward pass, QSA indexer, PLE engram, and 4-stream MTP.
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
+#include "poly_timing.hpp"
 #include "qwen4.hpp"
 #include "basinkv_paged.hpp"
 
@@ -266,6 +267,13 @@ Qwen4::~Qwen4() {
                      "%llu bytes, collect waited %.1f ms\n",
                      (unsigned long long) s.requests, (unsigned long long) s.cache_hits, (unsigned long long) s.reads,
                      (unsigned long long) s.bytes, s.wait_us / 1000.0);
+        if (s.reads > 0) {   // the reads' own latencies (issue to completion) and the submit time
+            std::vector<float> l = s.read_us;
+            std::sort(l.begin(), l.end());
+            const auto pct = [&](double q) { return l.empty() ? 0.0 : (double) l[std::min(l.size() - 1, (size_t) (q * l.size()))]; };
+            std::fprintf(stderr, "strata-poly: qwen4: PLE reads: mean %.0f us, p50 %.0f us, p90 %.0f us, p99 %.0f us, submit %.1f ms\n",
+                         s.read_us_sum / (double) s.reads, pct(0.5), pct(0.9), pct(0.99), s.submit_us / 1000.0);
+        }
     }
 #if !defined(STRATA_GPU_METAL)
     if (lm_head_sm120_) {
@@ -582,9 +590,35 @@ void Qwen4::load_geometry() {
                 std::string err;
                 if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, cache_rows, err, true,
                                       (uint32_t) ple_row_bytes_)) {
-                    ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
+                    // STRATA_PLE_KEEPALIVE_MS (default 5; Flash Next's serve uses 100): a page read when the SSD has had none
+                    // for that long.  A SATA link under min_power_with_partial (ALPM) sleeps after ~20 ms idle and the
+                    // next reads wait ~100 ms: on a SATA SSD (GTX 1660 Ti PC) decode's 4 KiB reads took 90-170 ms with
+                    // 25 ms of compute between tokens, 2.7 ms with a read every 5 ms (100 and 20 ms did not help).
+                    const double keep_ms = [] {
+                        const char* v = std::getenv("STRATA_PLE_KEEPALIVE_MS");
+                        const double d = v && *v ? std::atof(v) : 5.0;
+                        return d < 0 ? 0.0 : d;
+                    }();
+                    ple_reader_->set_keepalive(keep_ms, 60.0);
+                    std::fprintf(stderr, "strata-poly: qwen4: SSD keep-alive read every %.0f ms while rows are asked for\n", keep_ms);
                     ple_direct_ = true;
                     std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
+                    {   // STRATA_POLY_TIMING: the n-gram reads since the last TIMING line
+                        static strata::ngram::PleReader* tm_reader = nullptr;
+                        tm_reader = ple_reader_.get();
+                        poly_tm::extra() = [](char* out, size_t cap) {
+                            static uint64_t req0 = 0, hit0 = 0, rd0 = 0;
+                            static double lat0 = 0, wait0 = 0;
+                            if (!tm_reader || !tm_reader->is_open()) return;
+                            const auto s = tm_reader->snapshot();
+                            const uint64_t req = s.requests - req0, hit = s.cache_hits - hit0, rd = s.reads - rd0;
+                            const double lat = s.read_us_sum - lat0, wait = s.wait_us - wait0;
+                            req0 = s.requests, hit0 = s.cache_hits, rd0 = s.reads, lat0 = s.read_us_sum, wait0 = s.wait_us;
+                            std::snprintf(out, cap, "ple rows %llu, cache hits %.0f%%, SSD reads %llu, read latency mean %.2f ms, collect waited %.1f ms",
+                                          (unsigned long long) req, req ? 100.0 * (double) hit / (double) req : 0.0,
+                                          (unsigned long long) rd, rd ? lat / (double) rd / 1000.0 : 0.0, wait / 1000.0);
+                        };
+                    }
                     drop_ple_mmap_pages(table_bytes, payload);
                     const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
 #ifdef _WIN32
@@ -3052,7 +3086,23 @@ bool Qwen4::gr_no_xn(const GrWeights& w) const {
 
 void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal, bool upload_gpu) {
     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
+    // STRATA_POLY_TIMING: this call's wall goes to ple_sync / ple_wait / ple_prep and out of embed (begin_step's
+    // caller adds embed around it)
+    struct TmPle {
+        bool on;
+        poly_tm::Clock::time_point t0;
+        double w0, s0;
+        ~TmPle() {
+            if (!on) return;
+            double* c = poly_tm::cur();
+            const double tot = poly_tm::ms(t0, poly_tm::Clock::now());
+            const double inner = (c[poly_tm::kPleWait] - w0) + (c[poly_tm::kPleSync] - s0);
+            c[poly_tm::kPlePrep] += tot - inner;
+            c[poly_tm::kEmbed] -= tot;
+        }
+    } tm_ple{poly_tm::every() > 0, poly_tm::Clock::now(), poly_tm::cur()[poly_tm::kPleWait], poly_tm::cur()[poly_tm::kPleSync]};
     if (ple_inflight_) {
+        poly_tm::Span tm_sync(poly_tm::kPleSync);
         ck(cudaEventSynchronize((cudaEvent_t) ev_ple_), "ple sync");
         ple_inflight_ = false;
     }
@@ -3243,6 +3293,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
         const strata::ngram::PleReader::Ticket tk = ple_reader_->issue(asked.data(), asked.size(), h_ple_raw_);
         std::string err;
+        poly_tm::Span tm_wait(poly_tm::kPleWait);
         if (!ple_reader_->collect(tk, err))
             throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
     }
@@ -3459,6 +3510,7 @@ void Qwen4::ple_prompt_issue(int64_t to) {
 void Qwen4::ple_prompt_drain(int64_t end) {
     std::string err;   // a failed read fails the reader: the call's own read reports it
     while (!ple_pr_.empty() && ple_pr_.front().p0 < end) {
+        poly_tm::Span tm_wait(poly_tm::kPleWait);
         (void) ple_reader_->collect(ple_pr_.front().tk, err);
         ple_pr_.pop_front();
     }
@@ -3468,6 +3520,7 @@ void Qwen4::ple_drain_ahead() {
     std::string err;   // a failed read fails the reader: the window's own read reports it
     const int n = ple_ahead_n_;
     ple_ahead_n_ = 0;
+    poly_tm::Span tm_wait(poly_tm::kPleWait);
     for (int k = 0; k < n; ++k) (void) ple_reader_->collect(ple_ahead_tk_[k], err);
 }
 

@@ -23,6 +23,8 @@ constexpr int kScreenTopCols = 32;
 constexpr int kScreenTopPer = 8;
 /// Maximum candidates rescored exactly per column.
 constexpr int kScreenTopCand = 128;
+// One column's candidates within kScreenTopWide of the best, gathered by many blocks before the one-block rescore.
+constexpr int kScreenCompactCap = 4096;
 /// Logit window below column approximate max that triggers exact rescoring.
 constexpr float kScreenTopWide = 12.0f;
 
@@ -78,7 +80,8 @@ inline size_t draft_head_screen_bytes(int n_in, int64_t n_rows) noexcept {
 inline size_t draft_head_screen_topk_scratch_bytes(int64_t n_rows, int max_cols) noexcept {
     if (n_rows <= 0 || max_cols <= 0) return 0;
     const int64_t tiles = (n_rows + 31) / 32;
-    return (size_t) tiles * (size_t) kScreenTopPer * (size_t) max_cols * 8u;  // sizeof(float2) == 8
+    // + one column's compact list (STRATA_POLY_SCREEN_COMPACT): 4 counters and kScreenCompactCap float2
+    return (size_t) tiles * (size_t) kScreenTopPer * (size_t) max_cols * 8u + 16u + (size_t) kScreenCompactCap * 8u;
 }
 
 /// Scratch bytes required for `draft_head_screen_top1`.

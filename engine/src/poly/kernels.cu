@@ -105,6 +105,53 @@ __global__ void gemv_kernel(const W* __restrict__ w, const float* __restrict__ x
     if (threadIdx.x == 0) y[tok * n_out + o] = acc;
 }
 
+// gemv_kernel<float> at 512 threads as one warp an output (STRATA_POLY_GEMV_W512, live, default on; =0 off): lane l
+// plays threads 16l..16l+15, a float4 of four of them at each step of 512, so each keeps its own sum in its order.
+// block_sum()'s warp_sum() over threads 32g..32g+31 (lanes 2g and 2g+1) is xor 16 across the two lanes, then 8, 4, 2
+// and 1 inside a lane; its sum of the 16 warps' sums is the same adds in the same order: the same bits, 1.5x faster.
+__global__ void __launch_bounds__(WARP) gemv_w512_kernel(const float* __restrict__ w, const float* __restrict__ x,
+                                                         float* __restrict__ y, int n_in, int n_out, int rows_per_x) {
+    const int o = blockIdx.x;
+    const size_t tok = blockIdx.y;
+    const int l = threadIdx.x;
+    const float4* wr = reinterpret_cast<const float4*>(w + size_t(o) * n_in);
+    const float4* xr = reinterpret_cast<const float4*>(
+        x + (tok * size_t(n_out / rows_per_x) + size_t(o / rows_per_x)) * n_in);
+    float a[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) a[j] = 0.0f;
+    for (int base = 0; base < n_in; base += 512) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int f = (base + 16 * l + 4 * q) >> 2;
+            const float4 wv = __ldg(wr + f), xv = __ldg(xr + f);
+            a[4 * q + 0] += wv.x * xv.x;
+            a[4 * q + 1] += wv.y * xv.y;
+            a[4 * q + 2] += wv.z * xv.z;
+            a[4 * q + 3] += wv.w * xv.w;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 16; ++j) a[j] += __shfl_xor_sync(0xffffffff, a[j], 1, WARP);
+#pragma unroll
+    for (int o2 = 8; o2 > 0; o2 >>= 1)
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if (!(j & o2)) {
+                const float t = a[j] + a[j ^ o2];
+                a[j] = t;
+                a[j ^ o2] = t;
+            }
+    float s = 0.0f;
+#pragma unroll
+    for (int g = 0; g < 16; ++g) s += __shfl_sync(0xffffffff, a[0], 2 * g, WARP);
+    if (l == 0) y[tok * n_out + o] = s;
+}
+
+static bool gemv_w512_on() {
+    return POLY_LIVE(bool, [] { const char* v = std::getenv("STRATA_POLY_GEMV_W512"); return !(v && v[0] == '0'); });
+}
+
 // Two matrices on one input in one launch: an output's block is gemv_kernel's for it, so are its bits.
 template<typename W>
 __global__ void gemv_pair_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const float* __restrict__ x,
@@ -292,6 +339,13 @@ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_pe
     if (rows_per_x == n_out && gemv_rows_fit(n_in, threads, rows)) {
         gemv_rows_kernel<W><<<n_out, threads, 0, (cudaStream_t) stream>>>(w, w, x, y, y, n_in, n_out, 0, rows);
         return;
+    }
+    if constexpr (std::is_same_v<W, float>) {
+        if (threads == 512 && n_in % 512 == 0 && (reinterpret_cast<uintptr_t>(w) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(x) & 15) == 0 && gemv_w512_on()) {
+            gemv_w512_kernel<<<dim3(n_out, rows), WARP, 0, (cudaStream_t) stream>>>(w, x, y, n_in, n_out, rows_per_x);
+            return;
+        }
     }
     gemv_kernel<W><<<dim3(n_out, rows), threads, 0, (cudaStream_t) stream>>>(w, x, y, n_in, n_out, rows_per_x);
 }
@@ -1414,6 +1468,28 @@ __global__ void swiglu_clamp_q8_rows_kernel(const float* __restrict__ gate_up, Q
     const size_t idx = size_t(blockIdx.y) * n + i;
     q8[idx >> 5].qs[idx & 31] = q;
     if ((idx & 31) == 0) q8[idx >> 5].ds = strata::kernels::q8_1_ds(d, sum);
+}
+
+// swiglu_clamp_kernel's values, written and quantized in the same launch (STRATA_POLY_FUSE_SWIGLU_Q8): out[] as
+// swiglu_clamp_kernel writes it, q8 as native_quantize_q8_1 writes it from out[] (n a multiple of 32: a warp a block;
+// the same max and xor-tree sum).  One launch where there were two.
+__global__ void swiglu_clamp_q8_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                       float* __restrict__ out, Q81Block* __restrict__ q8, int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = fminf(gate[i], limit);
+    const float u = fminf(fmaxf(up[i], -limit), limit);
+    const float h = g / (1.0f + expf(-g)) * u;
+    out[i] = h;
+    float amax = fabsf(h), sum = h;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, WARP));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o, WARP);
+    }
+    const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+    q8[i >> 5].qs[i & 31] = strata::kernels::q8_1_quant(h, d, amax);
+    if ((i & 31) == 0) q8[i >> 5].ds = strata::kernels::q8_1_ds(d, sum);
 }
 
 // swiglu_clamp_rows_kernel's values quantized where they are made, as gemm_iq_i8_quantize's kernel quantizes them
@@ -5105,6 +5181,113 @@ void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float 
                        const ExpertScales* scales) {
     swiglu_clamp_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, out, n, limit,
                                                                                 scales ? *scales : ExpertScales{});
+}
+
+void swiglu_clamp_q8(const float* gate, const float* up, float* out, void* q8, int n, float limit, void* stream) {
+    if (n % 32 != 0) throw std::invalid_argument("swiglu_clamp_q8: requires n % 32 == 0");
+    swiglu_clamp_q8_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(gate, up, out, (Q81Block*) q8, n, limit);
+}
+
+// ---- --lora: rank-r terms on routed experts (kernels.hpp) ----
+namespace {
+// t = A x (A: rank x n_in, F16), then y += scale * B t (B: n_out x rank, F16).  A block, 256 threads; rank <= 16.
+constexpr int kLoraRowsPerBlock = 256;   // output rows a block adds (each block computes A x again)
+__device__ __forceinline__ void lora_term(const __half* __restrict__ A, const __half* __restrict__ B,
+                                          const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
+                                          int rank, float scale, int split) {
+    // t = A x: every thread takes inputs i, i + blockDim, ... and all the ranks' products of them (the rank loads of
+    // one input are independent, so many are in flight), then the block adds each rank's partial sums
+    __shared__ float part[8][16];
+    __shared__ float t[16];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, half_in = n_in / 2;
+    const __half2* a2 = reinterpret_cast<const __half2*>(A);
+    const float2* x2 = reinterpret_cast<const float2*>(x);
+    float acc[16];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) acc[k] = 0.f;
+    for (int i = threadIdx.x; i < half_in; i += blockDim.x) {
+        const float2 v = x2[i];
+#pragma unroll
+        for (int k = 0; k < 16; ++k)
+            if (k < rank) {
+                const float2 w = __half22float2(a2[(size_t) k * half_in + i]);
+                acc[k] += w.x * v.x + w.y * v.y;
+            }
+    }
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        if (k >= rank) break;
+        float v = acc[k];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) part[warp][k] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < rank) {
+        float v = 0.f;
+        for (int w = 0; w < (int) blockDim.x / 32; ++w) v += part[w][threadIdx.x];
+        t[threadIdx.x] = v;
+    }
+    __syncthreads();
+    // y += scale B t, rows [split * kLoraRowsPerBlock, +kLoraRowsPerBlock): a row of B is rank halves
+    const int r_end = min(n_out, (split + 1) * kLoraRowsPerBlock);
+    for (int r = split * kLoraRowsPerBlock + threadIdx.x; r < r_end; r += blockDim.x) {
+        const __half* b = B + (size_t) r * rank;
+        float v = 0.f;
+        for (int k = 0; k < rank; ++k) v += __half2float(b[k]) * t[k];
+        y[r] += scale * v;
+    }
+}
+
+__global__ void __launch_bounds__(256) lora_gu_kernel(const __half* ag, const __half* bg, const __half* au,
+                                                      const __half* bu, const LoraSlots s, const float* x, int n_embd,
+                                                      int n_ff, int rank, float scale) {
+    const int j = blockIdx.x, up = blockIdx.y, e = s.e[j];
+    const __half* A = (up ? au : ag) + (size_t) e * rank * n_embd;
+    const __half* B = (up ? bu : bg) + (size_t) e * n_ff * rank;
+    lora_term(A, B, x + (size_t) s.row[j] * n_embd, s.y[j] + (size_t) up * n_ff, n_embd, n_ff, rank, scale, blockIdx.z);
+}
+
+__global__ void __launch_bounds__(256) lora_dense_kernel(const __half* a, const __half* b, const float* x, float* y,
+                                                         int n_in, int n_out, int rank, float scale) {
+    const int t = blockIdx.x;
+    lora_term(a, b, x + (size_t) t * n_in, y + (size_t) t * n_out, n_in, n_out, rank, scale, blockIdx.y);
+}
+
+__global__ void __launch_bounds__(256) lora_down_kernel(const __half* ad, const __half* bd, const LoraSlots s,
+                                                        const float* h, int n_ff, int n_embd, int rank, float scale) {
+    const int j = blockIdx.x, e = s.e[j];
+    lora_term(ad + (size_t) e * rank * n_ff, bd + (size_t) e * n_embd * rank, h + (size_t) s.row[j] * n_ff, s.y[j],
+              n_ff, n_embd, rank, scale, blockIdx.y);
+}
+}  // namespace
+
+void lora_gu_rows(const void* ag, const void* bg, const void* au, const void* bu, const LoraSlots& s, int m,
+                  const float* x, int n_embd, int n_ff, int rank, float scale, void* stream) {
+    if (m <= 0) return;
+    if (m > kLoraSlots || rank < 1 || rank > 16 || n_embd % 2) throw std::invalid_argument("lora_gu_rows: bad shape");
+    lora_gu_kernel<<<dim3((unsigned) m, 2, (unsigned) ((n_ff + kLoraRowsPerBlock - 1) / kLoraRowsPerBlock)), 256, 0, cs(stream)>>>(
+        (const __half*) ag, (const __half*) bg, (const __half*) au, (const __half*) bu, s, x, n_embd, n_ff, rank, scale);
+}
+
+void lora_dense_rows(const void* a, const void* b, const float* x, float* y, int n, int n_in, int n_out, int rank,
+                     float scale, void* stream) {
+    if (n <= 0) return;
+    if (rank < 1 || rank > 16 || n_in % 2) throw std::invalid_argument("lora_dense_rows: bad shape");
+    lora_dense_kernel<<<dim3((unsigned) n, (unsigned) ((n_out + kLoraRowsPerBlock - 1) / kLoraRowsPerBlock)), 256, 0, cs(stream)>>>((const __half*) a, (const __half*) b, x, y, n_in, n_out, rank,
+                                                           scale);
+}
+
+void lora_down_rows(const void* ad, const void* bd, const LoraSlots& s, int m, const float* h, int n_ff, int n_embd,
+                    int rank, float scale, void* stream) {
+    if (m <= 0) return;
+    if (m > kLoraSlots || rank < 1 || rank > 16 || n_ff % 2) throw std::invalid_argument("lora_down_rows: bad shape");
+    lora_down_kernel<<<dim3((unsigned) m, (unsigned) ((n_embd + kLoraRowsPerBlock - 1) / kLoraRowsPerBlock)), 256, 0, cs(stream)>>>((const __half*) ad, (const __half*) bd, s, h, n_ff,
+                                                                     n_embd, rank, scale);
+}
+
+bool fuse_swiglu_q8() {
+    return POLY_LIVE(bool, [] { const char* v = std::getenv("STRATA_POLY_FUSE_SWIGLU_Q8"); return v && v[0] == '1'; });
 }
 
 void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream,

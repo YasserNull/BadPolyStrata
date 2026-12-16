@@ -58,6 +58,11 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 
+// lin_pair at one token: two Q5_K (13) or Q6_K (14) matrices of one width on one input in one launch, the same bits
+// as one launch each (STRATA_POLY_MMVQ_WROW).  false: not this case.
+bool native_kq_pair_wrow(int type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in,
+                         int n_out1, int n_out2, void* stream);
+
 // Convenience composition: caller owns scratch sized by native_q8_1_bytes.
 void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream);

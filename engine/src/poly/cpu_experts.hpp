@@ -121,7 +121,14 @@ struct CpuExpert {
     strata::quant::TmacFormat tmac_gu_fmt{};
     strata::quant::TmacFormat tmac_u_fmt{};
     strata::quant::TmacFormat tmac_d_fmt{};
+    /// --lora: this expert's adapter matrices, F32 - A gate, B gate, A up, B up, A down, B down (cpu_lora_set()) - or null
+    const float* const* lora = nullptr;
 };
+
+/// --lora: the adapter's rank and scale for cpu_experts(); experts whose `lora` is set get its terms.
+void cpu_lora_set(int rank, float scale);
+/// Expert uses cpu_experts() applied the adapter to so far.
+long long cpu_lora_uses();
 
 /// Checks that ggml-cpu has a dot product for both types.  Call once per layer format at load.
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err);
