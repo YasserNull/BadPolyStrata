@@ -626,7 +626,20 @@ public:
     /// --partial-window widened this start's window (wide_cap.hpp): the draft block's guesses then go through WideCap.
     bool partial_window_on() const { return partial_window_on_; }
     void window(const int32_t* tokens, int t, const PolyTreeSpec* tree = nullptr);
-    const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
+    const float* logits_of(int i) const {
+        if (next_) return next_->logits_of(i);
+        if (win_cands_ && (i < 0 || i >= (int) row_have_.size() || !row_have_[(size_t) i])) fetch_wlogits_row(i);
+        return h_wlogits_ + (size_t) i * n_vocab_;
+    }
+    /// set_want_cands(true): a window whose picks the host makes copies its rows' win_cands::kCands best scores
+    /// (cands_val() / cands_tok(), best first, of equals the lower id) in place of their whole logits, which stay on
+    /// the card; logits_of() copies a row then when it is asked for.  STRATA_POLY_WIN_CANDS=0 turns it off.
+    void set_want_cands(bool on) {
+        want_cands_ = on;
+        if (next_) next_->set_want_cands(on);
+    }
+    const float* cands_val(int i) const { return next_ ? next_->cands_val(i) : win_cands_ ? h_cval_ + (size_t) i * 64 : nullptr; }
+    const int32_t* cands_tok(int i) const { return next_ ? next_->cands_tok(i) : win_cands_ ? h_ctok_ + (size_t) i * 64 : nullptr; }
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
     /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card;
     /// a step() takes it back.  picked() is the token either way.
@@ -2206,6 +2219,15 @@ protected:
     bool halves_ = false;        ///< the way of the window under way
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
     int wlogits_rows_ = 0;
+    // set_want_cands(): the window's rows' best scores (win_cands.hpp), on the card and pinned
+    bool want_cands_ = false;
+    mutable bool win_cands_ = false;            ///< the last window copied candidates, not whole rows
+    mutable std::vector<uint8_t> row_have_;     ///< the rows of it copied whole since
+    float *d_cval_ = nullptr, *h_cval_ = nullptr;
+    int32_t *d_ctok_ = nullptr, *h_ctok_ = nullptr;
+    void* d_cscr_ = nullptr;
+    void fetch_wlogits_row(int i) const;
+    bool copy_cands(int t);
     uint8_t* h_state_ = nullptr;   ///< pinned: save_state()'s way to its caller's memory, and read()'s checkpoints'
     void* ev_saved_ = nullptr;     ///< marks read()'s copy of a checkpoint's state into one of them
     size_t h_state_bytes_ = 0;

@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "sampler.hpp"
+#include "win_cands.hpp"
 #include "guesses.hpp"
 #include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
@@ -1193,6 +1194,38 @@ struct Session {
             const bool use_mtp_cum =
                 !engine.guesses_at_once() && (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
             const uint64_t lev_seed = use_leviathan ? (s.seed != 0 ? (uint64_t) s.seed : rng()) : 0ull;
+            // a window's rows as their 64 best scores where they settle the pick (Engine::set_want_cands())
+            // (STRATA_POLY_WIN_CANDS read each request: =0 turns it off live)
+            const char* wc_env = std::getenv("STRATA_POLY_WIN_CANDS");
+            const bool use_cands = !(wc_env && *wc_env == '0') && !follow && !reads_logits && !use_leviathan && !card_picks &&
+                                   Sampler::cands_usable(s, strata::poly::win_cands::kCands);
+            engine.set_want_cands(use_cands);
+            const auto pick_row = [&](int j) -> int32_t {
+                if (use_cands) {
+                    if (const int32_t* ct = engine.cands_tok(j)) {
+                        bool ok = false;
+                        const std::mt19937_64 rng_before = rng;
+                        const int32_t tk = (int32_t) sampler.pick_cands(engine.cands_val(j), ct, strata::poly::win_cands::kCands,
+                                                                        s, history, rng, ok);
+                        // STRATA_POLY_WIN_CANDS_CHECK=1 (local): the whole row's pick beside it, counted on stderr
+                        static const bool check = [] { const char* v = std::getenv("STRATA_POLY_WIN_CANDS_CHECK"); return v && *v == '1'; }();
+                        if (check) {
+                            static long n_ok = 0, n_diff = 0, n_fall = 0;
+                            if (ok) {
+                                std::mt19937_64 r2 = rng_before;
+                                const int32_t full = (int32_t) sampler.pick(engine.logits_of(j), engine.n_vocab(), s, history, r2);
+                                (full == tk && r2 == rng ? n_ok : n_diff)++;
+                            } else {
+                                ++n_fall;
+                            }
+                            if ((n_ok + n_diff + n_fall) % 200 == 0)
+                                std::fprintf(stderr, "strata-poly: WIN_CANDS_CHECK same %ld differ %ld fell back %ld\n", n_ok, n_diff, n_fall);
+                        }
+                        if (ok) return tk;
+                    }
+                }
+                return pick(engine.logits_of(j));
+            };
             struct DrawCtxGuard {
                 ~DrawCtxGuard() { strata::poly::dflash2_draw_context().clear(); }
             } draw_ctx_guard;
@@ -1252,7 +1285,7 @@ struct Session {
                                                 return false;
                                             }
                                         } else {
-                                            next_t = card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                            next_t = card_picks ? engine.picked(j) : pick_row((j));
                                             if (next_t == w[idx + 1]) {
                                                 more = show(next_t);
                                                 if (!more) return false;
@@ -1262,7 +1295,7 @@ struct Session {
                                             }
                                         }
                                     } else {
-                                        next_t = card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                        next_t = card_picks ? engine.picked(j) : pick_row((j));
                                     }
                                 }
                                 return true;
@@ -1342,7 +1375,7 @@ struct Session {
                                                 return false;
                                             }
                                         } else {
-                                            next_t = card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                            next_t = card_picks ? engine.picked(j) : pick_row((j));
                                             if (next_t == w[idx + 1]) {
                                                 more = show(next_t);
                                                 if (!more) return false;
@@ -1352,7 +1385,7 @@ struct Session {
                                             }
                                         }
                                     } else {
-                                        next_t = card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                        next_t = card_picks ? engine.picked(j) : pick_row((j));
                                     }
                                 }
                                 return true;
@@ -1740,7 +1773,7 @@ struct Session {
                             break;
                         }
                     }
-                    if (accepted_all) t = pick(engine.logits_of(right));
+                    if (accepted_all) t = pick_row((right));
                 } else if (active_tree != nullptr) {
                     strata::poly::PolyCommitPath cpath{};
                     cpath.idx[0] = 0;
@@ -1748,7 +1781,7 @@ struct Session {
                     int n_acc = 1;
                     int32_t acc_toks[8] = {};
                     acc_toks[0] = w[0];
-                    t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                    t = card_picks ? engine.picked(0) : pick_row((0));
                     while (more) {
                         int matched = -1;
                         for (int b = cur + 1; b < use.t; ++b) {
@@ -1764,15 +1797,15 @@ struct Session {
                         acc_toks[n_acc] = w[matched];
                         ++n_acc;
                         cur = matched;
-                        t = card_picks ? engine.picked(cur) : pick(engine.logits_of(cur));
+                        t = card_picks ? engine.picked(cur) : pick_row((cur));
                     }
                     right = n_acc - 1;
                     engine.keep(n_acc, &cpath);
                     kept.read(acc_toks, n_acc);
                 } else {
-                    t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                    t = card_picks ? engine.picked(0) : pick_row((0));
                     while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
-                        t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                        t = card_picks ? engine.picked(++right) : pick_row((++right));
                     engine.keep(right + 1);
                     kept.read(w, right + 1);
                 }

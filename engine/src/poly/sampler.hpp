@@ -72,6 +72,52 @@ public:
         return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
     }
 
+    /// Can pick_cands() settle picks under `s` from a row's `k_cands` best scores?  Not with a logit bias (it can
+    /// raise a score), a penalty that can raise one, or no top_k below k_cands when sampling.
+    static bool cands_usable(const Sampling& s, int k_cands) {
+        if (!s.logit_bias.empty()) return false;
+        if (penalizes(s) && (!(s.penalty_repeat >= 1.f) || !(s.penalty_freq >= 0.f) || !(s.penalty_present >= 0.f)))
+            return false;
+        return s.temperature <= 0.f || (s.top_k >= 1 && s.top_k < k_cands);
+    }
+
+    /// pick() from a row's K best scores (val / tok, best first, of equals the lower id; win_cands): the same token
+    /// and the same draw from `rng`, when the top_k-th best after the penalties still beats the K-th score, below which
+    /// every other score of the row lies (the penalties only lower one).  ok false otherwise, and rng untouched: then
+    /// pick() from the whole row.
+    int pick_cands(const float* val, const int32_t* tok, int K, const Sampling& s, const std::vector<int32_t>& history,
+                   std::mt19937_64& rng, bool& ok) {
+        ok = false;
+        if (!val || !tok || K < 2 || tok[0] < 0 || tok[K - 1] < 0) return 0;
+        const float floor_v = val[K - 1];
+        cand_.resize((size_t) K);
+        for (int i = 0; i < K; ++i) cand_[(size_t) i] = {val[i], tok[i]};
+        if (penalizes(s)) {   // penalize()'s arithmetic, on the candidates
+            const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
+            seen_.clear();
+            for (size_t i = history.size() - n; i < history.size(); ++i) {
+                const int32_t id = history[i];
+                if (id >= 0) ++seen_[id];
+            }
+            for (Cand& c : cand_) {
+                const auto it = seen_.find(c.id);
+                if (it == seen_.end()) continue;
+                float& l = c.logit;
+                l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
+                l -= (float) it->second * s.penalty_freq + s.penalty_present;
+            }
+        }
+        auto by_logit = [](const Cand& a, const Cand& b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; };
+        std::sort(cand_.begin(), cand_.end(), by_logit);
+        const size_t k = s.temperature <= 0.f ? 1 : (size_t) s.top_k;
+        if (k < 1 || k >= (size_t) K || !(cand_[k - 1].logit > floor_v)) return 0;
+        ok = true;
+        if (s.temperature <= 0.f) return cand_[0].id;
+        cand_.resize(k);
+        finish_dist(s);
+        return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
+    }
+
     /// Exact Leviathan lossless speculative rejection sampling (Basalt 0a8fc0ca / b8953f40 / #1485).
     /// Computes the exact filtered target distribution p(x) (after logit_bias, repetition/freq/presence penalties,
     /// top_k, top_p, min_p, temperature), accepts `draft_token` with probability min(1, p(d) / q(d)), and on
@@ -316,6 +362,12 @@ private:
             std::sort_heap(cand_.begin(), cand_.end(), by_logit);
         }
 
+        finish_dist(s);
+        return true;
+    }
+
+    /// top_p, min_p and temperature over cand_ (the top_k best, best first), and p_: build_target_dist()'s end.
+    void finish_dist(const Sampling& s) {
         if (s.top_p < 1.f) {
             softmax();
             double cum = 0.0;
@@ -337,7 +389,6 @@ private:
         }
         for (Cand& c : cand_) c.logit /= s.temperature;
         softmax();
-        return true;
     }
 
     static bool penalizes(const Sampling& s) {

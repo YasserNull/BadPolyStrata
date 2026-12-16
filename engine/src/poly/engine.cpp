@@ -33,6 +33,7 @@
 #include "prefill_q8_gemm.hpp"
 #include "wide_mmvq.hpp"
 #include "cols_mmvq.hpp"
+#include "win_cands.hpp"
 #endif
 #include "mmq.hpp"
 #include "qwen35.hpp"
@@ -1699,6 +1700,9 @@ void* Engine::dmalloc(size_t bytes, const char* what) {
                                  " MiB): " + cudaGetErrorString(e));
     }
     dev_allocs_.push_back(p);
+    // STRATA_POLY_DMALLOC_LOG=1 (local): every VRAM allocation of 8 MiB or more on stderr
+    static const bool log = [] { const char* v = std::getenv("STRATA_POLY_DMALLOC_LOG"); return v && *v == '1'; }();
+    if (log && bytes >= (8u << 20)) std::fprintf(stderr, "strata-poly: dmalloc %zu MiB %s\n", bytes >> 20, what);
     return p;
 }
 
@@ -9759,6 +9763,16 @@ void Engine::alloc() {
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
     d_picks_ = (Likeliest*) dmalloc(logit_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks()
+    {   // set_want_cands(): a window's rows' best scores (STRATA_POLY_WIN_CANDS=0: off)
+        if (n_vocab_ >= win_cands::kCands && n_vocab_ <= 262144) {
+            const int rows = std::min<int>((int) logit_rows, 16);
+            d_cval_ = (float*) dmalloc((size_t) rows * win_cands::kCands * sizeof(float), "scratch");
+            d_ctok_ = (int32_t*) dmalloc((size_t) rows * win_cands::kCands * sizeof(int32_t), "scratch");
+            d_cscr_ = dmalloc(win_cands::scratch_bytes(rows, n_vocab_), "scratch");
+            h_cval_ = (float*) hmalloc((size_t) rows * win_cands::kCands * sizeof(float), "pinned memory");
+            h_ctok_ = (int32_t*) hmalloc((size_t) rows * win_cands::kCands * sizeof(int32_t), "pinned memory");
+        }
+    }
     h_picks_ = (Likeliest*) hmalloc(logit_rows * sizeof(Likeliest), "pinned memory");
     alloc_caches();
     cover(1);   // a short conversation's rows, before the expert cache is sized
@@ -19273,6 +19287,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                                    cs(st_)),
                    "logits");
             } else {
+                win_cands_ = false;
                 ck(cudaMemcpyAsync(h_wlogits_ + (size_t) r0 * n_vocab_, lg, (size_t) m * n_vocab_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
@@ -20743,6 +20758,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     if (picks_uma) {
         std::memcpy(h_picks_, gpu::host_view(d_picks_), (size_t) t * sizeof(Likeliest));
     } else if (logits_uma) {
+        win_cands_ = false;
         std::memcpy(h_wlogits_, gpu::host_view(wlogits_), (size_t) t * n_vocab_ * sizeof(float));
     }
     for (int il = lo_; il < hi_; il = next_layer(il))
@@ -20928,6 +20944,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
         const int m = std::min(slice_cap, n - off);
         lin(output_, h + (size_t) off * (size_t) n_embd_, wlogits_, m);
         finish_logits(wlogits_, m);
+        win_cands_ = false;
         ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
                            cudaMemcpyDeviceToHost, cs(st_)),
            "logits");
@@ -21666,6 +21683,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         }
     } win_time{*this, t};
     full_graph_synced_ = false;
+    win_cands_ = false;
     const bool picks = !next_ && std::exchange(eval_picks_, false) && d_picks_;
     const bool want_fuse = !next_ && std::exchange(fuse_draft_, false);
     fused_draft_ready_ = false;
@@ -21768,7 +21786,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
             if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
-        } else {
+        } else if (!copy_cands(t)) {
             ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
         }
@@ -21962,7 +21980,8 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "burst logits");
             } else {
-                ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
+                win_cands_ = false;
+        ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "burst logits");
             }
@@ -22212,6 +22231,39 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     }
     *prob = h_guess_->prob;
     return h_guess_->token;
+}
+
+void Engine::fetch_wlogits_row(int i) const {
+#if !defined(STRATA_GPU_METAL)
+    if (i < 0 || i >= wlogits_rows_) return;
+    if (row_have_.size() < (size_t) wlogits_rows_) row_have_.resize((size_t) wlogits_rows_, 0);
+    OnCard here(device_, split_);
+    auto* self = const_cast<Engine*>(this);
+    ck(cudaMemcpyAsync(h_wlogits_ + (size_t) i * n_vocab_, wlogits_ + (size_t) i * n_vocab_, (size_t) n_vocab_ * sizeof(float),
+                       cudaMemcpyDeviceToHost, cs(st_)),
+       "logits");
+    self->sync_st("a window's row");
+    row_have_[(size_t) i] = 1;
+#else
+    (void) i;
+#endif
+}
+
+bool Engine::copy_cands(int t) {
+#if !defined(STRATA_GPU_METAL)
+    if (!want_cands_ || !d_cscr_ || t < 1 || t > 16 || next_) return false;
+    win_cands::topk(wlogits_, n_vocab_, t, d_cscr_, d_cval_, d_ctok_, st_);
+    ck(cudaMemcpyAsync(h_cval_, d_cval_, (size_t) t * win_cands::kCands * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "logits");
+    ck(cudaMemcpyAsync(h_ctok_, d_ctok_, (size_t) t * win_cands::kCands * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+       "logits");
+    row_have_.assign((size_t) std::max(wlogits_rows_, t), 0);
+    win_cands_ = true;
+    return true;
+#else
+    (void) t;
+    return false;
+#endif
 }
 
 int most_likely(const float* logits, int n) {
