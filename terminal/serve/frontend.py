@@ -276,6 +276,23 @@ _FAMILY: str | None = None
 # The levels of a template that only turns thinking on and off (ChatTemplate._detect_efforts): each one is the most
 # tokens to think (Service.reasoning_budget closes the thinking there), "unlimited" none.  "minimal" stays thinking off.
 BUDGET_LEVELS = {"low": 1024, "medium": 4096, "high": 8192, "xhigh": 16384, "max": 32768, "unlimited": None}
+_BUDGET = False
+
+
+def use_budget_levels(on: bool) -> None:
+    """The loaded template only turns thinking on and off (ChatTemplate.thinking_switch) and the model has no family
+    of its own: a level is thinking on, with the budget BUDGET_LEVELS gives it (Service.reasoning_budget)."""
+    global _BUDGET
+    _BUDGET = bool(on)
+
+
+def budget_level(value) -> str | None:
+    """A level as a client spells it -> its BUDGET_LEVELS key, or None when it names no budget level."""
+    if value is None or isinstance(value, bool):
+        return None
+    key = str(value).strip().lower()
+    key = "max" if key == "maximum" else key
+    return key if key in BUDGET_LEVELS else None
 
 
 def use_family(family: str | None) -> None:
@@ -326,6 +343,13 @@ def effort_kwargs(value) -> dict:
             return {"enable_thinking": False} if n == 0.0 else {"reasoning_effort": n}
         raise ValueError(f"unknown reasoning effort {value!r}: use none, minimal, low, medium, high, xhigh, max or 0..0.99")
     key = str(value).strip().lower()
+    if _BUDGET and _FAMILY is None:
+        # the template only knows on and off: every level thinks, and its budget is Service.reasoning_budget's
+        if EFFORT.get(key, "") is None:
+            return {"enable_thinking": False}
+        if budget_level(key) is None:
+            raise ValueError(f"unknown reasoning effort {value!r}: use none, {', '.join(BUDGET_LEVELS)}")
+        return {"enable_thinking": True}
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
     level = EFFORT[key]
@@ -338,6 +362,8 @@ def budget_effort(tokens) -> dict:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
+    if _BUDGET and _FAMILY is None:     # an on/off template: thinking on; the budget itself is the hard limit
+        return {"enable_thinking": True}
     level = EFFORT.get("low", "low") if n < 2048 else EFFORT.get("medium", "medium") if n < 8192 else EFFORT["high"]
     return {"reasoning_effort": level}
 

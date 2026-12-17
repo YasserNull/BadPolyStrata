@@ -341,7 +341,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
                             parser_for_template, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals)
+                            tool_choice_of, unmark_think_literals, BUDGET_LEVELS, budget_level)
 try:
     from serve import _fast_stream as _FAST_STREAM_MOD
 except ImportError:
@@ -6904,6 +6904,7 @@ class Service:
         self.family = family
         import serve.frontend as _frontend
         _frontend.use_family(family)
+        _frontend.use_budget_levels(family is None and getattr(self.template, "thinking_switch", False) is True)
 
     _force_text = None
 
@@ -7783,7 +7784,28 @@ class Service:
         for alias in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"):
             if value is None:                            # a null does not hide the other names
                 value = req.get(alias)
+        if value is None and self.family is None and getattr(self.template, "thinking_switch", False) is True:
+            # a template that only turns thinking on and off: the level is a budget (frontend.BUDGET_LEVELS), over
+            # the config's; "unlimited" is none.  A budget the request names wins over its level.
+            level = budget_level(self._effort_word(req))
+            if level is not None:
+                return BUDGET_LEVELS[level]
         return budget_tokens(self.reasoning_budget_tokens if value is None else value)
+
+    @staticmethod
+    def _effort_word(req):
+        """The level a request names, in whichever field its API uses (the fields _explicitly_asked_thinking reads)."""
+        if not isinstance(req, dict):
+            return None
+        ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
+        effort = req.get("reasoning_effort")
+        if effort in (None, "") and isinstance(req.get("reasoning"), dict):
+            effort = req["reasoning"].get("effort")
+        if effort in (None, ""):
+            effort = ctk.get("reasoning_effort") or ctk.get("thinking_mode")
+        if effort in (None, "") and isinstance(req.get("output_config"), dict):
+            effort = req["output_config"].get("effort")
+        return effort
 
     def _script_vocab(self) -> ScriptVocab:
         tid = id(self.tok)

@@ -11,7 +11,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import BUDGET_LEVELS, ChatTemplate  # noqa: E402
+from serve import frontend  # noqa: E402
+from serve.frontend import BUDGET_LEVELS, ChatTemplate, effort_kwargs, openai_to_messages  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service  # noqa: E402
 
 HEAD = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
 # only enable_thinking, as a small model's Qwen3-style template has it
@@ -48,6 +50,56 @@ class DetectEfforts(unittest.TestCase):
         sized = [v for v in BUDGET_LEVELS.values() if v is not None]
         self.assertEqual(sized, sorted(sized))
         self.assertIsNone(BUDGET_LEVELS["unlimited"])
+
+
+class BudgetLevels(unittest.TestCase):
+    """An on/off template: every level thinks, with its budget; none (and minimal) is off."""
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        cls.svc = Service(MockEngine(tok, "<think>\nhm\n</think>\n\nok", max_context=8192), tok, template(SWITCH))
+
+    def setUp(self):
+        self.svc.set_family(None)                  # the module's level table follows the last Service made
+        self.svc.reasoning_budget_tokens = 0
+        self.addCleanup(frontend.use_budget_levels, False)
+
+    def test_kwargs(self):
+        self.assertEqual(effort_kwargs("none"), {"enable_thinking": False})
+        self.assertEqual(effort_kwargs("minimal"), {"enable_thinking": False})
+        for w in ("low", "medium", "high", "xhigh", "max", "maximum", "unlimited", "HIGH"):
+            self.assertEqual(effort_kwargs(w), {"enable_thinking": True}, w)
+        with self.assertRaises(ValueError):
+            effort_kwargs("huge")
+        _, _, kw = openai_to_messages({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": "max"})
+        self.assertEqual(kw, {"enable_thinking": True})
+
+    def test_budget_of_each_level(self):
+        b = self.svc.reasoning_budget
+        self.assertEqual(b({"reasoning_effort": "low"}), 1024)
+        self.assertEqual(b({"reasoning": {"effort": "medium"}}), 4096)
+        self.assertEqual(b({"chat_template_kwargs": {"reasoning_effort": "xhigh"}}), 16384)
+        self.assertEqual(b({"output_config": {"effort": "max"}}), 32768)
+        self.assertIsNone(b({"reasoning_effort": "unlimited"}))
+        self.assertIsNone(b({}))
+
+    def test_config_and_request_budgets(self):
+        b = self.svc.reasoning_budget
+        self.svc.reasoning_budget_tokens = 2000
+        self.assertEqual(b({}), 2000)                                     # no level: the config's
+        self.assertEqual(b({"reasoning_effort": "high"}), 8192)           # a level wins over the config
+        self.assertIsNone(b({"reasoning_effort": "unlimited"}))
+        self.assertEqual(b({"reasoning_effort": "high", "reasoning_budget_tokens": 300}), 300)   # the request's number wins
+        self.assertIsNone(b({"reasoning_effort": "low", "reasoning_budget_tokens": 0}))
+
+    def test_other_templates_unchanged(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=8192), tok, ChatTemplate(Path(__file__).with_name("chat_template.jinja")))
+        self.assertIsNone(svc.reasoning_budget({"reasoning_effort": "low"}))
+        self.assertEqual(effort_kwargs("high"), {"reasoning_effort": "xhigh"})
+        with self.assertRaises(ValueError):
+            effort_kwargs("unlimited")
 
 
 if __name__ == "__main__":
