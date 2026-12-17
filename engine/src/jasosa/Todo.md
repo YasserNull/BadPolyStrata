@@ -15,10 +15,14 @@
   - `STRATA_JASOSA_LOG=FILE.jsonl` and `jasosa_tool diff A B`: a line per step, and two logs side by side from the first different step.
 
 ## Where I stopped (read this first)
-- All four tools are committed (resume, early stop, find, log+diff); nothing since the last push is pushed. The server is stopped.
-- Part 3 is still to do: run `jasosa_tool find` on Tom at 1600 (expected answer 0) and on Sara at STRATA_GPU_EXPERTS=1500 (expected 4), with `--prompt` of the question, a full 4096 trace of each (STRATA_JASOSA_TRACE, no spy) and `--expect` for the answer. Report which steps fix it, how long the search took against one whole run, and propose a record (step, bad, alt, strength) without adding it to both.jssa or the regression set until the user approves.
-- `find` needs `--prompt` (the trace does not keep it) and uses `--stop-after-answer` unless `--full-answer`: if the expected answer is in a later paragraph, pass `--full-answer`.
-- Not done: the regression set does not use the resume, find or log tools; a find step list sorted by gap may miss a fix with a bigger gap (q1's step 59 has gap 1.5 and was not in the 12 smallest).
+- All four tools are committed (resume, early stop, find with --from/--to, log+diff). Part 1-3 of the tools task are done. Nothing since the last push is pushed. The server is stopped.
+- `find` on the open cases (full answer, 20 smallest gaps, steps before 700 / 450, --max-new 2500):
+  - Tom at 1600 (expected 0): 0 of 20 fix it, 927 s (46 s a step). 14 of 20 loop without closing; the rest answer 1 or 3. The mistake is a reading of the question (three different brothers), not one close token.
+  - Sara at 1500 (expected 4): 1 of 20 fixes it, 940 s. Step 22, `\n\n` -> `\n` (gap 0.01), then the model counts 6 people and answers. One run, possibly luck.
+  - A whole 4096-token run takes about 160 s; find costs about 47 s a step (model load 10 s + replay of the K saved tokens one at a time + the rest of the answer).
+- Proposed, NOT added to both.jssa or the regression set (needs approval): a record at step 22 of the Sara-1500 trace, bad `\n\n`, alt `\n`, strength auto (8 floor). Check its cosine against all control traces first.
+- `find` needs `--prompt` (the trace does not keep it) and uses `--stop-after-answer` unless `--full-answer`.
+- Not done: the regression set does not use the resume, find or log tools; find sorts by gap, so a fix with a bigger gap can be missed (q1's step 59, gap 1.5, was not in the 12 smallest).
 
 ## Known facts
 - Repeatable greedy runs need a fixed STRATA_GPU_EXPERTS (1600 on a GTX 1660 Ti). The expert split itself changes answers.
@@ -28,7 +32,7 @@
 - Without the guard, with the first design (lower the continuing token at every sentence end, cap 3) q4 did not finish and contrast ended inside the thinking via <|im_end|>.
 
 ## Next
-0. Part 3 above (Tom at 1600, Sara at 1500 with find).
+0. Decide on the Sara-1500 step-22 record (see Where I stopped). Make find faster: keep the model loaded between trials; use the loop guard or a lower --max-new to cut looping trials.
 1. Endless loops that start from wrong reasoning: Tom, Sara at 1500 (the loop guard does not help them). Find the first wrong step and propose a record. Propose before code.
 2. Run the regression set at another split (e.g. 1500) and save it as a second baseline set.
 3. Records that hold across expert splits.
