@@ -34,7 +34,7 @@ const char* const kUsage =
     "  jasosa_tool calibrate FILE.jssa RECORD [--fire TRACE.jstr:STEP]... [--quiet TRACE.jstr:STEP]...\n"
     "      set the record's threshold between the paths it must fire on and those it must stay quiet on\n"
     "  jasosa_tool find --trace T.jstr --model M.gguf --prompt TEXT --expect REGEX [--gap 2.0] [--max-steps 40]\n"
-    "                   [--run F.jssa] [--loop N:C] [--max-new 4096] [--from S] [--to S] [--full-answer] [--no-think] [--include-plain] [--bin strata-poly]\n"
+    "                   [--run F.jssa] [--loop N:C] [--max-new 4096] [--from S] [--to S] [--full-answer] [--no-think] [--include-plain] [--dry-run] [--bin strata-poly]\n"
     "      for each step of the thinking whose top-2 gap is small: resume from there with the second choice forced\n"
     "      (strata-poly --resume-ids, a jasosa run, STRATA_GPU_EXPERTS as in the environment), stop after the answer's\n"
     "      first paragraph (not with --full-answer) and say whether the answer matches REGEX;\n"
@@ -217,7 +217,7 @@ int find_cmd(const std::vector<std::string>& a) {
     std::string trace_path, model, prompt, expect, bin, run_file, loop;
     float gap = 2.f;
     long long max_steps = 40, max_new = 4096, from = 0, to = -1;
-    bool plain = false;
+    bool plain = false, dry_run = false;
     bool early = true, think = true;
     for (size_t i = 1; i < a.size(); ++i) {
         const auto val = [&]() -> const std::string& {
@@ -239,6 +239,7 @@ int find_cmd(const std::vector<std::string>& a) {
         else if (a[i] == "--full-answer") early = false;
         else if (a[i] == "--no-think") think = false;
         else if (a[i] == "--include-plain") plain = true;
+        else if (a[i] == "--dry-run") dry_run = true;
         else usage_error("unknown option " + a[i]);
     }
     if (trace_path.empty() || model.empty() || prompt.empty() || expect.empty())
@@ -259,6 +260,12 @@ int find_cmd(const std::vector<std::string>& a) {
     std::printf("%zu steps in the thinking with a gap of at most %.2f to the second choice (the %lld smallest gaps), each resumed with the second choice forced%s\n",
                 cands.size(), gap, max_steps, early ? ", stopped after the answer's first paragraph" : "");
     std::printf("%6s  %-16s %-16s %6s  %-5s  answer\n", "step", "picked", "tried", "gap", "fixed");
+    if (dry_run) {
+        for (const FindCandidate& c : cands)
+            std::printf("%6zu  %-16s %-16s %6.2f  %s\n", c.step, tok(&v, c.picked).c_str(), tok(&v, c.alt).c_str(), c.gap, "-");
+        std::printf("dry run: %zu candidates, no trials run\n", cands.size());
+        return 0;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const std::filesystem::path tmp = std::filesystem::temp_directory_path() / ("jasosa_find_" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(tmp);
