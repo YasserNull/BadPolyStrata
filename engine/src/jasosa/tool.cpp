@@ -345,6 +345,7 @@ int find_cmd(const std::vector<std::string>& a) {
             if (shown.size() > 60) shown = shown.substr(0, 60) + "...";
             std::printf("%6zu  %-16s %-16s %6.2f  %-5s  [%s, %zu tok, %.1f s] %s\n", c.step, v.show(c.picked).c_str(), v.show(c.alt).c_str(),
                         c.gap, fixed ? "yes" : "no", end_reason.c_str(), ntok, ms / 1000.0, shown.c_str());
+            if (fixed) std::printf("        whole answer of step %zu: %s\n", c.step, ans.c_str());
         }
         std::printf("%zu steps tried, %d fixed, %.0f s in all (one process; %.1f s a step)\n", cands.size(), fixed_n, total,
                     total / (double) cands.size());
