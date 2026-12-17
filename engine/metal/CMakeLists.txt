@@ -293,6 +293,9 @@ if(STRATA_METAL_POLY)
     ${S}/spec/suffix_drafter.cpp)
   # the CPU experts' rows and the tensor types read on the host are the Strata quant layer's: no ggml
   target_link_libraries(strata-poly PRIVATE strata_poly_metal_kernels strata_quant)
+  # the penalty spy (src/jasosa), off unless STRATA_JASOSA_* is set: plain C++, no Metal
+  target_sources(strata-poly PRIVATE ${S}/jasosa/jasosa.cpp ${S}/jasosa/key.cpp ${S}/jasosa/fingerprint.cpp
+    ${S}/jasosa/trace.cpp ${S}/jasosa/spy.cpp ${S}/jasosa/calibrate.cpp ${S}/jasosa/hook.cpp)
   target_compile_definitions(strata-poly PRIVATE STRATA_VERSION="0.1.63-metal-poly" STRATA_POLY_HAVE_DISK_STORE=1)
   if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     target_sources(strata-poly PRIVATE ${S}/poly/cpu_experts_sme.cpp)

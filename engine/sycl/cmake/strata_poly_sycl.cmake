@@ -102,6 +102,10 @@ target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_kernels st
 
 # named strata-poly, as the CUDA, HIP and Metal builds name it: the server knows the engine by that name
 add_executable(strata-poly ${_poly_src}/poly/main.cpp)
+# the penalty spy (src/jasosa), off unless STRATA_JASOSA_* is set: plain C++, no SYCL
+target_sources(strata-poly PRIVATE ${_poly_src}/jasosa/jasosa.cpp ${_poly_src}/jasosa/key.cpp
+               ${_poly_src}/jasosa/fingerprint.cpp ${_poly_src}/jasosa/trace.cpp ${_poly_src}/jasosa/spy.cpp
+               ${_poly_src}/jasosa/calibrate.cpp ${_poly_src}/jasosa/hook.cpp)
 target_link_libraries(strata-poly PRIVATE strata_poly_sycl_engine)
 # the engine's logits for a list of tokens, to hold against llama.cpp's, run by hand as on CUDA (cmake/strata_poly.cmake)
 add_executable(poly_logits_dump ${_poly_src}/poly/logits_dump.cpp)
