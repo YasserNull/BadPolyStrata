@@ -21,6 +21,7 @@ HEAD = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end
 SWITCH = HEAD + ("{% if add_generation_prompt %}<|im_start|>assistant\n{% if enable_thinking is defined and "
                  "enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}{% endif %}")
 PLAIN = HEAD + "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+QWEN = (Path(__file__).with_name("chat_template.jinja")).read_text(encoding="utf-8")
 # turns thinking off, and refuses any level
 REFUSES = SWITCH + "{% if reasoning_effort is defined %}{{ raise_exception('no levels') }}{% endif %}"
 
@@ -109,6 +110,44 @@ class BudgetLevels(unittest.TestCase):
         self.assertEqual(effort_kwargs("high"), {"reasoning_effort": "xhigh"})
         with self.assertRaises(ValueError):
             effort_kwargs("unlimited")
+
+
+class ListedLevels(unittest.TestCase):
+    """With "thinking_levels", /v1/models (and /props) list the levels a family-less template was seen to take."""
+
+    def service(self, source: str, on: bool = True) -> Service:
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=8192), tok, template(source))
+        svc.thinking_levels = on
+        svc.set_family(None)
+        self.addCleanup(frontend.use_budget_levels, False)
+        return svc
+
+    def test_on_off_template_lists_budget_levels(self):
+        svc = self.service(SWITCH)
+        want = ["none", "low", "medium", "high", "xhigh", "max", "unlimited"]
+        self.assertEqual(svc.supported_reasoning_efforts(), want)
+        self.assertEqual(svc.v1_models()[0]["supported_reasoning_efforts"], want)
+
+    def test_nothing_listed_without_the_key(self):
+        for source in (SWITCH, QWEN):
+            svc = self.service(source, on=False)
+            self.assertIsNone(svc.supported_reasoning_efforts())
+            self.assertNotIn("supported_reasoning_efforts", svc.v1_models()[0])
+
+    def test_qwen_template_lists_its_words(self):
+        self.assertEqual(self.service(QWEN).supported_reasoning_efforts(), ["none", "low", "medium", "high"])
+
+    def test_template_without_thinking_lists_none(self):
+        svc = self.service(PLAIN)
+        self.assertIsNone(svc.supported_reasoning_efforts())
+        self.assertNotIn("supported_reasoning_efforts", svc.v1_models()[0])
+
+    def test_a_family_keeps_its_own_list(self):
+        svc = self.service(SWITCH)
+        svc.set_family("inkling")
+        self.addCleanup(frontend.use_family, None)
+        self.assertIsNone(svc.supported_reasoning_efforts())
 
 
 if __name__ == "__main__":

@@ -7456,6 +7456,11 @@ class Service:
             return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         if self.qwen4:
             return ["none", "low", "medium", "high", "xhigh"]   # (medium is written as high: _render)
+        # other models, with the config's "thinking_levels": the levels read from the template when it loaded
+        # (frontend.ChatTemplate._detect_efforts), for the Qwen form only, where effort_kwargs takes them
+        levels = getattr(getattr(self, "template", None), "effort_levels", None)
+        if self.thinking_levels is True and getattr(self, "family", None) is None and levels:
+            return list(levels)
         return None
 
     def v1_models(self) -> list[dict]:
@@ -12244,7 +12249,9 @@ def make_handler(svc: Service):
             props = {"default_generation_settings": {"n_ctx": svc.reported_ctx(), "params": params},
                      "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
                      "model_alias": svc.model, "chat_template": svc.template.source,
-                     "chat_template_caps": svc.template.caps,
+                     "chat_template_caps": ({**svc.template.caps,
+                                             "reasoning_effort_levels": svc.supported_reasoning_efforts() or []}
+                                            if svc.thinking_levels is True else svc.template.caps),
                      "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded()}
             if getattr(svc.engine, "model_path", None):
