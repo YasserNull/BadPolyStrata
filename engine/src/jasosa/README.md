@@ -94,6 +94,10 @@ For greedy runs that repeat (a trace and a run of the same prompt must match), s
 
 The regression set in `regress/` runs ten questions with and without `both.jssa` and checks the answers, N and the tokens: `python3 engine/src/jasosa/regress/run.py` (about 9 minutes on a GTX 1660 Ti at `--experts 1600`). Its saved baselines depend on the card, the build and the expert count (`meta.json` says which, and `run.py` prints both beside each other when they differ); after a build or a card change, run it once with `--save` to write them again.
 
+## The loop guard (off by default)
+
+`STRATA_JASOSA_LOOP=24:4` (span of N tokens : copies) arms the guard when the last 24 tokens of the thinking equal 3 earlier non-overlapping copies. Armed, it raises `</think>` to 1.0 above the top token at a sentence end where `</think>` is among the 8 likeliest tokens, keeps `<|im_end|>` below `</think>` so the turn cannot end inside the thinking, and only as a fallback (no such sentence end within 2 loop periods) lowers the token that continued the earlier copy, at most 3 times. Each trigger and act is printed to stderr. On the mini model at `STRATA_GPU_EXPERTS=1600`, q4 and the Omar 4 brothers / 3 sisters question, which loop to 4096 tokens without it, finish through `</think>` at 1318 and 1132 tokens with answers 2 and 3. It does not help a loop that starts from wrong reasoning (Tom, Sara at 1500).
+
 ## The `.jssa` file (version 1)
 
 Little-endian. A header, the records, and a CRC-32 of everything before it.
