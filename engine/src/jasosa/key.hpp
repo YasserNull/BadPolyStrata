@@ -1,4 +1,4 @@
-// src/poly/jasosa/key.hpp - int8 keys: a hidden state kept small, and how close a hidden state is to one.
+// src/jasosa/key.hpp - int8 keys: a hidden state kept small, and how close a hidden state is to one.
 #pragma once
 
 #include "jasosa.hpp"

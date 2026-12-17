@@ -124,7 +124,7 @@ real model to check, so it is not in this branch yet.
 
 ## Open choices
 
-- The folder is `engine/src/poly/jasosa`, because PolyStrata's own code goes under `engine/src/poly/`.
+- The folder is `engine/src/jasosa`, as asked. The repo rules put PolyStrata code under `engine/src/poly/`; this folder only adds new files, so no Strata core file changes.
 - The first key layer is the output row (what the model's head reads). Middle layers can be added per record.
 - `alt_gain` is 0.5: the alternative is raised half as much as the bad token is lowered.
 - A record with a route needs at least half of its experts on the current path (`min_route_overlap = 0.5`).

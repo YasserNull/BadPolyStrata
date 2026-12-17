@@ -1,4 +1,4 @@
-// src/poly/jasosa/spy.hpp - runtime mode: the spy that loads the fingerprints and, at each token, fires the penalty
+// src/jasosa/spy.hpp - runtime mode: the spy that loads the fingerprints and, at each token, fires the penalty
 // neurons whose path matches the model's.  A token whose path matches none keeps its logits bit for bit.
 #pragma once
 

@@ -1,4 +1,4 @@
-// src/poly/jasosa/jasosa.hpp - the penalty spy's types: a record's keys, route and tokens, and the Tap the engine
+// src/jasosa/jasosa.hpp - the penalty spy's types: a record's keys, route and tokens, and the Tap the engine
 // calls with what each token's pass saw.  README.md in this folder says how the parts fit.
 #pragma once
 

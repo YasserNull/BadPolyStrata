@@ -1,4 +1,4 @@
-// src/poly/jasosa/calibrate.cpp - setting a record's threshold from paths that must and must not fire.
+// src/jasosa/calibrate.cpp - setting a record's threshold from paths that must and must not fire.
 #include "calibrate.hpp"
 
 #include "key.hpp"

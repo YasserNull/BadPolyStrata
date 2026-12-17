@@ -11,7 +11,7 @@
 # adapter that needs them), from a llama.cpp checkout given as -DSTRATA_GGML_DIR: an override kept for two releases.
 
 macro(strata_poly)
-include(${CMAKE_CURRENT_SOURCE_DIR}/src/poly/jasosa/jasosa.cmake)   # the penalty spy: its own library and tests
+include(${CMAKE_CURRENT_SOURCE_DIR}/src/jasosa/jasosa.cmake)   # the penalty spy: its own library and tests
 if(TARGET strata_quant AND (STRATA_BUILD_TESTS OR STRATA_BUILD_POLY))
   add_library(poly_cold_lut_cache STATIC src/poly/cold_lut_cache.cpp src/core/conversation_file.cpp)
   target_link_libraries(poly_cold_lut_cache PUBLIC strata_quant)

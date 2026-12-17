@@ -1,4 +1,4 @@
-// src/poly/jasosa/hook.cpp - the environment's settings, and the Tap that feeds the spy and the recorder.
+// src/jasosa/hook.cpp - the environment's settings, and the Tap that feeds the spy and the recorder.
 #include "hook.hpp"
 
 #include <cstdlib>

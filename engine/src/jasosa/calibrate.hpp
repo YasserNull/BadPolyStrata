@@ -1,4 +1,4 @@
-// src/poly/jasosa/calibrate.hpp - a record's threshold from the paths it must fire on and the paths it must stay
+// src/jasosa/calibrate.hpp - a record's threshold from the paths it must fire on and the paths it must stay
 // quiet on: the same token after another prompt, say.  This is what makes the spy see the context and not the word.
 #pragma once
 

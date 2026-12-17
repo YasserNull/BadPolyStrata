@@ -1,4 +1,4 @@
-// src/poly/jasosa/hook.hpp - what an engine holds to run the spy: the settings read from the environment, and one Tap
+// src/jasosa/hook.hpp - what an engine holds to run the spy: the settings read from the environment, and one Tap
 // that feeds the spy (runtime mode) and the trace recorder (training mode) together.  With neither set there is no
 // Hook at all, and the engine does what it did without one.
 //

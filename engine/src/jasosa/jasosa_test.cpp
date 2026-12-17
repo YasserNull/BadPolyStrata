@@ -1,6 +1,6 @@
-// src/poly/jasosa/jasosa_test.cpp - tests for the penalty spy.  No GPU and no model: hidden states are made up here.
+// src/jasosa/jasosa_test.cpp - tests for the penalty spy.  No GPU and no model: hidden states are made up here.
 //
-//   cd engine/src/poly/jasosa
+//   cd engine/src/jasosa
 //   c++ -std=c++20 jasosa_test.cpp jasosa.cpp key.cpp fingerprint.cpp trace.cpp spy.cpp calibrate.cpp hook.cpp -o t
 //   ./t
 #include "jasosa.hpp"
