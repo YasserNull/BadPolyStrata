@@ -26,6 +26,7 @@
 #include "strata/spec/draft_policy.hpp"
 #include "cjd_store.hpp"
 #include "../jasosa/hook.hpp"   // the penalty spy (engine/src/jasosa), off unless STRATA_JASOSA_* is set
+#include "../jasosa/text.hpp"   // --prompt: text to ids and the answer back to text, from the GGUF's vocabulary
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -4492,18 +4493,21 @@ void print_top(const float* logits, int n_vocab, int n) {
 }
 
 int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad, long long max_new,
-         const Sampling& s, int top_probs) {
+         const Sampling& s, int top_probs, const strata::poly::jasosa::Vocab* vocab = nullptr) {
     std::atomic<bool> stop{false};
     std::string out;
+    std::vector<int32_t> answer;   // for --prompt's text
     ss.reads_logits = top_probs > 0;
     const Session::Result r = ss.generate(
         ids, pictures, pad, -1, max_new, s, stop,
         [&](int32_t t) {
             if (top_probs > 0) print_top(ss.picked_from, ss.engine.n_vocab(), top_probs);
             out += (out.empty() ? "" : ",") + std::to_string(t);
+            answer.push_back(t);
         },
         [](int64_t, int64_t, double, bool) {});
     std::printf("%s\n", out.c_str());
+    if (vocab) std::printf("--- the answer as text ---\n%s\n--- end ---\n", vocab->decode(answer).c_str());
     const strata::poly::Stats& st = ss.engine.stats();
     const double experts = (double) std::max<int64_t>(st.gpu_experts + st.cpu_experts, 1);
     std::fprintf(stderr,
@@ -4682,7 +4686,10 @@ void usage() {
                          "--metal-memory legacy|balanced (default balanced)\n");
 #endif
     std::fprintf(stderr,
-                 "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
+                 "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... | --prompt TEXT) [--max-new N]\n"
+                 "  --prompt TEXT          one user message in Qwen3.6's chat format, the ids from the GGUF's own\n"
+                 "                         vocabulary (ASCII text); the answer is printed as text too.  Thinking is\n"
+                 "                         on as the template's default; --no-think closes it\n"
                  "  --shard PATH           further GGUF file of the model, repeatable: a renamed or\n"
                  "                         metadata-stripped split the loader cannot derive from the\n"
                  "                         split metadata (each named file is opened as a shard)\n"
@@ -5201,6 +5208,8 @@ int main(int argc, char** argv) {
     if (const char* v = std::getenv("STRATA_POLY_BATCH_MTP_CAP"); v && *v) batch_mtp_cap = std::max(0, std::atoi(v));
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
+    std::string prompt_text;    // --prompt
+    bool prompt_think = true;   // --no-think
     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && *v) {
         BatchMtpMode m = BatchMtpMode::kOff;
         if (!parse_batch_mtp_mode(v, m)) {
@@ -5720,6 +5729,8 @@ int main(int argc, char** argv) {
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
         else if (a == "--max-new") max_new = std::atoll(val());
+        else if (a == "--prompt") prompt_text = val();
+        else if (a == "--no-think") prompt_think = false;
         else if (a == "--temperature") s.temperature = std::strtof(val(), nullptr);
         else if (a == "--top-k") s.top_k = std::atoi(val());
         else if (a == "--top-p") s.top_p = std::strtof(val(), nullptr);
@@ -5743,6 +5754,25 @@ int main(int argc, char** argv) {
                 return 2;
             }
             std::fprintf(stderr, "strata-poly: unknown option %s (run with --help to list supported options)\n", a.c_str());
+            return 2;
+        }
+    }
+    std::unique_ptr<strata::poly::jasosa::Vocab> prompt_vocab;   // --prompt: also prints the answer as text
+    if (!prompt_text.empty()) {
+        if (!ids.empty() || want_serve || o.model.empty()) {
+            std::fprintf(stderr, "strata-poly: --prompt takes the place of --tokens and --serve, and needs --model\n");
+            return 2;
+        }
+        try {
+            prompt_vocab = std::make_unique<strata::poly::jasosa::Vocab>(strata::poly::jasosa::Vocab::load(o.model));
+            const std::string chat = strata::poly::jasosa::qwen_chat_prompt(prompt_text, prompt_think);
+            ids = prompt_vocab->encode(chat);
+            std::string list;
+            for (int32_t id : ids) list += (list.empty() ? "" : ",") + std::to_string(id);
+            std::fprintf(stderr, "strata-poly: --prompt (thinking %s), %zu tokens: %s\n", prompt_think ? "on" : "off",
+                         ids.size(), list.c_str());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-poly: --prompt: %s\n", e.what());
             return 2;
         }
     }
@@ -6076,7 +6106,7 @@ int main(int argc, char** argv) {
                 if (!wrong.empty()) throw std::runtime_error(wrong);
             }
             if (!follow.empty()) ss.follow = &follow;
-            rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs);
+            rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, prompt_vocab.get());
         }
         engine.save_profile();
         // with the catch below and on_terminate(), every way out the engine takes itself leaves a last line: a log
