@@ -1,5 +1,6 @@
 """serve/test_effort_levels.py - the thinking levels a model with no family of its own gets from its chat template
-(frontend.ChatTemplate._detect_efforts), and the budget each level of an on/off template stands for (no GPU).
+(frontend.ChatTemplate._detect_efforts), and, with the config's "thinking_levels", the budget each level of an on/off
+template stands for (no GPU).
 
     python -m unittest serve.test_effort_levels -v
 """
@@ -61,6 +62,7 @@ class BudgetLevels(unittest.TestCase):
         cls.svc = Service(MockEngine(tok, "<think>\nhm\n</think>\n\nok", max_context=8192), tok, template(SWITCH))
 
     def setUp(self):
+        self.svc.thinking_levels = True            # config "thinking_levels": true
         self.svc.set_family(None)                  # the module's level table follows the last Service made
         self.svc.reasoning_budget_tokens = 0
         self.addCleanup(frontend.use_budget_levels, False)
@@ -92,6 +94,13 @@ class BudgetLevels(unittest.TestCase):
         self.assertIsNone(b({"reasoning_effort": "unlimited"}))
         self.assertEqual(b({"reasoning_effort": "high", "reasoning_budget_tokens": 300}), 300)   # the request's number wins
         self.assertIsNone(b({"reasoning_effort": "low", "reasoning_budget_tokens": 0}))
+
+    def test_off_without_the_key(self):
+        self.svc.thinking_levels = False
+        self.svc.set_family(None)
+        self.svc.reasoning_budget_tokens = 2000
+        self.assertEqual(self.svc.reasoning_budget({"reasoning_effort": "low"}), 2000)
+        self.assertEqual(effort_kwargs("high"), {"reasoning_effort": "xhigh"})
 
     def test_other_templates_unchanged(self):
         tok = ByteTokenizer()

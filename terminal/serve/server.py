@@ -6904,7 +6904,15 @@ class Service:
         self.family = family
         import serve.frontend as _frontend
         _frontend.use_family(family)
-        _frontend.use_budget_levels(family is None and getattr(self.template, "thinking_switch", False) is True)
+        _frontend.use_budget_levels(self.budget_levels_on())
+
+    thinking_levels = False                              # config "thinking_levels": the template's levels (opt-in)
+
+    def budget_levels_on(self) -> bool:
+        """With "thinking_levels", a family-less model whose template only turns thinking on and off: a level is a
+        thinking budget (frontend.BUDGET_LEVELS)."""
+        return (self.thinking_levels is True and getattr(self, "family", None) is None
+                and getattr(getattr(self, "template", None), "thinking_switch", False) is True)
 
     _force_text = None
 
@@ -7784,7 +7792,7 @@ class Service:
         for alias in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"):
             if value is None:                            # a null does not hide the other names
                 value = req.get(alias)
-        if value is None and self.family is None and getattr(self.template, "thinking_switch", False) is True:
+        if value is None and self.budget_levels_on():
             # a template that only turns thinking on and off: the level is a budget (frontend.BUDGET_LEVELS), over
             # the config's; "unlimited" is none.  A budget the request names wins over its level.
             level = budget_level(self._effort_word(req))
@@ -14243,6 +14251,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")
     import serve.frontend as _frontend
     _frontend.ENV_TO_USER = etu
+    levels = cfg.get("thinking_levels", False)          # opt-in: the levels the template takes (frontend._detect_efforts)
+    if not isinstance(levels, bool):
+        raise SystemExit(f"[strata] config \"thinking_levels\" must be true or false, not {levels!r}")
+    svc.thinking_levels = levels
+    svc.set_family(svc.family)                          # the level table follows the key
     svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         svc.reasoning_budget_configured = True
