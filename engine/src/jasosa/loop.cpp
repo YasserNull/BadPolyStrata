@@ -35,6 +35,8 @@ LoopTokens loop_tokens(const Vocab& v) {
     const std::vector<int32_t> ids = v.encode("</think>");
     if (ids.size() != 1) throw std::runtime_error("jasosa: </think> is not one token of this vocabulary");
     t.think_end = ids[0];
+    const std::vector<int32_t> ie = v.encode("<|im_end|>");
+    if (ie.size() == 1) t.im_end = ie[0];
     t.boundary.assign((size_t) v.n_vocab(), 0);
     for (int32_t id = 0; id < v.n_vocab(); ++id) {
         const std::string s = v.decode(id);
@@ -45,8 +47,8 @@ LoopTokens loop_tokens(const Vocab& v) {
 }
 
 LoopGuard::LoopGuard(LoopConfig cfg, LoopTokens tokens, Log log) : cfg_(cfg), tok_(std::move(tokens)), log_(std::move(log)) {
-    if (cfg_.n < 2 || cfg_.copies < 2 || cfg_.max_acts < 0 || cfg_.top < 1)
-        throw std::invalid_argument("jasosa: a loop guard with n < 2, copies < 2, max_acts < 0 or top < 1");
+    if (cfg_.n < 2 || cfg_.copies < 2 || cfg_.max_raises < 0 || cfg_.max_lowers < 0 || cfg_.top < 1)
+        throw std::invalid_argument("jasosa: a loop guard with n < 2, copies < 2, a negative cap or top < 1");
     for (int i = 0; i < cfg_.n; ++i) pow_n_ *= kBase;
     hash_.push_back(0);
 }
@@ -70,12 +72,16 @@ void LoopGuard::push(int32_t token) {
     if (g.count == 0) g.first = start;
     g.last = start;
     ++g.count;
-    if (g.count >= cfg_.copies && !armed_ && !off_ && acts_ < cfg_.max_acts) {
+    if (g.count >= cfg_.copies && !armed_ && !off_) {
         armed_ = true;
+        period_ = std::max(1, start - prev);
+        next_fallback_ = len + 2 * period_;
         log("loop: the " + std::to_string(cfg_.n) + " tokens ending at step " + std::to_string(len - 1) + " (from step " +
             std::to_string(start) + ") are copy " + std::to_string(g.count) + " of a span first seen at step " +
             std::to_string(g.first) + " (the copy before starts at step " + std::to_string(prev) +
-            "); armed, it acts at the next sentence end");
+            "); armed (period " + std::to_string(period_) + " tokens): </think> is raised at a sentence end where it is in the top " +
+            std::to_string(cfg_.top) + ", <|im_end|> is kept below it, the fallback may lower a token from step " +
+            std::to_string(next_fallback_));
     }
 }
 
@@ -104,32 +110,44 @@ void LoopGuard::on_rewind(int64_t pos) {
     hash_.assign(1, 0);
     grams_.clear();
     armed_ = off_ = false;
-    acts_ = 0;
+    raises_ = lowers_ = blocks_ = 0;
     for (size_t i = 0; i < toks.size(); ++i) on_picked(ps[i], toks[i]);
 }
 
 void LoopGuard::on_logits(int64_t, float* logits, int n_vocab) {
-    if (!armed_ || off_ || acts_ >= cfg_.max_acts || toks_.empty()) return;
+    if (!armed_ || off_ || toks_.empty() || tok_.think_end < 0 || tok_.think_end >= n_vocab) return;
+    const int step = (int) toks_.size();   // the step this pick is
+    const int think_id = tok_.think_end;
+    // <|im_end|> must not end the turn inside the thinking: keep it below </think> whenever it outranks it
+    if (tok_.im_end >= 0 && tok_.im_end < n_vocab && logits[tok_.im_end] >= logits[think_id]) {
+        const float top = *std::max_element(logits, logits + n_vocab);
+        const float was = logits[tok_.im_end];
+        logits[tok_.im_end] = logits[think_id] - cfg_.margin;
+        if (was >= top) {   // it would have been picked: say so
+            ++blocks_;
+            log("loop: step " + std::to_string(step) + ": <|im_end|> was the likeliest token (" + std::to_string(was) +
+                "); put " + std::to_string(logits[tok_.im_end]) + ", " + std::to_string(cfg_.margin) + " below </think>");
+        }
+    }
     const int32_t last = toks_.back();
     if (last < 0 || (size_t) last >= tok_.boundary.size() || !tok_.boundary[(size_t) last]) return;
-    if (tok_.think_end < 0 || tok_.think_end >= n_vocab) return;
-    const int step = (int) toks_.size();   // the step this pick is
     const float top1 = *std::max_element(logits, logits + n_vocab);
-    const float think = logits[tok_.think_end];
+    const float think = logits[think_id];
     std::vector<float> copy(logits, logits + n_vocab);
     const int k = std::min(cfg_.top, n_vocab);
     std::nth_element(copy.begin(), copy.begin() + (k - 1), copy.end(), [](float a, float b) { return a > b; });
     const float kth = copy[(size_t) (k - 1)];
     if (think >= kth) {
-        if (think >= top1) return;   // it is the likeliest already
-        logits[tok_.think_end] = top1 + cfg_.margin;
-        ++acts_;
+        if (think >= top1 || raises_ >= cfg_.max_raises) return;   // it is the likeliest already, or the safety stop
+        logits[think_id] = top1 + cfg_.margin;
+        ++raises_;
         log("loop: step " + std::to_string(step) + ": raised </think> from " + std::to_string(think) + " to " +
-            std::to_string(top1 + cfg_.margin) + " (" + std::to_string(top1 - think) + " behind the top token); act " +
-            std::to_string(acts_) + " of " + std::to_string(cfg_.max_acts));
+            std::to_string(top1 + cfg_.margin) + " (" + std::to_string(top1 - think) + " behind the top token); raise " +
+            std::to_string(raises_) + " of " + std::to_string(cfg_.max_raises));
         return;
     }
-    // </think> is out of reach: lower the token that continued the latest earlier occurrence of this context
+    // </think> is out of reach here.  Only the fallback may lower a token, and only after 2 periods without a chance.
+    if (step < next_fallback_ || lowers_ >= cfg_.max_lowers) return;
     const int len = (int) toks_.size();
     int best_len = 0, best_at = -1;
     for (int j = len - 2; j >= 0 && len - 1 - j < 100000; --j) {   // j: where an earlier copy of the last token sits
@@ -144,15 +162,17 @@ void LoopGuard::on_logits(int64_t, float* logits, int n_vocab) {
     }
     if (best_at < 0 || best_len < std::min(8, cfg_.n)) return;   // no earlier copy of this context to follow
     const int32_t cont = toks_[(size_t) best_at + 1];
-    if (cont < 0 || cont >= n_vocab) return;
+    if (cont < 0 || cont >= n_vocab || cont == think_id) return;
     const float before = logits[cont];
     logits[cont] -= cfg_.lower_by;
-    ++acts_;
-    log("loop: step " + std::to_string(step) + ": </think> is " + (think > -1e30f ? std::to_string(top1 - think) + " behind" : std::string("out of")) +
-        " the top, outside the top " + std::to_string(cfg_.top) + "; lowered " + name(cont) + " from " + std::to_string(before) +
-        " to " + std::to_string(logits[cont]) + " (it continued the copy ending at step " + std::to_string(best_at) +
-        ", " + std::to_string(best_len) + " tokens of the same context); act " + std::to_string(acts_) + " of " +
-        std::to_string(cfg_.max_acts));
+    ++lowers_;
+    next_fallback_ = len + 2 * period_;
+    log("loop: step " + std::to_string(step) + ": fallback, no sentence end with </think> in the top " +
+        std::to_string(cfg_.top) + " within 2 periods (" + std::to_string(2 * period_) + " tokens); </think> is " +
+        std::to_string(top1 - think) + " behind the top; lowered " + name(cont) + " from " + std::to_string(before) +
+        " to " + std::to_string(logits[cont]) + " (it continued the copy ending at step " + std::to_string(best_at) + ", " +
+        std::to_string(best_len) + " tokens of the same context); lower " + std::to_string(lowers_) + " of " +
+        std::to_string(cfg_.max_lowers) + "; the next one is not before step " + std::to_string(next_fallback_));
 }
 
 }  // namespace strata::poly::jasosa
