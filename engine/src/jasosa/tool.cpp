@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <map>
 #include <sstream>
 #include <cstdio>
@@ -43,6 +44,8 @@ const char* const kUsage =
     "      (strata-poly --resume-ids, a jasosa run, STRATA_GPU_EXPERTS as in the environment), stop after the answer's\n"
     "      first paragraph (not with --full-answer) and say whether the answer matches REGEX;\n"
     "      steps whose picked or tried token is only white space or punctuation are left out unless --include-plain\n"
+    "  jasosa_tool score FILE.jssa RECORD TRACE.jstr...\n"
+    "      how close the record comes to each trace, step by step: the best step and the steps at or above its threshold\n"
     "  jasosa_tool diff A.jsonl B.jsonl [--context 3] [--rows 20]\n"
     "      two step logs (STRATA_JASOSA_LOG) side by side from the first step whose tokens differ\n"
     "  jasosa_tool info FILE.jssa\n"
@@ -185,6 +188,37 @@ Path path_ref(const std::string& ref) {
     const std::string file = ref.substr(0, colon);
     const Trace t = load_trace(file);
     return step_of(t, number(ref.substr(colon + 1), "STEP"), file).keys;
+}
+
+// score FILE.jssa RECORD TRACE.jstr...: how close the record comes to each trace, step by step (the spy's own score:
+// the mean cosine of the record's keys with the step's keys at their layers).  Prints the best step and every step
+// at or above the record's threshold.
+int score_cmd(const std::vector<std::string>& a) {
+    if (a.size() < 4) usage_error("score needs a file, a record and at least one trace");
+    const long long idx = number(a[2], "RECORD");
+    Fingerprints f = load(a[1]);
+    if (idx < 0 || (size_t) idx >= f.records.size())
+        throw std::runtime_error("jasosa_tool: " + a[1] + " has no record " + std::to_string(idx));
+    const Record& r = f.records[(size_t) idx];
+    std::printf("record %lld: bad %d alt %d threshold %.4f strength %.2f\n", idx, r.bad_token, r.alt_token, r.threshold, r.strength);
+    for (size_t i = 3; i < a.size(); ++i) {
+        const Trace t = load_trace(a[i]);
+        float best = -2.f;
+        size_t best_step = 0, at_or_above = 0;
+        std::string first;
+        for (size_t n = 0; n < t.steps.size(); ++n) {
+            const float v = path_score(r, t.steps[n].keys);
+            if (std::isnan(v)) continue;
+            if (v > best) { best = v; best_step = n; }
+            if (v >= r.threshold) {
+                if (at_or_above < 5) first += " " + std::to_string(n) + "(" + std::to_string(v).substr(0, 6) + ")";
+                ++at_or_above;
+            }
+        }
+        std::printf("%s: best %.4f at step %zu; %zu steps at or above %.2f%s\n", a[i].c_str(), best, best_step, at_or_above,
+                    r.threshold, at_or_above ? (" (first:" + first + ")").c_str() : "");
+    }
+    return 0;
 }
 
 int calibrate_cmd(const std::vector<std::string>& a) {
@@ -438,6 +472,7 @@ int main(int argc, char** argv) {
         if (a[0] == "show" && a.size() == 4 && a[2] == "--model") return show(a[1], a[3]);
         if (a[0] == "mark") return mark_cmd(a);
         if (a[0] == "calibrate") return calibrate_cmd(a);
+        if (a[0] == "score") return score_cmd(a);
         if (a[0] == "find") return find_cmd(a);
         if (a[0] == "diff") return diff_cmd(a);
         if (a[0] == "info" && a.size() == 2) return info(a[1]);
