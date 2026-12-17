@@ -24,6 +24,7 @@
 #include "strata/quant/tmac.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "cjd_store.hpp"
+#include "../jasosa/hook.hpp"   // the penalty spy (engine/src/jasosa), off unless STRATA_JASOSA_* is set
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -657,6 +658,9 @@ struct Session {
     bool cjd_learn = true;
     strata::spec::DraftPolicy cjd_policy{strata::spec::DraftPolicy::kMaxT};
     long long cjd_offers = 0, cjd_used = 0, cjd_guessed = 0, cjd_right = 0;
+    // STRATA_JASOSA_RUN / STRATA_JASOSA_TRACE: the penalty spy and the trace of every token's path (engine/src/jasosa).
+    // Null without them, and generate() runs as it always did.
+    std::unique_ptr<strata::poly::jasosa::Hook> jasosa;
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     // --partial-window: the window tokens the block's guesses may fill, from 2 up while they are right (wide_cap.hpp).
     // One for the Session, so for every request and room of --serve: each answer starts at 2, and what it learned of
@@ -1170,7 +1174,39 @@ struct Session {
         const bool card_picks =
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
         wide.start();
-        if (max_new > 0) {
+        if (max_new > 0 && jasosa) {
+            // jasosa: a token at a time with its logits on the host, no guesses and no card picks, so the output row
+            // the engine kept is the one these logits came from.  The spy acts on a copy of the logits before the
+            // pick (the engine's own stay as they are); the trace keeps what the spy left.
+            std::vector<float> spied((size_t) engine.n_vocab());
+            long long spy_turns = 0, spy_fired = 0;
+            jasosa->on_rewind(engine.pos());   // a request on a shorter conversation goes back
+            const auto spy_pick = [&]() {
+                const int64_t at = engine.pos();
+                const float* row = engine.out_row();
+                if (!row) throw std::logic_error("jasosa: the engine keeps no output row (keep_out_row)");
+                std::memcpy(spied.data(), engine.logits(), spied.size() * sizeof(float));
+                jasosa->before_pick(at, row, engine.n_embd(), spied.data(), engine.n_vocab());
+                const int32_t t = pick(spied.data());
+                jasosa->on_picked(at, t);
+                ++spy_turns;
+                if (jasosa->spy() && !jasosa->spy()->last_fires().empty()) ++spy_fired;
+                return t;
+            };
+            int32_t t = spy_pick();
+            while (show(t)) {
+                maybe_shrink_host_ram(false);
+                if (kept.reply_due(engine.pos())) kept.reply_mark(engine.pos());
+                engine.eval(&t, 1, true);
+                kept.read(&t, 1);
+                t = spy_pick();
+            }
+            jasosa->finish();
+            if (jasosa->spy())
+                std::fprintf(stderr, "strata-poly: jasosa: the spy acted on %lld of %lld tokens\n", spy_fired, spy_turns);
+            if (const auto* rec = jasosa->recorder())
+                std::fprintf(stderr, "strata-poly: jasosa: the trace holds %zu tokens\n", rec->trace().steps.size());
+        } else if (max_new > 0) {
             const int sam_burst_cap =
                 (omni_tree_on && most > 1 && engine.can_burst_window()) ? std::min(48, engine.max_burst_window()) : most;
             const int aimd_cap =
@@ -5965,6 +6001,22 @@ int main(int argc, char** argv) {
         if (want_lookup_aimd && ss.look && engine.can_burst_window())
             std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
                          std::min(64, engine.max_burst_window()));
+        if (const strata::poly::jasosa::HookSettings js = strata::poly::jasosa::settings_from_env(std::getenv); js.on()) {
+            namespace jas = strata::poly::jasosa;
+            if (want_serve || check > 0)
+                throw std::runtime_error("jasosa: STRATA_JASOSA_RUN and STRATA_JASOSA_TRACE work with one prompt for now, "
+                                         "not with --serve or --check-batch");
+            uint64_t bytes = 0;
+            for (const auto& v : engine.model_views()) bytes += v.second;
+            const jas::Header header{jas::model_id(engine.arch(), engine.n_layer(), engine.n_embd(), engine.n_vocab(), bytes),
+                                     (uint32_t) engine.n_embd(), (uint32_t) engine.n_vocab()};
+            ss.jasosa = jas::Hook::make(js, header);
+            ss.jasosa->require(jas::EngineGives{{jas::kOutputLayer}, false});   // the output row; no routes yet
+            engine.keep_out_row(true);
+            std::fprintf(stderr, "strata-poly: jasosa on (model id %016llx):%s%s%s%s; a token at a time, no guesses\n",
+                         (unsigned long long) header.model_id, js.run_file.empty() ? "" : " spy ",
+                         js.run_file.c_str(), js.trace_file.empty() ? "" : " trace ", js.trace_file.c_str());
+        }
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);
