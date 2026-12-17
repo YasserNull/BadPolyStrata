@@ -103,7 +103,7 @@ def main():
     saved = json.load(open(os.path.join(HERE, "meta.json"))) if os.path.exists(os.path.join(HERE, "meta.json")) else None
     if saved and not args.save:
         diffs = {k: (saved.get(k), now[k]) for k in now if saved.get(k) != now[k]}
-        if diffs:
+        if any(k != "commit" for k in diffs):  # a new commit alone is normal; it is shown when a baseline fails
             print("baselines were saved under other conditions (saved -> now):")
             for k, (a, b) in diffs.items():
                 print(f"  {k}: {a} -> {b}")
@@ -153,6 +153,10 @@ def main():
     if args.save and not failed:
         json.dump(now, open(os.path.join(HERE, "meta.json"), "w"), indent=2)
         print("saved expected/ and meta.json")
+    if any("baseline" in r[6] for r in rows) and saved:
+        print("baselines saved under (saved -> now):")
+        for k in now:
+            print(f"  {k}: {saved.get(k)} -> {now[k]}")
     print("ALL PASSED" if not failed else "FAILED")
     return 1 if failed else 0
 
