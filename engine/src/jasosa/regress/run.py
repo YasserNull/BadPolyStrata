@@ -2,7 +2,12 @@
 """Regression set for the penalty spy (jasosa): the questions in questions.tsv, run without and with both.jssa.
 
   python3 engine/src/jasosa/regress/run.py [--model M.gguf] [--experts 1600] [--bin build-cuda/strata-poly]
-                                           [--only id,id] [--quick] [--save]
+                                           [--only id,id] [--quick] [--save] [--early]
+
+--early stops each run after the answer's first paragraph (--stop-after-answer) and compares it with the beginning of
+the saved whole runs.  It saves little (the looping questions run to 4096 either way: 10.8 min against 12 for the set)
+and cuts answers that come in a later paragraph (khalid, sara, yusuf, q4, contrast fail their answer regex), so it is
+off by default.  --save always runs whole runs.
 
 For each question it runs strata-poly greedy, thinking on, --max-new 4096, with STRATA_GPU_EXPERTS fixed and a
 STRATA_JASOSA_TRACE file (thrown away) so the engine takes its one-token-at-a-time path in both runs:
@@ -60,14 +65,23 @@ def run(args, prompt, record, loop=False):
     # path (MTP windows) with other numbers.  So every run records a trace (thrown away), with or without the spy.
     with tempfile.TemporaryDirectory() as tmp:
         env["STRATA_JASOSA_TRACE"] = os.path.join(tmp, "run.jstr")
-        p = subprocess.run([args.bin, "--model", args.model, "--prompt", prompt, "--max-new", "4096"], env=env,
-                           capture_output=True, text=True, errors="replace", cwd=ROOT)
+        cmd = [args.bin, "--model", args.model, "--prompt", prompt, "--max-new", "4096"]
+        if args.early:
+            cmd.append("--stop-after-answer")   # stop at the end of the answer's first paragraph
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace", cwd=ROOT)
     if p.returncode != 0:
         sys.exit("strata-poly failed:\n" + p.stderr[-800:])
     ids = p.stdout.splitlines()[0].strip() if p.stdout else ""
     text = p.stdout.split("--- the answer as text ---", 1)[-1].split("--- end ---")[0]
     m = re.search(r"spy acted on (\d+) of (\d+)", p.stderr)
     return ids.split(",") if ids else [], text, (int(m.group(1)) if m else None), p.stderr
+
+
+def same(run_ids, saved, full):
+    """A full run equals the saved ids; an early-stopped one equals their beginning."""
+    if saved is None:
+        return False
+    return run_ids == saved if full else (len(run_ids) <= len(saved) and run_ids == saved[:len(run_ids)])
 
 
 def first_diff(a, b):
@@ -99,8 +113,11 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--loop", default="24:4", help="STRATA_JASOSA_LOOP for the third run of each question")
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--early", action="store_true", help="stop each run after the answer's first paragraph (--stop-after-answer): the saved ids are compared as a prefix, but an answer in a later paragraph is cut and its regex fails")
     ap.add_argument("--save", action="store_true")
     args = ap.parse_args()
+    if args.save:
+        args.early = False   # the baselines are whole runs
     qs = [q for q in questions() if not args.only or q["id"] in args.only.split(",")]
     exp = os.path.join(HERE, "expected")
     os.makedirs(exp, exist_ok=True)
@@ -123,7 +140,7 @@ def main():
             base_note = "saved" if base else "none saved"
         else:
             base, btext, _, _ = run(args, q["prompt"], None)
-            base_note = "-" if args.save else ("same as saved" if base == saved_base else
+            base_note = "-" if args.save else ("same as saved" if same(base, saved_base, not args.early) else
                                                f"DIFFERS from saved at step {first_diff(base, saved_base or [])}")
         spy, text, n, _ = run(args, q["prompt"], args.record)
         lids, ltext, _, lerr = run(args, q["prompt"], args.record, loop=True)
@@ -137,11 +154,13 @@ def main():
         if not ok:
             checks.append(("answer", why))
         d = first_diff(base or [], spy)
+        if args.early and base and len(spy) <= len(base) and spy == base[:len(spy)]:
+            d = None   # stopped early: the beginning of the whole run
         if q["n"] == 0 and d is not None:
             checks.append(("control", f"text differs from the no-spy run at step {d}"))
         if q["n"] > 0 and q["mode"] == "strict" and not args.save:
             s = read_ids(spy_path)
-            if s is not None and s != spy:
+            if s is not None and not same(spy, s, not args.early):
                 checks.append(("spy text", f"differs from saved at step {first_diff(spy, s)}"))
             elif s is None:
                 checks.append(("spy text", "none saved"))
@@ -156,7 +175,7 @@ def main():
                 checks.append(("loop", f"still running at 4096 tokens ({lacts})"))
             elif re.search(q["lrx"], lbody) is None:
                 checks.append(("loop", "finished but the answer does not match /%s/" % q["lrx"]))
-            if not args.save and os.path.exists(loop_path) and read_ids(loop_path) != lids:
+            if not args.save and os.path.exists(loop_path) and not same(lids, read_ids(loop_path), not args.early):
                 checks.append(("loop text", f"differs from saved at step {first_diff(lids, read_ids(loop_path))}"))
             looped.append((q["id"], len(lids), lacts, lclosed, lbody.strip()[:240].replace("\n", " ")))
         if args.save:
