@@ -116,6 +116,7 @@ class ChatTemplate:
         self.compact_think = self._detect_compact_think()
         self._is_qwen4 = self._detect_qwen4_efforts()
         self.caps = self._detect_caps()
+        self.effort_levels, self.thinking_switch = self._detect_efforts()
 
     def _detect_compact_think(self) -> bool:
         """True when disabled thinking renders compactly as `<think></think>` with no newline padding
@@ -135,6 +136,34 @@ class ChatTemplate:
         except Exception:  # noqa: BLE001
             return False
         return off_prompt.endswith("<think></think>")
+
+    def _detect_efforts(self) -> tuple[list[str], bool]:
+        """The thinking levels this template takes, checked when it loads as _detect_caps() checks the rest:
+        -> (levels, switch_only).
+
+        A template that reads `reasoning_effort` (Qwen3.5/3.6/3.8) renders differently for some of the Qwen words:
+        those that render without an error are its levels, after `none` when `enable_thinking=False` changes the
+        prompt.  A template that only turns thinking on and off (`enable_thinking`) gets the budget levels
+        (BUDGET_LEVELS: each one a most-tokens-to-think).  A template that renders the same either way knows no
+        thinking: no levels.  Only used for a model with no family of its own (Service.supported_reasoning_efforts)."""
+        user = [{"role": "user", "content": "strata_effort_user"}]
+
+        def render(**kwargs):
+            try:
+                return self.render(user, **kwargs)
+            except Exception as exc:                # noqa: BLE001 - a hint only: never stop the server for a probe
+                LOGGER.debug("chat template effort probe failed: %s", exc, exc_info=True)
+                return None
+
+        off, on = render(enable_thinking=False), render(enable_thinking=True)
+        switch = off is not None and on is not None and off != on
+        words = {w: render(reasoning_effort=_EFFORT_QWEN[w]) for w in ("low", "medium", "high")}
+        took = {w: r for w, r in words.items() if r is not None}
+        if len(set(took.values())) > 1:            # the template reads the level
+            return (["none"] if switch else []) + list(took), False
+        if switch:
+            return ["none", *BUDGET_LEVELS], True
+        return [], False
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -243,6 +272,10 @@ _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
                    "minimal": "minimal", "low": "low", "medium": 0.4, "high": "high",
                    "xhigh": "xhigh", "max": "max", "maximum": "max"}
 _FAMILY: str | None = None
+
+# The levels of a template that only turns thinking on and off (ChatTemplate._detect_efforts): each one is the most
+# tokens to think (Service.reasoning_budget closes the thinking there), "unlimited" none.  "minimal" stays thinking off.
+BUDGET_LEVELS = {"low": 1024, "medium": 4096, "high": 8192, "xhigh": 16384, "max": 32768, "unlimited": None}
 
 
 def use_family(family: str | None) -> None:
