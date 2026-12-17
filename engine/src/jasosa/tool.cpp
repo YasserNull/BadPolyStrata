@@ -34,10 +34,11 @@ const char* const kUsage =
     "  jasosa_tool calibrate FILE.jssa RECORD [--fire TRACE.jstr:STEP]... [--quiet TRACE.jstr:STEP]...\n"
     "      set the record's threshold between the paths it must fire on and those it must stay quiet on\n"
     "  jasosa_tool find --trace T.jstr --model M.gguf --prompt TEXT --expect REGEX [--gap 2.0] [--max-steps 40]\n"
-    "                   [--run F.jssa] [--loop N:C] [--max-new 4096] [--from S] [--to S] [--full-answer] [--no-think] [--bin strata-poly]\n"
+    "                   [--run F.jssa] [--loop N:C] [--max-new 4096] [--from S] [--to S] [--full-answer] [--no-think] [--include-plain] [--bin strata-poly]\n"
     "      for each step of the thinking whose top-2 gap is small: resume from there with the second choice forced\n"
     "      (strata-poly --resume-ids, a jasosa run, STRATA_GPU_EXPERTS as in the environment), stop after the answer's\n"
-    "      first paragraph (not with --full-answer) and say whether the answer matches REGEX\n"
+    "      first paragraph (not with --full-answer) and say whether the answer matches REGEX;\n"
+    "      steps whose picked or tried token is only white space or punctuation are left out unless --include-plain\n"
     "  jasosa_tool diff A.jsonl B.jsonl [--context 3] [--rows 20]\n"
     "      two step logs (STRATA_JASOSA_LOG) side by side from the first step whose tokens differ\n"
     "  jasosa_tool info FILE.jssa\n"
@@ -216,6 +217,7 @@ int find_cmd(const std::vector<std::string>& a) {
     std::string trace_path, model, prompt, expect, bin, run_file, loop;
     float gap = 2.f;
     long long max_steps = 40, max_new = 4096, from = 0, to = -1;
+    bool plain = false;
     bool early = true, think = true;
     for (size_t i = 1; i < a.size(); ++i) {
         const auto val = [&]() -> const std::string& {
@@ -236,6 +238,7 @@ int find_cmd(const std::vector<std::string>& a) {
         else if (a[i] == "--loop") loop = val();
         else if (a[i] == "--full-answer") early = false;
         else if (a[i] == "--no-think") think = false;
+        else if (a[i] == "--include-plain") plain = true;
         else usage_error("unknown option " + a[i]);
     }
     if (trace_path.empty() || model.empty() || prompt.empty() || expect.empty())
@@ -250,7 +253,9 @@ int find_cmd(const std::vector<std::string>& a) {
     const std::string original = answer_of(v.decode(picked));
     std::printf("trace %s: %zu steps; its own answer %s /%s/\n", trace_path.c_str(), t.steps.size(),
                 !original.empty() && std::regex_search(original, re) ? "matches" : "does not match", expect.c_str());
-    const std::vector<FindCandidate> cands = find_candidates(t, gap, think_end, (size_t) max_steps, (size_t) from, to < 0 ? (size_t) -1 : (size_t) to);
+    const std::vector<FindCandidate> cands = find_candidates(
+        t, gap, think_end, (size_t) max_steps, (size_t) from, to < 0 ? (size_t) -1 : (size_t) to,
+        plain ? std::function<bool(int32_t)>() : [&v](int32_t id) { return plain_token(v.decode({id})); });
     std::printf("%zu steps in the thinking with a gap of at most %.2f to the second choice (the %lld smallest gaps), each resumed with the second choice forced%s\n",
                 cands.size(), gap, max_steps, early ? ", stopped after the answer's first paragraph" : "");
     std::printf("%6s  %-16s %-16s %6s  %-5s  answer\n", "step", "picked", "tried", "gap", "fixed");

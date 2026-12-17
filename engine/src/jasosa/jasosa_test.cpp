@@ -838,6 +838,17 @@ void test_find() {
     c = find_candidates(t, 2.f, 99, 2);
     check(c.size() == 2 && c[1].step == 0, "find: capped at max_steps");
     check(find_candidates(t, 2.f, 99, 40, 1, 3).size() == 1 && find_candidates(t, 2.f, 99, 40, 1, 3)[0].step == 2, "find: --from and --to");
+    {
+        // tokens 5 and 6 are plain (white space, punctuation), 9 is a word: step 0 (5/6) and step 4 (6/5) go, step 2 (5/9) goes with 5
+        const auto skip = [](int32_t id) { return id == 5 || id == 6; };
+        check(find_candidates(t, 2.f, 99, 40, 0, (size_t) -1, skip).empty(), "find: a plain picked or tried token leaves the step out");
+        const auto skip9 = [](int32_t id) { return id == 9; };
+        const auto k = find_candidates(t, 2.f, 99, 40, 0, (size_t) -1, skip9);
+        check(k.size() == 2 && k[0].step == 4 && k[1].step == 0, "find: a skipped alternative leaves the step out, others stay");
+        check(plain_token("") && plain_token(" \n\n") && plain_token(".,;") && plain_token("</>") && !plain_token(" So") && !plain_token("3")
+                  && !plain_token("\xc3\xa9"),
+              "find: plain_token is white space and punctuation only");
+    }
     check(find_candidates(t, 0.2f, 99, 40).size() == 1 && find_candidates(t, 2.f, -1, 40).size() == 5, "find: the gap limit, and every step without a think id");
     check(answer_of("abc</think>\n\n 3 sisters. \n") == "3 sisters." && answer_of("no end of thinking").empty() && answer_of("x</think>\n\n").empty(),
           "find: the answer after </think>, trimmed");
