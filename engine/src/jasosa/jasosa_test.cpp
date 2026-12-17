@@ -589,9 +589,10 @@ void test_hook() {
 }  // namespace
 
 void test_loop() {
-    // vocabulary of 20: 7 = </think>, 9 = "\n\n" (a sentence end), 12 = "." (a sentence end); the rest are not
+    // vocabulary of 20: 7 = </think>, 13 = <|im_end|>, 9 = "\n\n" and 12 = "." (sentence ends); the rest are not
     LoopTokens tk;
     tk.think_end = 7;
+    tk.im_end = 13;
     tk.boundary.assign(20, 0);
     tk.boundary[9] = tk.boundary[12] = 1;
     LoopConfig cfg;
@@ -603,6 +604,9 @@ void test_loop() {
         for (int32_t t : ts) g.on_picked(pos++, t);
     };
     const auto flat = []() { return std::vector<float>(20, 0.f); };
+    const auto rounds = [&](LoopGuard& g, int64_t& pos, int r) {   // r rounds of an 8-token loop (period 8)
+        for (int i = 0; i < r; ++i) feed(g, pos, {1, 2, 3, 4, 9, 11, 6, 8});
+    };
 
     {   // 3 copies of a 4-token span do not arm it, the 4th does
         LoopGuard g(cfg, tk, log);
@@ -618,61 +622,99 @@ void test_loop() {
         feed(g, pos, {5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5});   // 11 tokens: only 2 non-overlapping copies of 5,5,5,5
         check(!g.armed(), "loop: copies that overlap are not counted");
     }
-    {   // it acts only at a sentence end
-        lines.clear();
+    {   // not armed: it leaves every logit alone, <|im_end|> included
         LoopGuard g(cfg, tk, log);
         int64_t pos = 0;
-        feed(g, pos, {1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4});   // armed; last token 4 is no sentence end
+        feed(g, pos, {1, 2, 3, 9});
         std::vector<float> l = flat();
-        l[3] = 10.f;
-        l[7] = 2.f;
+        l[13] = 9.f;
+        l[7] = 1.f;
         const auto before = l;
         g.on_logits(pos, l.data(), 20);
-        check(l == before && g.acts() == 0, "loop: no change mid-sentence");
-        g.on_picked(pos++, 9);   // a sentence end
-        g.on_logits(pos, l.data(), 20);
-        check(g.acts() == 1 && l[7] > 0.f, "loop: acts at a sentence end");
+        check(l == before && g.blocks() == 0, "loop: not armed, nothing changes");
     }
-    {   // </think> among the top 8 is raised to 1.0 above the top token, from the real logits
+    {   // </think> is raised only at a sentence end, to top + 1.0 from the real logits
         lines.clear();
         LoopGuard g(cfg, tk, log);
         int64_t pos = 0;
-        for (int r = 0; r < 4; ++r) feed(g, pos, {1, 2, 3, 9});   // 4 copies of 1,2,3,9; the last token 9 is a sentence end
+        rounds(g, pos, 3);
+        feed(g, pos, {1, 2, 3, 4});   // armed; the last token 4 is no sentence end
+        check(g.armed(), "loop: armed");
         std::vector<float> l = flat();
         for (int i = 0; i < 20; ++i) l[(size_t) i] = (float) i * 0.1f;   // the top is token 19 at 1.9
         l[7] = 1.65f;                                                      // </think> is the 4th likeliest
+        const auto before = l;
         g.on_logits(pos, l.data(), 20);
-        check(std::fabs(l[7] - 2.9f) < 1e-5f && g.acts() == 1, "loop: </think> in the top 8 goes to top + 1.0");
-        check(lines.back().find("raised </think>") != std::string::npos, "loop: the action is logged");
+        check(l == before && g.raises() == 0, "loop: no raise mid-sentence");
+        g.on_picked(pos++, 9);   // a sentence end
+        g.on_logits(pos, l.data(), 20);
+        check(std::fabs(l[7] - 2.9f) < 1e-5f && g.raises() == 1, "loop: </think> in the top 8 goes to top + 1.0 at a sentence end");
+        check(lines.back().find("raised </think>") != std::string::npos, "loop: the raise is logged");
+        for (int i = 0; i < 5; ++i) {   // the safety stop: 3 raises in all
+            std::vector<float> m = before;
+            g.on_logits(pos, m.data(), 20);
+        }
+        check(g.raises() == 3, "loop: at most 3 raises");
         g.on_picked(pos++, 7);
         check(g.off(), "loop: off once </think> is picked");
         std::vector<float> l2 = flat();
         l2[3] = 5.f;
+        l2[13] = 9.f;
         const auto b2 = l2;
-        for (int r = 0; r < 4; ++r) feed(g, pos, {1, 2, 3, 9});
         g.on_logits(pos, l2.data(), 20);
-        check(l2 == b2 && !g.armed(), "loop: nothing after </think>");
+        check(l2 == b2, "loop: nothing after </think>");
     }
-    {   // </think> out of reach: the token that continued the earlier copy is lowered, 3 acts at most
+    {   // no lowering by default: </think> out of reach before 2 periods change nothing
         lines.clear();
         LoopGuard g(cfg, tk, log);
         int64_t pos = 0;
-        // context 1,2,3,4,9 is always followed by 11
-        for (int r = 0; r < 4; ++r) feed(g, pos, {1, 2, 3, 4, 9, 11, 6, 8});
-        feed(g, pos, {1, 2, 3, 4, 9});   // a sentence end, the 5th time round; the earlier ones went on with 11
+        rounds(g, pos, 4);   // armed at step 28 (period 8): the fallback is not before step 44
+        feed(g, pos, {1, 2, 3, 4, 9});   // len 37, a sentence end, the earlier copies went on with 11
         check(g.armed(), "loop: armed by the copies of 1,2,3,4,9,11,6,8");
-        int changed = 0;
-        for (int k = 0; k < 5; ++k) {
-            std::vector<float> l = flat();
-            l[11] = 8.f;
-            l[7] = -50.f;   // </think> far out of the top 8
-            g.on_logits(pos, l.data(), 20);
-            if (l[11] != 8.f) {
-                check(std::fabs(l[11] - (8.f - 10.f)) < 1e-5f && l[7] == -50.f, "loop: only the continuing token is lowered, by 10");
-                ++changed;
-            }
+        std::vector<float> l = flat();
+        l[11] = 8.f;
+        l[7] = -50.f;   // </think> far out of the top 8
+        l[13] = -60.f;  // and <|im_end|> below it
+        const auto before = l;
+        g.on_logits(pos, l.data(), 20);
+        check(l == before && g.lowers() == 0, "loop: </think> out of reach: nothing is lowered by default");
+        // 2 periods after arming (step 44) and still no chance: the fallback lowers the continuing token, once
+        feed(g, pos, {11, 6, 8, 1, 2, 3, 4, 9});   // len 45
+        std::vector<float> l2 = l;
+        g.on_logits(pos, l2.data(), 20);
+        check(g.lowers() == 1 && std::fabs(l2[11] - (8.f - 10.f)) < 1e-5f && l2[7] == -50.f,
+              "loop: the fallback lowers only the continuing token, by 10, after 2 periods");
+        check(lines.back().find("fallback") != std::string::npos, "loop: the fallback is logged");
+        feed(g, pos, {11, 6, 8, 1, 2, 3, 4, 9});   // len 53: only 1 period since the last fallback
+        std::vector<float> l3 = l;
+        g.on_logits(pos, l3.data(), 20);
+        check(l3 == l && g.lowers() == 1, "loop: after a fallback it waits 2 periods again");
+        for (int r = 0; r < 4; ++r) {   // the next ones, until the cap
+            feed(g, pos, {11, 6, 8, 1, 2, 3, 4, 9, 11, 6, 8, 1, 2, 3, 4, 9});
+            std::vector<float> m = l;
+            g.on_logits(pos, m.data(), 20);
         }
-        check(changed == 3 && g.acts() == 3, "loop: at most 3 acts in a generation, then quiet");
+        check(g.lowers() == 3, "loop: the fallback lowers at most 3 times");
+    }
+    {   // <|im_end|> is kept below </think> while armed and the thinking is open, at any step
+        lines.clear();
+        LoopGuard g(cfg, tk, log);
+        int64_t pos = 0;
+        rounds(g, pos, 4);   // armed; the last token 8 is no sentence end
+        std::vector<float> l = flat();
+        l[13] = 20.f;   // <|im_end|> the top
+        l[7] = 12.f;
+        l[3] = 15.f;
+        g.on_logits(pos, l.data(), 20);
+        check(l[13] < l[7] && std::fabs(l[13] - 11.f) < 1e-5f && l[7] == 12.f && l[3] == 15.f && g.blocks() == 1,
+              "loop: <|im_end|> goes below </think>, nothing else changes");
+        check(lines.back().find("<|im_end|>") != std::string::npos, "loop: the block is logged");
+        std::vector<float> m = flat();
+        m[13] = 3.f;
+        m[7] = 12.f;
+        const auto mb = m;
+        g.on_logits(pos, m.data(), 20);
+        check(m == mb && g.blocks() == 1, "loop: <|im_end|> already below </think>: untouched, not logged");
     }
     {   // a rewind forgets what was picked from there on
         LoopGuard g(cfg, tk, log);
@@ -685,7 +727,7 @@ void test_loop() {
     // the switch
     check(!parse_loop(nullptr) && !parse_loop(""), "loop: unset is off");
     const auto p = parse_loop("24:4");
-    check(p && p->n == 24 && p->copies == 4 && p->max_acts == 3, "loop: 24:4 is read");
+    check(p && p->n == 24 && p->copies == 4 && p->max_raises == 3 && p->max_lowers == 3, "loop: 24:4 is read");
     for (const char* bad : {"24", "x:4", "24:", "1:4", "24:1", "24:4x", ":"})
         check(throws([&] { (void) parse_loop(bad); }), "loop: a switch it cannot read is refused");
     const Header h{model_id("qwen35moe", 40, 32, 20, 1), 32, 20};
