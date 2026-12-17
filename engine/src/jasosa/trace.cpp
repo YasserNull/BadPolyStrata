@@ -1,4 +1,4 @@
-// src/poly/jasosa/trace.cpp - recording the path, the .jstr trace file, and mark().
+// src/jasosa/trace.cpp - recording the path, the .jstr trace file, and mark().
 #include "trace.hpp"
 
 #include "io.hpp"

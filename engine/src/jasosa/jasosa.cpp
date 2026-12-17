@@ -1,4 +1,4 @@
-// src/poly/jasosa/jasosa.cpp - the model id a fingerprint file is bound to.
+// src/jasosa/jasosa.cpp - the model id a fingerprint file is bound to.
 #include "jasosa.hpp"
 
 namespace strata::poly::jasosa {

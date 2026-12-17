@@ -1,4 +1,4 @@
-// src/poly/jasosa/spy.cpp - the runtime spy: its index over the records, and the penalty neurons.
+// src/jasosa/spy.cpp - the runtime spy: its index over the records, and the penalty neurons.
 #include "spy.hpp"
 
 #include "key.hpp"

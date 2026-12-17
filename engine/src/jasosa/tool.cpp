@@ -1,4 +1,4 @@
-// src/poly/jasosa/tool.cpp - jasosa_tool: the person's side of training mode.  It shows a trace's steps, makes the
+// src/jasosa/tool.cpp - jasosa_tool: the person's side of training mode.  It shows a trace's steps, makes the
 // step where the wrong reasoning started into a record, sets a record's threshold from other paths, and lists a file.
 // Tokens are ids: this tool has no tokenizer.
 #include "calibrate.hpp"

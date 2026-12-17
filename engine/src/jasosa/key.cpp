@@ -1,4 +1,4 @@
-// src/poly/jasosa/key.cpp - int8 keys and their cosines.
+// src/jasosa/key.cpp - int8 keys and their cosines.
 #include "key.hpp"
 
 #include <algorithm>

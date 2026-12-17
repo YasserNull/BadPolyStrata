@@ -1,4 +1,4 @@
-// src/poly/jasosa/fingerprint.cpp - writing and reading the .jssa fingerprint file.
+// src/jasosa/fingerprint.cpp - writing and reading the .jssa fingerprint file.
 #include "fingerprint.hpp"
 
 #include "io.hpp"

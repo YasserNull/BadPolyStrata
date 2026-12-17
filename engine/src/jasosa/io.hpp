@@ -1,4 +1,4 @@
-// src/poly/jasosa/io.hpp - the little-endian bytes of jasosa's files: a writer, a reader that refuses to read past
+// src/jasosa/io.hpp - the little-endian bytes of jasosa's files: a writer, a reader that refuses to read past
 // the end, CRC-32, and whole-file read and write.  Internal to this folder.
 #pragma once
 

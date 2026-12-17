@@ -1,4 +1,4 @@
-// src/poly/jasosa/trace.hpp - training mode: the path of every token, recorded while a person watches, saved as a
+// src/jasosa/trace.hpp - training mode: the path of every token, recorded while a person watches, saved as a
 // .jstr trace, and mark(): the step where the wrong reasoning started, made into a fingerprint record.
 #pragma once
 

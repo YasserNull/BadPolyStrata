@@ -1,4 +1,4 @@
-// src/poly/jasosa/fingerprint.hpp - the .jssa fingerprint file: the records a trained spy loads.  The layout is in
+// src/jasosa/fingerprint.hpp - the .jssa fingerprint file: the records a trained spy loads.  The layout is in
 // README.md; every read checks it and throws std::runtime_error with what is wrong.
 #pragma once
 
