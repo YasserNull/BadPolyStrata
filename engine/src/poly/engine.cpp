@@ -3708,6 +3708,22 @@ void Engine::drop_all_recordings() {
 #endif
 }
 
+void Engine::keep_out_row(bool on) {
+    if (next_) {
+        next_->keep_out_row(on);
+        return;
+    }
+    if (on == (h_out_row_ != nullptr)) return;
+    OnCard here(device_, split_);
+    drop_all_recordings();   // the recorded launches copy the row, or not, from the next call on
+    if (on) {
+        h_out_row_ = (float*) hmalloc((size_t) n_embd_ * sizeof(float), "pinned memory");
+    } else {
+        hfree(h_out_row_);
+        h_out_row_ = nullptr;
+    }
+}
+
 void Engine::live_env_changed() {
     poly_live::changed();
     drop_all_recordings();
@@ -4320,6 +4336,11 @@ std::vector<std::pair<const uint8_t*, size_t>> Engine::model_views() const {
 int64_t Engine::meta_u(const char* key, int64_t fallback) const {
     const MetaValue* v = gg_ ? gg_->get(key) : nullptr;
     return v && v->is_num() ? (int64_t) v->u : fallback;
+}
+
+std::string Engine::arch() const {
+    const MetaValue* v = gg_ ? gg_->get("general.architecture") : nullptr;
+    return v ? v->s : std::string{};
 }
 
 // A layer's tensor, under any of its names.  The draft block's are in the file it comes from.
@@ -20104,6 +20125,10 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
                 layer_tail(L, il, 1);
             }
             const void* out_xq = output_rows_q8(0, 1, xn_, xq_);
+            if (h_out_row_ && !logits_uma)
+                ck(cudaMemcpyAsync(h_out_row_, xn_, (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "jasosa row");
             if (picks && try_bitplane_picks(xn_, 1, d_picks_)) {
                 if (!picks_uma) {
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
@@ -20139,6 +20164,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
     } else if (logits_uma) {
         std::memcpy(h_logits_, gpu::host_view(logits_), (size_t) n_vocab_ * sizeof(float));
     }
+    if (h_out_row_ && logits_uma) std::memcpy(h_out_row_, gpu::host_view(xn_), (size_t) n_embd_ * sizeof(float));
 #else
     embed_rows(tokens, pos_, 1, h_r_);
     h_at_[0] = pos_;
@@ -20175,6 +20201,10 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
                 layer_tail(L, il, 1);
             }
             output_rows(0, 1, xn_);
+            if (h_out_row_)
+                ck(cudaMemcpyAsync(h_out_row_, xn_, (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "jasosa row");
             if (picks && try_bitplane_picks(xn_, 1, d_picks_)) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
             } else {
@@ -20461,6 +20491,10 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             else output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
+            if (h_out_row_)
+                ck(cudaMemcpyAsync(h_out_row_, h + (size_t) (m - 1) * n_embd_, (size_t) n_embd_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "jasosa row");
             if (picks && try_bitplane_picks(h + (size_t) (m - 1) * n_embd_, 1, d_picks_)) {
                 if (!uma_picks)
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");

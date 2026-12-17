@@ -558,6 +558,15 @@ public:
     void eval_all_logits(const int32_t* tokens, int n,
                          const std::function<void(int off, int count, const float* block)>& on_slice);
     const float* logits() const { return next_ ? next_->logits() : h_logits_; }
+    /// jasosa (engine/src/jasosa): keep the model's output row, the one the head reads, on the host after each eval()
+    /// of one token with its logits, and after a prompt's last token.  Off by default; turning it on or off drops the
+    /// recordings, so the next calls record the copy (or leave it out).  On a layer split the last card keeps it.
+    void keep_out_row(bool on);
+    /// That row (n_embd() floats) after the last eval() with logits; nullptr while keep_out_row() is off.
+    const float* out_row() const { return next_ ? next_->out_row() : h_out_row_; }
+    /// The model's layers, without a draft block's, and general.architecture: what a jasosa file is bound to.
+    int n_layer() const { return n_layer_; }
+    std::string arch() const;
     /// Feed n tokens of a prompt, none of them a picture's row, as eval() without logits would in calls of
     /// max_rows(): the same tokens a call.  With experts outside the cache it is faster than those calls, the
     /// more the more of them n is; under stage_ahead tokens it makes those calls.  The result is the calls' own
@@ -2151,6 +2160,7 @@ protected:
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr;   ///< step_picks()'s, on the card and pinned
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
+    float* h_out_row_ = nullptr;                         ///< keep_out_row(): the output row, pinned; null: off
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
