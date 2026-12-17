@@ -99,6 +99,10 @@ void LoopGuard::on_picked(int64_t pos, int32_t token) {
     push(token);
 }
 
+void LoopGuard::seed(const std::vector<int32_t>& ids, int64_t first_pos) {
+    for (size_t i = 0; i < ids.size(); ++i) on_picked(first_pos + (int64_t) i, ids[i]);
+}
+
 void LoopGuard::on_rewind(int64_t pos) {
     size_t keep = 0;
     while (keep < pos_.size() && pos_[keep] < pos) ++keep;

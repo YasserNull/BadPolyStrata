@@ -9,6 +9,7 @@
 #include "hook.hpp"
 #include "key.hpp"
 #include "loop.hpp"
+#include "resume.hpp"
 #include "spy.hpp"
 #include "trace.hpp"
 
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -743,6 +745,38 @@ void test_loop() {
     check(hook->loop() != nullptr, "loop: attached");
 }
 
+void test_resume() {
+    check(parse_resume_ids("5,6,7,8\n", 2) == std::vector<int32_t>({5, 6}), "resume: the first K ids");
+    check(parse_resume_ids("5,6,7,8", 4).size() == 4 && parse_resume_ids("5,6,7,8", 0).empty(), "resume: K = all, K = 0");
+    check(throws([&] { (void) parse_resume_ids("5,6,7,8", 5); }), "resume: K above the number of ids is refused");
+    check(throws([&] { (void) parse_resume_ids("5,6,7,8", -1); }), "resume: K below 0 is refused");
+    check(throws([&] { (void) parse_resume_ids("5,x,7", 1); }) && throws([&] { (void) parse_resume_ids("5,,7", 1); }),
+          "resume: an id it cannot read is refused");
+    check(throws([&] { (void) parse_resume_ids("", 0); }), "resume: an empty line is refused");
+    check(throws([&] { (void) load_resume_ids("/nonexistent/ids", 0); }), "resume: a missing file is refused");
+    const std::string path = (std::filesystem::temp_directory_path() / "jasosa_resume_test.ids").string();
+    { std::ofstream(path) << "1,2,3\n9,9,9\n"; }
+    check(load_resume_ids(path, 3) == std::vector<int32_t>({1, 2, 3}), "resume: only the first line is read");
+    std::filesystem::remove(path);
+    // the loop guard knows the resumed ids: resuming inside a loop arms it like the full run
+    LoopTokens tk;
+    tk.think_end = 7;
+    tk.boundary.assign(20, 0);
+    LoopConfig cfg;
+    cfg.n = 4;
+    cfg.copies = 4;
+    std::vector<std::string> lines;
+    LoopGuard full(cfg, tk, [&](const std::string& s) { lines.push_back(s); });
+    LoopGuard res(cfg, tk, [&](const std::string& s) { lines.push_back(s); });
+    std::vector<int32_t> loop;
+    for (int i = 0; i < 4; ++i) loop.insert(loop.end(), {1, 2, 3, 4});
+    for (size_t i = 0; i < loop.size(); ++i) full.on_picked(50 + (int64_t) i, loop[i]);
+    res.seed(std::vector<int32_t>(loop.begin(), loop.begin() + 12), 50);
+    check(!res.armed(), "resume: 3 copies seeded do not arm it");
+    for (size_t i = 12; i < loop.size(); ++i) res.on_picked(50 + (int64_t) i, loop[i]);
+    check(full.armed() && res.armed(), "resume: a seeded guard arms like the full run");
+}
+
 int main() {
     test_model_id();
     test_keys();
@@ -753,6 +787,7 @@ int main() {
     test_calibrate();
     test_hook();
     test_loop();
+    test_resume();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }
