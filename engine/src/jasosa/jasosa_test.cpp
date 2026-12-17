@@ -9,6 +9,7 @@
 #include "hook.hpp"
 #include "answer.hpp"
 #include "find.hpp"
+#include "trials.hpp"
 #include "key.hpp"
 #include "steplog.hpp"
 #include "loop.hpp"
@@ -852,6 +853,22 @@ void test_find() {
     check(find_candidates(t, 0.2f, 99, 40).size() == 1 && find_candidates(t, 2.f, -1, 40).size() == 5, "find: the gap limit, and every step without a think id");
     check(answer_of("abc</think>\n\n 3 sisters. \n") == "3 sisters." && answer_of("no end of thinking").empty() && answer_of("x</think>\n\n").empty(),
           "find: the answer after </think>, trimmed");
+    {
+        // --trials: the picks, then "STEP ALT" lines sorted by step; bad lines refused
+        const TrialPlan p = parse_trials("5,6,7,8\n3 9\n1 4\n3 2\n");
+        check(p.picks.size() == 4 && p.picks[2] == 7 && p.trials.size() == 3 && p.trials[0].step == 1 &&
+                  p.trials[0].alt == 4 && p.trials[1].step == 3 && p.trials[1].alt == 9 && p.trials[2].alt == 2,
+              "trials: the picks, and the trials sorted by step with equal steps in file order");
+        bool refused = false;
+        try { parse_trials("1,2\n2 3\n"); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "trials: a step outside the picks is refused");
+        refused = false;
+        try { parse_trials("1,2\n0 x\n"); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "trials: a line that is not STEP ALT is refused");
+        refused = false;
+        try { parse_trials("1,-2\n"); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "trials: a negative pick is refused");
+    }
     check(shell_quote("it's a \"test\" $x") == "'it'\\''s a \"test\" $x'", "find: shell quoting");
 }
 
