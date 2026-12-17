@@ -15,16 +15,29 @@
   - `STRATA_JASOSA_LOG=FILE.jsonl` and `jasosa_tool diff A B`: a line per step, and two logs side by side from the first different step.
 
 ## Where I stopped (read this first)
-- All four tools are committed (resume, early stop, find with --from/--to, log+diff). Part 1-3 of the tools task are done. Nothing since the last push is pushed. The server is stopped.
-- `find` on the open cases (full answer, 20 smallest gaps, steps before 700 / 450, --max-new 2500):
-  - Tom at 1600 (expected 0): 0 of 20 fix it, 927 s (46 s a step). 14 of 20 loop without closing; the rest answer 1 or 3. The mistake is a reading of the question (three different brothers), not one close token.
-  - Sara at 1500 (expected 4): 1 of 20 fixes it, 940 s. Step 22, `\n\n` -> `\n` (gap 0.01), then the model counts 6 people and answers. One run, possibly luck.
-  - A whole 4096-token run takes about 160 s; find costs about 47 s a step (model load 10 s + replay of the K saved tokens one at a time + the rest of the answer).
-- Decision (user): the Sara-1500 step-22 record is NOT added. A `\n\n` -> `\n` swap at gap 0.01 is a formatting perturbation; 1 of 20 is most likely chaos, not a fix, and a record on `\n\n` could fire at any paragraph break. `find` now leaves out steps whose picked or tried token is only white space or punctuation (`--include-plain` keeps them), so this kind of hit is not offered again.
-- Tom stays as is: its mistake is conceptual (a reading of the question), a one-token swap does not fix it.
-- Next: make find faster (design first, wait for approval): keep the model loaded, one decode pass along the trace, snapshot and restore the KV state at each candidate.
-- `find` needs `--prompt` (the trace does not keep it) and uses `--stop-after-answer` unless `--full-answer`.
-- Not done: the regression set does not use the resume, find or log tools; find sorts by gap, so a fix with a bigger gap can be missed (q1's step 59, gap 1.5, was not in the 12 smallest).
+- Pushed: everything up to f20ceb086. Not pushed since: the commits below. The server is stopped.
+- Local commits since then:
+  - 3fc9f9d3d find skips steps whose picked or tried token is only white space or punctuation (--include-plain keeps them)
+  - b69c8d828 Todo.md: the Sara step-22 record is not added
+  - 9381fd8ee find --dry-run (candidates after the filter, no trials)
+  - e399eaef8 strata-poly --trials FILE: many trials of one run in one process (save_state/load_state, observe-only loop check)
+  - 03ecdf5a4 find uses that one process by default; --separate keeps one process per trial
+  - e93635d0f find prints the whole answer of a fixed candidate
+- Trial path, measured (Sara at 1500, GTX 1660 Ti):
+  - state 65863680 bytes (62.8 MiB); save about 12 ms, load about 6 ms.
+  - Exact check: all 20 candidates of Sara at 1500, each forced to the trace's own token. Every trial reproduced the trace token for token over its length (123 to 550 tokens; all 20 ended at a loop).
+  - Old path (--separate) vs new on the first 3 candidates, cap 1500, full answer: same result (no closed thinking). Old 93 s, new 59 s.
+  - A trial ends at an observed loop (24 tokens, 4 copies). Risk: a loop that would close its thinking later is cut. None of the 3 did in 1500 tokens.
+- `find` reruns with the new path (plain filter on, 20 candidates, cap 1500, full answer):
+  - Sara at 1500 (expected 4): 1 of 20 fixes it. Step 102, `is` -> `has` (gap 0.27). The whole answer is "3 + 1 = 4 sisters", ending "Answer: 4". 337 s in all (16.8 s a step). Before: 940 s, one fix at step 22 (`\n\n` -> `\n`), a different candidate list (the plain filter took steps 98, 235, 266 out and let 4, 102, 47, 371, 3, 195 in), cap 2500.
+  - Tom at 1600 (expected 0): 0 of 20 fix it. 535 s in all (26.7 s a step). Before: 927 s, cap 2500.
+  - The two timings are not a clean comparison: candidate lists and caps differ. Per step: about 17 to 27 s now, 47 s before.
+- Proposal, NOT added to both.jssa or the regression set (needs your approval): a record at step 102 of T0_p1.jstr, bad `is` (369), alt `has` (682), strength auto. Before it is added: check its cosine against the control traces (q4, q5, q6, q7, contrast, omar54, yusuf), like the other records.
+- The step-22 record stays out (decision above). Note: step 102 is a word swap, not a formatting one, so it is a different case.
+- Tom stays as is: its mistake is conceptual (a reading of the question); a one-token swap does not fix it.
+- Answer text from the trials ends with the literal <|im_end|> (the trial's last token decodes to it). Cosmetic, not fixed.
+- `find` needs `--prompt` (the trace does not keep it). The trial path rejects --run and --loop; use --separate for those.
+- Not done: the regression set does not use resume, trials or find; find sorts candidates by gap, so a fix with a bigger gap can be missed (q1's step 59, gap 1.5, was not in the 12 smallest).
 
 ## Known facts
 - Repeatable greedy runs need a fixed STRATA_GPU_EXPERTS (1600 on a GTX 1660 Ti). The expert split itself changes answers.
@@ -34,7 +47,7 @@
 - Without the guard, with the first design (lower the continuing token at every sentence end, cap 3) q4 did not finish and contrast ended inside the thinking via <|im_end|>.
 
 ## Next
-0. Decide on the Sara-1500 step-22 record (dropped, see Where I stopped). Make find faster: keep the model loaded between trials; use the loop guard or a lower --max-new to cut looping trials.
+0. Approve or drop the step-102 record for Sara at 1500 (see Where I stopped). Then check its cosine against the controls before any change to both.jssa.
 1. Endless loops that start from wrong reasoning: Tom, Sara at 1500 (the loop guard does not help them). Find the first wrong step and propose a record. Propose before code.
 2. Run the regression set at another split (e.g. 1500) and save it as a second baseline set.
 3. Records that hold across expert splits.
