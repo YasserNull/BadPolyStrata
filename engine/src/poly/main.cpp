@@ -28,6 +28,7 @@
 #include "../jasosa/answer.hpp"   // --stop-after-answer
 #include "../jasosa/resume.hpp"   // --resume-ids / --resume-at
 #include "../jasosa/text.hpp"   // --prompt: text to ids and the answer back to text, from the GGUF's vocabulary
+#include "../jasosa/trials.hpp"   // --trials FILE: many trials of one run in one process
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -40,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -645,6 +647,12 @@ struct Session {
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
     strata::poly::jasosa::AnswerStop* stop_after_answer = nullptr;   // --stop-after-answer
     const std::vector<int32_t>* replay = nullptr;   // --resume-mode step: the resumed answer tokens, run one at a time
+    // --trials FILE: many trials of one run in one process, each from the state saved at its step (see generate()).
+    const strata::poly::jasosa::TrialPlan* trials = nullptr;
+    long long trial_max_new = 1500;   // a trial's new tokens at most: its backstop (the loop guard and the answer end it sooner)
+    bool trial_full = false;          // a trial runs to its cap, not to the first paragraph after the thinking
+    bool trial_think = true;          // the prompt opens the thinking (--no-think: false)
+    const strata::poly::jasosa::Vocab* trial_vocab = nullptr;   // the GGUF's vocabulary (--prompt)
     const float* picked_from = nullptr;             // the logits of the last token picked
     bool reads_logits = false;                      // something reads picked_from (--top-probs)
     long long asked = 0, reused = 0;   // prompt tokens of every request, and those of them not read again
@@ -1180,6 +1188,86 @@ struct Session {
         const bool card_picks =
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
         wide.start();
+        if (trials) {
+            // --trials: the run's own picks go through the decode path a token at a time, as --resume-mode step does.
+            // At each trial's step the state is saved, the trial's token is forced, and the rest is picked greedily
+            // until the first paragraph after the thinking, a loop (the guard, observing only, arms), the cap, or the
+            // end of the answer.  Then the state is loaded back and the run goes on.  One line per trial on stdout:
+            // "TRIAL step alt end tokens ms ids..."  (the trial's own tokens, from its forced one).  The spy and the
+            // STRATA_JASOSA_* settings are not used here.
+            namespace jas = strata::poly::jasosa;
+            if (!trial_vocab) throw std::runtime_error("--trials needs --prompt (the vocabulary)");
+            const std::vector<int32_t>& picks = trials->picks;
+            const std::vector<jas::Trial>& plan = trials->trials;
+            const jas::LoopTokens loop_toks = jas::loop_tokens(*trial_vocab);
+            const jas::AnswerTokens answer_toks = jas::answer_tokens(*trial_vocab);
+            std::vector<uint8_t> saved(engine.state_bytes());
+            std::vector<float> spied((size_t) engine.n_vocab());
+            double save_ms_sum = 0.0, load_ms_sum = 0.0;
+            long long n_saves = 0, n_trials = 0;
+            size_t nt = 0;
+            for (size_t k = 0; k < picks.size() && nt < plan.size(); ++k) {
+                if (plan[nt].step == k) {
+                    const size_t hist_k = history.size();
+                    const int64_t at = engine.pos();
+                    const Clock::time_point t_save = Clock::now();
+                    engine.save_state(saved.data());
+                    const double save_ms = ms_since(t_save);
+                    if (n_saves == 0)
+                        std::fprintf(stderr, "strata-poly: trials: state %zu bytes (%.1f MiB), first save %.2f ms\n", saved.size(),
+                                     (double) saved.size() / 1048576.0, save_ms);
+                    save_ms_sum += save_ms;
+                    ++n_saves;
+                    while (nt < plan.size() && plan[nt].step == k) {
+                        const int32_t alt = plan[nt].alt;
+                        std::vector<int32_t> out;
+                        const char* end = "cap";
+                        const Clock::time_point t_trial = Clock::now();
+                        jas::LoopGuard guard(jas::LoopConfig{}, loop_toks);
+                        jas::AnswerStop astop(answer_toks, trial_think);
+                        for (size_t i = 0; i < k; ++i) {
+                            guard.on_picked((int64_t) i, picks[i]);
+                            astop.feed(picks[i]);
+                        }
+                        bool go = !guard.armed();   // a loop already in the run's own tokens: the trial is not run
+                        if (!go) end = "loop";
+                        int32_t tok = alt;
+                        while (go) {
+                            out.push_back(tok);
+                            guard.on_picked((int64_t) (k + out.size() - 1), tok);
+                            history.push_back(tok);
+                            if (is_eos(tok)) { end = "eos"; break; }
+                            if (!trial_full && astop.feed(tok)) { end = "answer"; break; }
+                            if (guard.armed()) { end = "loop"; break; }
+                            if ((long long) out.size() >= trial_max_new) break;
+                            engine.eval(&tok, 1, true);
+                            std::memcpy(spied.data(), engine.logits(), spied.size() * sizeof(float));
+                            tok = pick(spied.data());
+                        }
+                        const double trial_ms = ms_since(t_trial);
+                        std::printf("TRIAL %zu %d %s %zu %.1f", k, alt, end, out.size(), trial_ms);
+                        if (out.empty()) std::printf(" -");
+                        for (int32_t id : out) std::printf(" %d", id);
+                        std::printf("\n");
+                        std::fflush(stdout);
+                        const Clock::time_point t_load = Clock::now();
+                        engine.load_state(saved.data(), at);
+                        load_ms_sum += ms_since(t_load);
+                        history.resize(hist_k);
+                        ++n_trials;
+                        ++nt;
+                    }
+                }
+                const int32_t rt = picks[k];
+                engine.eval(&rt, 1, true);
+                history.push_back(rt);
+            }
+            std::fprintf(stderr, "strata-poly: trials: %lld trials; save %.2f ms and load %.2f ms on average\n", n_trials,
+                         n_saves ? save_ms_sum / (double) n_saves : 0.0, n_trials ? load_ms_sum / (double) n_trials : 0.0);
+            Result trial_done;   // a trials run gives no answer of its own
+            trial_done.finish = "trials";
+            return trial_done;
+        }
         if (max_new > 0 && jasosa) {
             // jasosa: a token at a time with its logits on the host, no guesses and no card picks, so the output row
             // the engine kept is the one these logits came from.  The spy acts on a copy of the logits before the
@@ -4674,6 +4762,8 @@ void usage() {
                  "                         on as the template's default; --no-think closes it\n"
                  "  --stop-after-answer    stop once </think> is out and the answer's first paragraph ends (a blank line) or the\n"
                  "                         turn ends; a later paragraph is cut\n"
+                 "  --trials FILE              trials of this run in one process: line 1 the picks, then \"STEP ALT\" lines; one TRIAL line each\n"
+                 "  --trial-max-new N          a trial's new tokens at most (default 1500); --trial-full runs each to the cap\n"
                  "  --resume-ids FILE --resume-at K\n"
                  "                         go on from step K of an earlier run: the first K ids of FILE's first line (the line\n"
                  "                         a run prints first) follow the prompt.  Needs STRATA_JASOSA_RUN, _TRACE or _LOOP.\n"
@@ -5198,6 +5288,10 @@ int main(int argc, char** argv) {
     std::string prompt_text;    // --prompt
     bool prompt_think = true;   // --no-think
     bool stop_after_answer = false;   // --stop-after-answer
+    std::string trials_file;                     // --trials FILE
+    long long trial_max_new_opt = 1500;          // --trial-max-new N
+    bool trial_full_opt = false;                 // --trial-full
+    std::optional<strata::poly::jasosa::TrialPlan> trial_plan;
     std::string resume_file;    // --resume-ids
     std::string resume_mode = "step";   // --resume-mode step|batch (step repeats the saved run exactly; batch is faster, other numbers)
     long long resume_at = -1;   // --resume-at
@@ -5725,6 +5819,9 @@ int main(int argc, char** argv) {
         else if (a == "--stop-after-answer") stop_after_answer = true;
         else if (a == "--resume-ids") resume_file = val();
         else if (a == "--resume-at") resume_at = std::atoll(val());
+        else if (a == "--trials") trials_file = val();
+        else if (a == "--trial-max-new") trial_max_new_opt = std::atoll(val());
+        else if (a == "--trial-full") trial_full_opt = true;
         else if (a == "--resume-mode") resume_mode = val();
         else if (a == "--temperature") s.temperature = std::strtof(val(), nullptr);
         else if (a == "--top-k") s.top_k = std::atoi(val());
@@ -6139,6 +6236,16 @@ int main(int argc, char** argv) {
                 if (!wrong.empty()) throw std::runtime_error(wrong);
             }
             if (!follow.empty()) ss.follow = &follow;
+            if (!trials_file.empty()) {
+                if (want_serve || !resumed.empty() || !prompt_vocab || !resume_file.empty())
+                    throw std::runtime_error("--trials works with one --prompt, and not with --serve or --resume-ids");
+                trial_plan = strata::poly::jasosa::load_trials(trials_file);
+                ss.trials = &*trial_plan;
+                ss.trial_max_new = trial_max_new_opt;
+                ss.trial_full = trial_full_opt;
+                ss.trial_think = prompt_think;
+                ss.trial_vocab = prompt_vocab.get();
+            }
             if (!resume_file.empty() && resume_mode == "step") ss.replay = &resumed;
             std::unique_ptr<strata::poly::jasosa::AnswerStop> answer_stop;
             if (stop_after_answer) {
