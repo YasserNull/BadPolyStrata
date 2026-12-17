@@ -235,6 +235,47 @@ void test_trace() {
     MarkOptions missing;
     missing.layers = {3};
     check(throws([&] { (void) mark(s, missing); }), "mark of a layer the step does not have is refused");
+    {   // automatic strength: logits 7:5.0 (bad), 9:4.0, 3:3.0 (best other for alt 9 is 3.0; for alt 3 it is 9 at 4.0)
+        MarkOptions a;
+        a.alt = 3;
+        MarkReport rep;
+        r = mark(s, a, &rep);   // other = 4.0 (token 9), alt = 3.0, g = 0.5: (4-3+1)/0.5 = 4 ; bad: (5-3+1)/1.5 = 2 -> floor 8
+        check(rep.automatic && rep.strength == 8.f && std::string(rep.term) == "minimum" && r.strength == 8.f,
+              "auto strength: the minimum when the margin is already reached");
+        check(std::fabs(rep.over_other - (3.f + 4.f - 4.f)) < 1e-4f && std::fabs(rep.over_bad - (3.f + 4.f - (5.f - 8.f))) < 1e-4f,
+              "auto strength: predicted margins");
+        Step t2 = s;   // widen the gap: other 9 at 12.0, alt 3 at 3.0, bad 7 at 13.0
+        t2.top = {{7, 13.f}, {9, 12.f}, {3, 3.f}};
+        a.strength_max = 100.f;
+        r = mark(t2, a, &rep);   // (12-3+1)/0.5 = 20 sets it
+        check(std::fabs(r.strength - 20.f) < 1e-4f && std::string(rep.term) == "other token" &&
+                  std::fabs(rep.over_other - 1.f) < 1e-4f && !rep.capped,
+              "auto strength: the other token sets it and the alternative ends exactly the margin above");
+        a.strength_max = 16.f;
+        r = mark(t2, a, &rep);
+        check(r.strength == 16.f && rep.capped && std::string(rep.term) == "maximum" && rep.over_other < 1.f,
+              "auto strength: the cap is reported");
+        t2.top = {{7, 30.f}, {3, 3.f}};   // no other token; the bad token sets it: (30-3+1)/1.5 = 18.67
+        a.strength_max = 100.f;
+        r = mark(t2, a, &rep);
+        check(!rep.has_other && std::string(rep.term) == "bad token" && std::fabs(r.strength - 28.f / 1.5f) < 1e-3f,
+              "auto strength: the bad token sets it when no other token is kept");
+        a.margin = 3.f;
+        r = mark(s, a, &rep);   // (4-3+3)/0.5 = 8
+        check(std::fabs(r.strength - 8.f) < 1e-4f, "auto strength: --margin");
+        a.alt = 40;
+        check(throws([&] { (void) mark(s, a); }), "auto strength: an alternative not among the kept tokens is refused");
+        a.strength_set = true;
+        a.strength = 5.f;
+        r = mark(s, a, &rep);
+        check(r.strength == 5.f && !rep.automatic && r.alt_token == 40, "an explicit strength wins and needs no kept alternative");
+        MarkOptions none;
+        none.alt = -1;
+        r = mark(s, none, &rep);
+        check(r.strength == 8.f && !rep.automatic, "no alternative: the default strength");
+        r = mark(s, MarkOptions{}, &rep);
+        check(r.strength == 8.f && !rep.automatic, "automatic alternative: the default strength");
+    }
     Step unpicked = s;
     unpicked.picked = -1;
     check(throws([&] { (void) mark(unpicked, MarkOptions{}); }), "mark of a step with no token is refused");
