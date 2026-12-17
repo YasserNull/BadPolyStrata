@@ -7,6 +7,7 @@
 #include "calibrate.hpp"
 #include "fingerprint.hpp"
 #include "hook.hpp"
+#include "answer.hpp"
 #include "key.hpp"
 #include "loop.hpp"
 #include "resume.hpp"
@@ -777,6 +778,42 @@ void test_resume() {
     check(full.armed() && res.armed(), "resume: a seeded guard arms like the full run");
 }
 
+void test_answer_stop() {
+    AnswerTokens at;
+    at.think_end = 7;
+    at.im_end = 13;
+    at.blank_line.assign(20, 0);
+    at.blank.assign(20, 0);
+    at.blank_line[9] = 1;   // "\n\n"
+    at.blank[9] = at.blank[10] = 1;   // 10: a space
+    {
+        AnswerStop s(at);
+        check(!s.feed(1) && !s.feed(9) && !s.feed(2), "answer stop: nothing in the thinking ends it, a blank line there included");
+        check(!s.feed(7) && !s.feed(9) && !s.feed(10), "answer stop: </think> and the blanks after it do not start the answer");
+        check(!s.feed(3) && !s.feed(4), "answer stop: the answer's words");
+        check(s.feed(9) && s.done(), "answer stop: the next blank line ends it");
+        check(s.feed(5), "answer stop: and it stays ended");
+    }
+    {
+        AnswerStop s(at);
+        s.feed(7);
+        s.feed(3);
+        check(s.feed(13), "answer stop: <|im_end|> ends it");
+    }
+    {
+        AnswerStop s(at);
+        s.feed(7);
+        check(s.feed(13) && s.done(), "answer stop: <|im_end|> right after </think> ends it too");
+        AnswerStop closed(at, false);   // --no-think: the prompt closed the thinking
+        check(!closed.feed(3) && closed.feed(9), "answer stop: without thinking the answer starts at once");
+    }
+    {   // a resumed run feeds the earlier tokens
+        AnswerStop s(at);
+        for (int32_t t : {1, 2, 7, 3}) s.feed(t);
+        check(s.feed(9), "answer stop: tokens fed from a resumed run count");
+    }
+}
+
 int main() {
     test_model_id();
     test_keys();
@@ -788,6 +825,7 @@ int main() {
     test_hook();
     test_loop();
     test_resume();
+    test_answer_stop();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }

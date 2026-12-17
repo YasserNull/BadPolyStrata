@@ -26,6 +26,7 @@
 #include "strata/spec/draft_policy.hpp"
 #include "cjd_store.hpp"
 #include "../jasosa/hook.hpp"   // the penalty spy (engine/src/jasosa), off unless STRATA_JASOSA_* is set
+#include "../jasosa/answer.hpp"   // --stop-after-answer
 #include "../jasosa/resume.hpp"   // --resume-ids / --resume-at
 #include "../jasosa/text.hpp"   // --prompt: text to ids and the answer back to text, from the GGUF's vocabulary
 #include "strata/spec/suffix_drafter.hpp"
@@ -643,6 +644,7 @@ struct Session {
     Sampler sampler;
     std::mt19937_64 rng{std::random_device{}()};
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
+    strata::poly::jasosa::AnswerStop* stop_after_answer = nullptr;   // --stop-after-answer
     const std::vector<int32_t>* replay = nullptr;   // --resume-mode step: the resumed answer tokens, run one at a time
     const float* picked_from = nullptr;             // the logits of the last token picked
     bool reads_logits = false;                      // something reads picked_from (--top-probs)
@@ -1168,6 +1170,7 @@ struct Session {
             if (look) repeats.append(t);
             if (omni_tree_on && most > 1) sam.push(t);
             if (is_eos(t)) r.finish = "stop";
+            else if (stop_after_answer && stop_after_answer->feed(t)) r.finish = "stop";
             else if (stop.load()) r.finish = "cancel";
             else return r.produced < max_new;
             return false;
@@ -4703,6 +4706,8 @@ void usage() {
                  "  --prompt TEXT          one user message in Qwen3.6's chat format, the ids from the GGUF's own\n"
                  "                         vocabulary (ASCII text); the answer is printed as text too.  Thinking is\n"
                  "                         on as the template's default; --no-think closes it\n"
+                 "  --stop-after-answer    stop once </think> is out and the answer's first paragraph ends (a blank line) or the\n"
+                 "                         turn ends; a later paragraph is cut\n"
                  "  --resume-ids FILE --resume-at K\n"
                  "                         go on from step K of an earlier run: the first K ids of FILE's first line (the line\n"
                  "                         a run prints first) follow the prompt.  Needs STRATA_JASOSA_RUN, _TRACE or _LOOP.\n"
@@ -5228,6 +5233,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> ids, eos, follow;
     std::string prompt_text;    // --prompt
     bool prompt_think = true;   // --no-think
+    bool stop_after_answer = false;   // --stop-after-answer
     std::string resume_file;    // --resume-ids
     std::string resume_mode = "step";   // --resume-mode step|batch (step repeats the saved run exactly; batch is faster, other numbers)
     long long resume_at = -1;   // --resume-at
@@ -5754,6 +5760,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-new") max_new = std::atoll(val());
         else if (a == "--prompt") prompt_text = val();
         else if (a == "--no-think") prompt_think = false;
+        else if (a == "--stop-after-answer") stop_after_answer = true;
         else if (a == "--resume-ids") resume_file = val();
         else if (a == "--resume-at") resume_at = std::atoll(val());
         else if (a == "--resume-mode") resume_mode = val();
@@ -6167,6 +6174,15 @@ int main(int argc, char** argv) {
             }
             if (!follow.empty()) ss.follow = &follow;
             if (!resume_file.empty() && resume_mode == "step") ss.replay = &resumed;
+            std::unique_ptr<strata::poly::jasosa::AnswerStop> answer_stop;
+            if (stop_after_answer) {
+                if (want_serve) throw std::runtime_error("--stop-after-answer works with one prompt, not --serve");
+                answer_stop = std::make_unique<strata::poly::jasosa::AnswerStop>(
+                    strata::poly::jasosa::answer_tokens(prompt_vocab ? *prompt_vocab : strata::poly::jasosa::Vocab::load(o.model)),
+                    prompt_think);
+                for (int32_t t : resumed) answer_stop->feed(t);   // a resumed run: the earlier tokens count
+                ss.stop_after_answer = answer_stop.get();
+            }
             rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, prompt_vocab.get(), resumed);
         }
         engine.save_profile();
