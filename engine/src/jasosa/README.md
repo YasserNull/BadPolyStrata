@@ -122,17 +122,20 @@ Without them, the engine runs as before: no row copy, no new launches, the same 
 ## Build and a first test (GTX 1660 Ti, sm_75)
 
 ```
-cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 \
+cmake -S engine -B build-cuda -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 \
       -DCMAKE_CXX_FLAGS=-DSTRATA_I8M_DOT4_CUDA -DCMAKE_CUDA_FLAGS=-DSTRATA_I8M_DOT4_CUDA -DSTRATA_BUILD_POLY=ON
-cmake --build build --target strata-poly jasosa_tool
+cmake --build build-cuda --target strata-poly jasosa_tool
 ```
 
+`STRATA_ENABLE_CUDA=ON` is needed: strata-poly is only defined in a CUDA or HIP build. Use a new folder
+(`build-cuda`): a folder already set up for the CPU build keeps CUDA off. Add `-G Ninja` if Ninja is installed.
+
 1. Record a trace of an answer that goes wrong (greedy, so it repeats):
-   `STRATA_JASOSA_TRACE=t.jstr ./build/strata-poly --model M.gguf --tokens ID,ID,... --max-new 64`
-2. Find the step where it went wrong: `./build/jasosa_tool show t.jstr`
-3. Mark it: `./build/jasosa_tool mark t.jstr STEP --out fix.jssa --no-route` (add `--alt ID` to pick the better token)
+   `STRATA_JASOSA_TRACE=t.jstr ./build-cuda/strata-poly --model M.gguf --tokens ID,ID,... --max-new 64`
+2. Find the step where it went wrong: `./build-cuda/jasosa_tool show t.jstr`
+3. Mark it: `./build-cuda/jasosa_tool mark t.jstr STEP --out fix.jssa --no-route` (add `--alt ID` to pick the better token)
 4. Run the same prompt with the spy on and a new trace:
-   `STRATA_JASOSA_RUN=fix.jssa STRATA_JASOSA_TRACE=t2.jstr ./build/strata-poly --model M.gguf --tokens ID,ID,... --max-new 64`
+   `STRATA_JASOSA_RUN=fix.jssa STRATA_JASOSA_TRACE=t2.jstr ./build-cuda/strata-poly --model M.gguf --tokens ID,ID,... --max-new 64`
    The run prints "the spy acted on N of M tokens"; `jasosa_tool show t2.jstr` shows the token at that step changed.
 5. Run a prompt where the same token is right and check the spy stays quiet (N is 0).
 
