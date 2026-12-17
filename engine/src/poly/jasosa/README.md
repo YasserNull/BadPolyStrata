@@ -15,8 +15,8 @@ It works on the path, not on the word. The same text can be right after one prom
 The token is the same. The hidden state is not, because it holds the prompt. So a fingerprint of the first case
 must not fire in the second one. Calibration (below) checks that.
 
-Status: this folder is the foundation only. The library, the file formats, the tool and the tests are here and run
-without a GPU. The engine does not call it yet (see "What is next").
+Status: this folder is the foundation only. The library, the file formats, the hook, the tool and the tests are here
+and run without a GPU. The engine does not call the hook yet (see "What is next").
 
 ## Two modes
 
@@ -105,14 +105,22 @@ A file made for another model (another `model_id` or `n_embd`) is refused when i
 
 ## What is next
 
-1. **The engine hook.** Qwen3.6 runs in `engine/src/poly/qwen35.cpp`. Qwen4 already copies a layer's normed row
-   (`xn_`) to a device buffer for its DFlash2 drafter (`qwen4.cpp`, `tap_copy_rows`); Qwen3.6 needs the same copy for
-   the layers the `Tap` asks for, then one copy to the host after the token, then `Tap::on_hidden`. Routed experts come
-   from `route()` on the host path and from `route_card()` on the card.
-2. **The logits.** In `main.cpp` the token is picked from `engine.logits()`. With a spy on, the engine must keep
-   the logits on the host (no `eval_picks()` and no card picks), call `Tap::on_logits` before `Sampler::pick`, and
-   run without guessed tokens at first.
-3. **A CUDA build and a real model** to measure the cost per token and check the first records.
+The library is done and tested on the CPU. What is left is the engine calling `Hook`, which needs a CUDA build and a
+real model to check, so it is not in this branch yet.
+
+1. **Hold a hook.** strata-poly makes one with `Hook::make(settings_from_env(std::getenv), header)` after the model
+   loads. When it is null, nothing below runs and the engine is as it was.
+2. **The rows.** Qwen3.6 runs in `engine/src/poly/qwen35.cpp`. Qwen4 already copies a layer's normed row (`xn_`) to
+   a device buffer for its DFlash2 drafter (`qwen4.cpp`, `tap_copy_rows`); Qwen3.6 needs the same copy for the layers
+   `Hook::wants_layer` names, then one copy to the host after the token, then `Hook::on_hidden`. The output row is
+   `xn_` after `output_rows()`. Routed experts come from `route()` on the host path and `route_card()` on the card.
+   The copies go into the recorded launches, so a run with a hook records its own.
+3. **The logits.** In `main.cpp` the token is picked from `engine.logits()` (the `pick` lambda, and the slots of
+   `--serve`). With a hook, the engine keeps the logits on the host (no `eval_picks()`, no card picks), calls
+   `on_logits` before `Sampler::pick` and `on_picked` after, and runs without guessed tokens at first, since a
+   window's rows would each need their own path. `on_rewind` goes where the sequence is reset or cut back, and
+   `finish` where an answer ends.
+4. **Measure** the cost per token with a file of many records, and check the first records on a real mistake.
 
 ## Open choices
 
