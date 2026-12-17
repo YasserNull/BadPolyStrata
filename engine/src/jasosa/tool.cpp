@@ -8,7 +8,10 @@
 #include "text.hpp"
 #include "trace.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <map>
+#include <sstream>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -34,7 +37,8 @@ const char* const kUsage =
     "  jasosa_tool calibrate FILE.jssa RECORD [--fire TRACE.jstr:STEP]... [--quiet TRACE.jstr:STEP]...\n"
     "      set the record's threshold between the paths it must fire on and those it must stay quiet on\n"
     "  jasosa_tool find --trace T.jstr --model M.gguf --prompt TEXT --expect REGEX [--gap 2.0] [--max-steps 40]\n"
-    "                   [--run F.jssa] [--loop N:C] [--max-new 4096] [--from S] [--to S] [--full-answer] [--no-think] [--include-plain] [--dry-run] [--bin strata-poly]\n"
+    "                   [--run F.jssa] [--loop N:C] [--max-new 4096] [--from S] [--to S] [--full-answer] [--no-think] [--include-plain] [--dry-run] [--separate] [--trial-max-new 1500]\n"
+    "                   [--bin strata-poly]\n"
     "      for each step of the thinking whose top-2 gap is small: resume from there with the second choice forced\n"
     "      (strata-poly --resume-ids, a jasosa run, STRATA_GPU_EXPERTS as in the environment), stop after the answer's\n"
     "      first paragraph (not with --full-answer) and say whether the answer matches REGEX;\n"
@@ -217,7 +221,8 @@ int find_cmd(const std::vector<std::string>& a) {
     std::string trace_path, model, prompt, expect, bin, run_file, loop;
     float gap = 2.f;
     long long max_steps = 40, max_new = 4096, from = 0, to = -1;
-    bool plain = false, dry_run = false;
+    bool plain = false, dry_run = false, separate = false;
+    long long trial_max_new = 1500;
     bool early = true, think = true;
     for (size_t i = 1; i < a.size(); ++i) {
         const auto val = [&]() -> const std::string& {
@@ -240,6 +245,8 @@ int find_cmd(const std::vector<std::string>& a) {
         else if (a[i] == "--no-think") think = false;
         else if (a[i] == "--include-plain") plain = true;
         else if (a[i] == "--dry-run") dry_run = true;
+        else if (a[i] == "--separate") separate = true;
+        else if (a[i] == "--trial-max-new") trial_max_new = number(val(), "--trial-max-new");
         else usage_error("unknown option " + a[i]);
     }
     if (trace_path.empty() || model.empty() || prompt.empty() || expect.empty())
@@ -264,6 +271,83 @@ int find_cmd(const std::vector<std::string>& a) {
         for (const FindCandidate& c : cands)
             std::printf("%6zu  %-16s %-16s %6.2f  %s\n", c.step, tok(&v, c.picked).c_str(), tok(&v, c.alt).c_str(), c.gap, "-");
         std::printf("dry run: %zu candidates, no trials run\n", cands.size());
+        return 0;
+    }
+    if (!separate) {
+        // one strata-poly process for every candidate (--trials): the run's picks go through once, and each trial starts
+        // from the state saved at its step.  The trials run without the spy and the loop setting, so those need --separate.
+        if (!run_file.empty() || !loop.empty()) usage_error("--run and --loop need --separate: the trials run without them");
+        if (cands.empty()) {
+            std::printf("dry run or no candidates: nothing to trial\n");
+            return 0;
+        }
+        size_t last = 0;
+        for (const FindCandidate& c : cands) last = std::max(last, c.step);
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("jasosa_trials_" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(dir);
+        {
+            std::ofstream f(dir / "trials.txt");
+            for (size_t i = 0; i <= last; ++i) f << picked[i] << (i < last ? ',' : '\n');
+            for (const FindCandidate& c : cands) f << c.step << ' ' << c.alt << '\n';
+        }
+        std::string cmd = shell_quote(bin) + " --model " + shell_quote(model) + " --prompt " + shell_quote(prompt) + " --trials " +
+                          shell_quote((dir / "trials.txt").string()) + " --trial-max-new " + std::to_string(trial_max_new);
+        if (!early) cmd += " --trial-full";
+        if (!think) cmd += " --no-think";
+        cmd += " 2>" + shell_quote((dir / "err").string());
+        std::printf("one strata-poly process runs all of them; each trial is capped at %lld new tokens and ends at a loop%s\n", trial_max_new,
+                    early ? ", or after the answer's first paragraph" : "");
+        std::fflush(stdout);
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string out;
+        if (FILE* p = popen(cmd.c_str(), "r")) {
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+            pclose(p);
+        }
+        const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::map<size_t, std::string> lines;
+        std::istringstream in(out);
+        for (std::string line; std::getline(in, line);)
+            if (line.rfind("TRIAL ", 0) == 0) {
+                std::istringstream head(line);
+                std::string tag;
+                size_t step = 0;
+                head >> tag >> step;
+                lines[step] = line;
+            }
+        int fixed_n = 0;
+        for (const FindCandidate& c : cands) {
+            const auto it = lines.find(c.step);
+            if (it == lines.end()) {
+                std::printf("%6zu  %-16s %-16s %6.2f  %-5s  (no TRIAL line: see %s)\n", c.step, v.show(c.picked).c_str(), v.show(c.alt).c_str(),
+                            c.gap, "no", (dir / "err").string().c_str());
+                continue;
+            }
+            std::istringstream row(it->second);
+            std::string tag, end_reason, w;
+            size_t step = 0, ntok = 0;
+            int alt_id = -1;
+            double ms = 0.0;
+            row >> tag >> step >> alt_id >> end_reason >> ntok >> ms;
+            std::vector<int32_t> ids;
+            row >> w;
+            if (w != "-") {
+                ids.push_back((int32_t) std::stol(w));
+                while (row >> w) ids.push_back((int32_t) std::stol(w));
+            }
+            const std::string ans = answer_of(v.decode(ids));
+            const bool fixed = !ans.empty() && std::regex_search(ans, re);
+            fixed_n += fixed;
+            std::string shown = ans.empty() ? "(thinking not closed)" : ans;
+            for (char& ch : shown) if (ch == '\n') ch = ' ';
+            if (shown.size() > 60) shown = shown.substr(0, 60) + "...";
+            std::printf("%6zu  %-16s %-16s %6.2f  %-5s  [%s, %zu tok, %.1f s] %s\n", c.step, v.show(c.picked).c_str(), v.show(c.alt).c_str(),
+                        c.gap, fixed ? "yes" : "no", end_reason.c_str(), ntok, ms / 1000.0, shown.c_str());
+        }
+        std::printf("%zu steps tried, %d fixed, %.0f s in all (one process; %.1f s a step)\n", cands.size(), fixed_n, total,
+                    total / (double) cands.size());
         return 0;
     }
     const auto t0 = std::chrono::steady_clock::now();
