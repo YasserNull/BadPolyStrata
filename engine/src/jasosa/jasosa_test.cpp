@@ -837,6 +837,7 @@ void test_find() {
     check(std::fabs(c[2].gap - 1.5f) < 1e-5f && std::fabs(c[0].gap + 0.1f) < 1e-5f, "find: the gap is picked minus alternative");
     c = find_candidates(t, 2.f, 99, 2);
     check(c.size() == 2 && c[1].step == 0, "find: capped at max_steps");
+    check(find_candidates(t, 2.f, 99, 40, 1, 3).size() == 1 && find_candidates(t, 2.f, 99, 40, 1, 3)[0].step == 2, "find: --from and --to");
     check(find_candidates(t, 0.2f, 99, 40).size() == 1 && find_candidates(t, 2.f, -1, 40).size() == 5, "find: the gap limit, and every step without a think id");
     check(answer_of("abc</think>\n\n 3 sisters. \n") == "3 sisters." && answer_of("no end of thinking").empty() && answer_of("x</think>\n\n").empty(),
           "find: the answer after </think>, trimmed");

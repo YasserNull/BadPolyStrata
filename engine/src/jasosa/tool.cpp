@@ -34,7 +34,7 @@ const char* const kUsage =
     "  jasosa_tool calibrate FILE.jssa RECORD [--fire TRACE.jstr:STEP]... [--quiet TRACE.jstr:STEP]...\n"
     "      set the record's threshold between the paths it must fire on and those it must stay quiet on\n"
     "  jasosa_tool find --trace T.jstr --model M.gguf --prompt TEXT --expect REGEX [--gap 2.0] [--max-steps 40]\n"
-    "                   [--run F.jssa] [--loop N:C] [--max-new 4096] [--full-answer] [--no-think] [--bin strata-poly]\n"
+    "                   [--run F.jssa] [--loop N:C] [--max-new 4096] [--from S] [--to S] [--full-answer] [--no-think] [--bin strata-poly]\n"
     "      for each step of the thinking whose top-2 gap is small: resume from there with the second choice forced\n"
     "      (strata-poly --resume-ids, a jasosa run, STRATA_GPU_EXPERTS as in the environment), stop after the answer's\n"
     "      first paragraph (not with --full-answer) and say whether the answer matches REGEX\n"
@@ -215,7 +215,7 @@ int calibrate_cmd(const std::vector<std::string>& a) {
 int find_cmd(const std::vector<std::string>& a) {
     std::string trace_path, model, prompt, expect, bin, run_file, loop;
     float gap = 2.f;
-    long long max_steps = 40, max_new = 4096;
+    long long max_steps = 40, max_new = 4096, from = 0, to = -1;
     bool early = true, think = true;
     for (size_t i = 1; i < a.size(); ++i) {
         const auto val = [&]() -> const std::string& {
@@ -229,6 +229,8 @@ int find_cmd(const std::vector<std::string>& a) {
         else if (a[i] == "--gap") gap = real(val(), "--gap");
         else if (a[i] == "--max-steps") max_steps = number(val(), "--max-steps");
         else if (a[i] == "--max-new") max_new = number(val(), "--max-new");
+        else if (a[i] == "--from") from = number(val(), "--from");
+        else if (a[i] == "--to") to = number(val(), "--to");
         else if (a[i] == "--bin") bin = val();
         else if (a[i] == "--run") run_file = val();
         else if (a[i] == "--loop") loop = val();
@@ -248,7 +250,7 @@ int find_cmd(const std::vector<std::string>& a) {
     const std::string original = answer_of(v.decode(picked));
     std::printf("trace %s: %zu steps; its own answer %s /%s/\n", trace_path.c_str(), t.steps.size(),
                 !original.empty() && std::regex_search(original, re) ? "matches" : "does not match", expect.c_str());
-    const std::vector<FindCandidate> cands = find_candidates(t, gap, think_end, (size_t) max_steps);
+    const std::vector<FindCandidate> cands = find_candidates(t, gap, think_end, (size_t) max_steps, (size_t) from, to < 0 ? (size_t) -1 : (size_t) to);
     std::printf("%zu steps in the thinking with a gap of at most %.2f to the second choice (the %lld smallest gaps), each resumed with the second choice forced%s\n",
                 cands.size(), gap, max_steps, early ? ", stopped after the answer's first paragraph" : "");
     std::printf("%6s  %-16s %-16s %6s  %-5s  answer\n", "step", "picked", "tried", "gap", "fixed");
