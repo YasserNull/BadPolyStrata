@@ -5,7 +5,8 @@ set(POLY_JASOSA_SOURCES
   src/poly/jasosa/key.cpp
   src/poly/jasosa/fingerprint.cpp
   src/poly/jasosa/trace.cpp
-  src/poly/jasosa/spy.cpp)
+  src/poly/jasosa/spy.cpp
+  src/poly/jasosa/calibrate.cpp)
 if(STRATA_BUILD_TESTS OR STRATA_BUILD_POLY)
   add_library(poly_jasosa STATIC ${POLY_JASOSA_SOURCES})
   target_include_directories(poly_jasosa PUBLIC src/poly/jasosa)
