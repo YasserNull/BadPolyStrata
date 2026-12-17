@@ -5,11 +5,14 @@
 #include "jasosa.hpp"
 #include "fingerprint.hpp"
 #include "key.hpp"
+#include "spy.hpp"
 #include "trace.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <random>
 #include <stdexcept>
@@ -246,6 +249,177 @@ void test_trace() {
     check(throws([&] { rec.on_logits(5, lg.data(), n_vocab); }), "going back without a rewind is a bug, and loud");
 }
 
+std::vector<float> mix(const std::vector<float>& a, float wa, const std::vector<float>& b, float wb) {
+    std::vector<float> v(a.size());
+    for (size_t i = 0; i < v.size(); ++i) v[i] = wa * a[i] + wb * b[i];
+    return v;
+}
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+// Runs one position through the spy: the output row, then the logits; returns the logits after.
+std::vector<float> run(Spy& spy, int64_t pos, const std::vector<float>& out_row, int n_vocab,
+                       const std::vector<float>* mid_row = nullptr, const std::vector<int32_t>& experts = {}) {
+    if (mid_row && spy.wants_layer(20)) spy.on_hidden(20, pos, mid_row->data(), (int) mid_row->size());
+    if (spy.wants_layer(kOutputLayer)) spy.on_hidden(kOutputLayer, pos, out_row.data(), (int) out_row.size());
+    if (spy.wants_routes() && !experts.empty()) spy.on_route(20, pos, experts.data(), (int) experts.size());
+    std::vector<float> logits((size_t) n_vocab);
+    for (int i = 0; i < n_vocab; ++i) logits[(size_t) i] = 0.01f * (float) i;
+    spy.on_logits(pos, logits.data(), n_vocab);
+    return logits;
+}
+
+std::vector<float> plain_logits(int n_vocab) {
+    std::vector<float> logits((size_t) n_vocab);
+    for (int i = 0; i < n_vocab; ++i) logits[(size_t) i] = 0.01f * (float) i;
+    return logits;
+}
+
+void test_spy() {
+    std::mt19937 rng(4);
+    const int n_embd = 256, n_vocab = 100;
+    const Header h{1234, (uint32_t) n_embd, (uint32_t) n_vocab};
+
+    // No file: the spy asks for nothing and touches nothing.
+    Spy none(Fingerprints{h, {}});
+    check(!none.wants_layer(kOutputLayer) && !none.wants_layer(0) && !none.wants_routes(), "an empty spy wants nothing");
+    const auto r0 = run(none, 0, random_row(rng, n_embd), n_vocab);
+    check(same_bits(r0, plain_logits(n_vocab)) && none.last_fires().empty(), "an empty spy leaves the logits bit for bit");
+
+    // The mistake: the same token after two prompts.  The row holds the token's part and the prompt's part.
+    const auto token_part = random_row(rng, n_embd);
+    const auto write_c = random_row(rng, n_embd);       // "write C code"
+    const auto write_this = random_row(rng, n_embd);    // "write import stdio.h"
+    const auto wrong = mix(token_part, 1.f, write_c, 1.f);
+    const auto asked = mix(token_part, 1.f, write_this, 1.f);
+
+    Record rec;
+    rec.bad_token = 42;
+    rec.alt_token = 43;
+    rec.threshold = 0.9f;
+    rec.strength = 8.f;
+    rec.keys.push_back(quantize(wrong.data(), n_embd, kOutputLayer));
+    Spy spy(Fingerprints{h, {rec}});
+    check(spy.wants_layer(kOutputLayer) && !spy.wants_layer(20) && !spy.wants_routes(), "the spy wants its key's layer");
+
+    const auto fired = run(spy, 5, wrong, n_vocab);
+    check(spy.last_fires().size() == 1 && spy.last_fires()[0].gate > 0.95f, "the same path fires the neuron");
+    const auto base = plain_logits(n_vocab);
+    check(fired[42] < base[42] - 7.f && fired[43] > base[43] + 3.5f, "the bad token goes down, the alternative up");
+    int changed = 0;
+    for (int i = 0; i < n_vocab; ++i) changed += fired[(size_t) i] != base[(size_t) i];
+    check(changed == 2, "only the two tokens change");
+
+    const auto other = run(spy, 6, asked, n_vocab);
+    check(spy.last_fires().empty() && same_bits(other, base), "the same token after another prompt: nothing changes");
+    check(same_bits(run(spy, 7, random_row(rng, n_embd), n_vocab), base), "an unrelated row: nothing changes");
+
+    // The gate grows from the threshold: a path a little off fires less.
+    const auto near = mix(wrong, 1.f, random_row(rng, n_embd), 0.3f);
+    const auto weaker = run(spy, 8, near, n_vocab);
+    check(spy.last_fires().size() == 1 && spy.last_fires()[0].gate < 0.95f && weaker[42] > fired[42],
+          "a nearer-the-threshold path fires less");
+
+    // On the logits of another position than the one seen, nothing happens.
+    spy.on_hidden(kOutputLayer, 9, wrong.data(), n_embd);
+    auto lg = plain_logits(n_vocab);
+    spy.on_logits(10, lg.data(), n_vocab);
+    check(same_bits(lg, base), "a row seen at another position is not used");
+    spy.on_hidden(kOutputLayer, 11, wrong.data(), n_embd);
+    spy.on_rewind(11);
+    lg = plain_logits(n_vocab);
+    spy.on_logits(11, lg.data(), n_vocab);
+    check(same_bits(lg, base), "a rewind forgets what was seen");
+
+    // Two keys: both layers must be seen and match.
+    const auto mid = random_row(rng, n_embd);
+    Record two = rec;
+    two.keys.push_back(quantize(mid.data(), n_embd, 20));
+    Spy spy2(Fingerprints{h, {two}});
+    check(spy2.wants_layer(20) && spy2.wants_layer(kOutputLayer), "a two-key record wants both layers");
+    run(spy2, 1, wrong, n_vocab, &mid);
+    check(spy2.last_fires().size() == 1, "both layers match: fires");
+    run(spy2, 2, wrong, n_vocab, nullptr);
+    check(spy2.last_fires().empty(), "a layer not seen: no fire on half a path");
+    const auto mid_other = random_row(rng, n_embd);
+    run(spy2, 3, wrong, n_vocab, &mid_other);
+    check(spy2.last_fires().empty(), "one layer off: the mean falls under the threshold");
+
+    // The route.
+    Record routed = rec;
+    routed.route = {{20, 5}, {20, 77}};
+    Spy spy3(Fingerprints{h, {routed}});
+    check(spy3.wants_routes(), "a record with a route wants routes");
+    run(spy3, 1, wrong, n_vocab, nullptr, {5, 77, 3});
+    check(spy3.last_fires().size() == 1, "the experts on the path: fires");
+    run(spy3, 2, wrong, n_vocab, nullptr, {5, 9, 3});
+    check(spy3.last_fires().size() == 1, "half the experts (min_route_overlap 0.5): fires");
+    run(spy3, 3, wrong, n_vocab, nullptr, {1, 2, 3});
+    check(spy3.last_fires().empty(), "other experts: no fire");
+
+    // max_fire: the strongest act, the rest do not.
+    Fingerprints many{h, {}};
+    for (int i = 0; i < 6; ++i) {
+        Record x = rec;
+        x.bad_token = 50 + i;
+        x.alt_token = -1;
+        x.threshold = 0.5f + 0.05f * (float) i;
+        many.records.push_back(x);
+    }
+    SpyConfig cfg;
+    cfg.max_fire = 2;
+    Spy spy4(many, cfg);
+    const auto capped = run(spy4, 1, wrong, n_vocab);
+    check(spy4.last_fires().size() == 2 && spy4.last_fires()[0].record == 0 && spy4.last_fires()[1].record == 1,
+          "max_fire keeps the strongest");
+    check(capped[52] == base[52] && capped[50] < base[50], "only the kept neurons act");
+
+    SpyConfig bad_cfg;
+    bad_cfg.probe = 0;
+    check(throws([&] { Spy x(Fingerprints{h, {}}, bad_cfg); }), "a config out of range is refused");
+    Record broken = rec;
+    broken.bad_token = n_vocab;
+    check(throws([&] { Spy x(Fingerprints{h, {broken}}); }), "a broken record is refused at load");
+}
+
+void test_spy_index() {
+    std::mt19937 rng(5);
+    const int n_embd = 64, n_vocab = 4000, n = 2000;
+    const Header h{1, (uint32_t) n_embd, (uint32_t) n_vocab};
+    Fingerprints f{h, {}};
+    std::vector<std::vector<float>> rows;
+    for (int i = 0; i < n; ++i) {
+        rows.push_back(random_row(rng, n_embd));
+        Record r;
+        r.bad_token = i;
+        r.threshold = 0.95f;
+        r.keys.push_back(quantize(rows.back().data(), n_embd, kOutputLayer));
+        f.records.push_back(std::move(r));
+    }
+    Spy spy(f);
+    size_t looked = 0;
+    int found = 0, fired_right = 0;
+    for (int q = 0; q < 300; ++q) {
+        const int i = (q * 7) % n;
+        auto row = mix(rows[(size_t) i], 1.f, random_row(rng, n_embd), 0.1f);
+        std::vector<float> unit_row(row);
+        double nn = 0.0;
+        for (float x : unit_row) nn += (double) x * x;
+        for (float& x : unit_row) x = (float) (x / std::sqrt(nn));
+        const auto c = spy.candidates(kOutputLayer, unit_row.data());
+        looked += c.size();
+        found += std::find(c.begin(), c.end(), (size_t) i) != c.end();
+        run(spy, q, row, n_vocab);
+        fired_right += spy.last_fires().size() == 1 && spy.last_fires()[0].record == (size_t) i;
+    }
+    check(found == 300, "the index finds the matching record every time");
+    check(fired_right == 300, "and only that one fires");
+    check(looked / 300 < (size_t) n / 4, "the index looks at far fewer records than all of them");
+    std::printf("  index: %zu of %d records looked at per token on average\n", looked / 300, n);
+}
+
 }  // namespace
 
 int main() {
@@ -253,6 +427,8 @@ int main() {
     test_keys();
     test_fingerprint_file();
     test_trace();
+    test_spy();
+    test_spy_index();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }
