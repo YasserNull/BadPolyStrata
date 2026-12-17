@@ -8,7 +8,8 @@ For each question it runs strata-poly greedy, thinking on, --max-new 4096, with 
 STRATA_JASOSA_TRACE file (thrown away) so the engine takes its one-token-at-a-time path in both runs:
   1. without the spy, and compares the token ids with expected/<id>.ids (a mismatch means the build, the card or the
      expert count differs from the one the baselines came from: meta.json says which; this is not a spy failure);
-  2. with the spy (both.jssa), and checks N (how many tokens the spy acted on) and the final answer.
+  2. with the spy (both.jssa) and then again with STRATA_JASOSA_LOOP=24:4 on top (the loop guard: a control and a fixer
+     must come out the same as the spy run; a loop question must finish within 4096 tokens with its answer), and checks N (how many tokens the spy acted on) and the final answer.
 A control (expect_n 0) must give the same tokens as the run without the spy.  A fixer (expect_n 1) must give the
 right answer; spy_text "strict" also keeps its tokens equal to expected/<id>.spy.ids, "answer" only checks the answer
 (a fire on a run that was right may change the text).  --quick skips step 1 and compares with the saved baselines.
@@ -42,13 +43,16 @@ def questions():
     for line in open(os.path.join(HERE, "questions.tsv"), encoding="utf-8"):
         if line.startswith("#") or not line.strip():
             continue
-        i, n, mode, rx, name, prompt = line.rstrip("\n").split("\t")
-        rows.append(dict(id=i, n=int(n), mode=mode, rx=rx, name=name, prompt=prompt))
+        i, n, mode, rx, lrx, name, prompt = line.rstrip("\n").split("\t")
+        rows.append(dict(id=i, n=int(n), mode=mode, rx=rx, lrx=lrx, name=name, prompt=prompt))
     return rows
 
 
-def run(args, prompt, record):
+def run(args, prompt, record, loop=False):
     env = dict(os.environ, STRATA_GPU_EXPERTS=str(args.experts))
+    env.pop("STRATA_JASOSA_LOOP", None)
+    if loop:
+        env["STRATA_JASOSA_LOOP"] = args.loop
     env.pop("STRATA_JASOSA_RUN", None)
     if record:
         env["STRATA_JASOSA_RUN"] = record
@@ -63,7 +67,7 @@ def run(args, prompt, record):
     ids = p.stdout.splitlines()[0].strip() if p.stdout else ""
     text = p.stdout.split("--- the answer as text ---", 1)[-1].split("--- end ---")[0]
     m = re.search(r"spy acted on (\d+) of (\d+)", p.stderr)
-    return ids.split(",") if ids else [], text, (int(m.group(1)) if m else None)
+    return ids.split(",") if ids else [], text, (int(m.group(1)) if m else None), p.stderr
 
 
 def first_diff(a, b):
@@ -93,6 +97,7 @@ def main():
     ap.add_argument("--bin", default=os.path.join(ROOT, "build-cuda", "strata-poly"))
     ap.add_argument("--record", default=os.path.join(HERE, "both.jssa"))
     ap.add_argument("--only", default="")
+    ap.add_argument("--loop", default="24:4", help="STRATA_JASOSA_LOOP for the third run of each question")
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--save", action="store_true")
     args = ap.parse_args()
@@ -108,7 +113,7 @@ def main():
             for k, (a, b) in diffs.items():
                 print(f"  {k}: {a} -> {b}")
             print("a baseline mismatch below is probably this, not the spy.\n")
-    rows, failed = [], False
+    rows, failed, looped = [], False, []
     for q in qs:
         t0 = time.time()
         base_path, spy_path = os.path.join(exp, q["id"] + ".ids"), os.path.join(exp, q["id"] + ".spy.ids")
@@ -117,10 +122,12 @@ def main():
             base = saved_base
             base_note = "saved" if base else "none saved"
         else:
-            base, btext, _ = run(args, q["prompt"], None)
+            base, btext, _, _ = run(args, q["prompt"], None)
             base_note = "-" if args.save else ("same as saved" if base == saved_base else
                                                f"DIFFERS from saved at step {first_diff(base, saved_base or [])}")
-        spy, text, n = run(args, q["prompt"], args.record)
+        spy, text, n, _ = run(args, q["prompt"], args.record)
+        lids, ltext, _, lerr = run(args, q["prompt"], args.record, loop=True)
+        lacts = "%d raise, %d block, %d fallback" % (lerr.count("raised </think>"), lerr.count("<|im_end|> was the likeliest"), lerr.count(": fallback,"))
         checks = []
         if base_note.startswith("DIFFERS") or base_note == "none saved":
             checks.append(("baseline", base_note))
@@ -138,7 +145,23 @@ def main():
                 checks.append(("spy text", f"differs from saved at step {first_diff(spy, s)}"))
             elif s is None:
                 checks.append(("spy text", "none saved"))
+        loop_path = os.path.join(exp, q["id"] + ".loop.ids")
+        if q["lrx"] == "SAME":   # the guard must not change a run that is not looping
+            if lids != spy or "loop: the" in lerr:
+                checks.append(("loop", f"the guard changed this run (first diff step {first_diff(spy, lids)}; {lacts})"))
+        else:                    # a loop: it must finish within the token budget and give the answer
+            lclosed = "</think>" in ltext
+            lbody = ltext.split("</think>", 1)[1] if lclosed else ltext
+            if len(lids) >= 4096:
+                checks.append(("loop", f"still running at 4096 tokens ({lacts})"))
+            elif re.search(q["lrx"], lbody) is None:
+                checks.append(("loop", "finished but the answer does not match /%s/" % q["lrx"]))
+            if not args.save and os.path.exists(loop_path) and read_ids(loop_path) != lids:
+                checks.append(("loop text", f"differs from saved at step {first_diff(lids, read_ids(loop_path))}"))
+            looped.append((q["id"], len(lids), lacts, lclosed, lbody.strip()[:240].replace("\n", " ")))
         if args.save:
+            if q["lrx"] != "SAME":
+                open(loop_path, "w").write(",".join(lids) + "\n")
             open(base_path, "w").write(",".join(base) + "\n")
             if q["n"] > 0 and q["mode"] == "strict":
                 open(spy_path, "w").write(",".join(spy) + "\n")
@@ -153,6 +176,10 @@ def main():
     if args.save and not failed:
         json.dump(now, open(os.path.join(HERE, "meta.json"), "w"), indent=2)
         print("saved expected/ and meta.json")
+    if looped:
+        print("\nwith the loop guard on (STRATA_JASOSA_LOOP=%s): tokens, what the guard did, thinking closed, answer text" % args.loop)
+        for i, n_tok, acts, closed, body in looped:
+            print(f"  {i:9s}{n_tok:6d} tokens  ({acts})  {'closed' if closed else 'NOT closed (ended inside the thinking)'}: {body}")
     if any("baseline" in r[6] for r in rows) and saved:
         print("baselines saved under (saved -> now):")
         for k in now:

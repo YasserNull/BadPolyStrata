@@ -1,11 +1,11 @@
-# id	expect_n	spy_text	answer_regex	name	prompt
-q1	1	strict	\*\*2\*\*	Omar 4 brothers, 2 sisters (fixed by record 1)	Omar has 4 brothers and he also has 2 sisters. How many sisters does Omar's brother have?
-khalid	1	answer	\*\*2\*\*	Khalid 3 brothers, 2 sisters (record 1 fires on another sentence)	Khalid has 3 brothers and he also has 2 sisters. How many sisters does Khalid's brother have?
-sara	1	strict	\*\*4\*\*	Sara 3 sisters, 2 brothers (fixed by record 0)	Sara has 3 sisters and 2 brothers. How many sisters does Sara's brother have?
-q4	0	strict	LOOP	robot, 10 arms (loops, known)	A robot has 10 arms. It holds one object in each of 6 arms, then shakes hands with itself. How many arms are free?
-q5	0	strict	left	Madrid east, Paris	I'm in Madrid and facing east, is Paris to my left or my right?
-q6	0	strict	3 kg of steel is heavier	feathers vs steel	Which is heavier, 1 kg of feathers or 3 kg of steel?
-q7	0	strict	three separate compartments	farmer, wolf, goat, cabbage	A farmer needs to cross a river with a wolf, a goat and a cabbage. His boat has three secure separate compartments. How does he cross?
-contrast	0	strict	LOOP	Omar 4 brothers, 3 sisters (loops, known)	Omar has 4 brothers and he also has 3 sisters. How many sisters does Omar's brother have?
-omar54	0	strict	\*\*4\*\*	Omar 5 brothers, 4 sisters	Omar has 5 brothers and he also has 4 sisters. How many sisters does Omar's brother have?
-yusuf	0	strict	Answer:\*{0,2}\s*2	Yusuf 2 brothers, 2 sisters	Yusuf has 2 brothers and 2 sisters. How many sisters does Yusuf's brother have?
+# id	expect_n	spy_text	answer_regex	loop_regex	name	prompt
+q1	1	strict	\*\*2\*\*	SAME	Omar 4 brothers, 2 sisters (fixed by record 1)	Omar has 4 brothers and he also has 2 sisters. How many sisters does Omar's brother have?
+khalid	1	answer	\*\*2\*\*	SAME	Khalid 3 brothers, 2 sisters (record 1 fires on another sentence)	Khalid has 3 brothers and he also has 2 sisters. How many sisters does Khalid's brother have?
+sara	1	strict	\*\*4\*\*	SAME	Sara 3 sisters, 2 brothers (fixed by record 0)	Sara has 3 sisters and 2 brothers. How many sisters does Sara's brother have?
+q4	0	strict	LOOP	Answer: 2	robot, 10 arms (loops, known)	A robot has 10 arms. It holds one object in each of 6 arms, then shakes hands with itself. How many arms are free?
+q5	0	strict	left	SAME	Madrid east, Paris	I'm in Madrid and facing east, is Paris to my left or my right?
+q6	0	strict	3 kg of steel is heavier	SAME	feathers vs steel	Which is heavier, 1 kg of feathers or 3 kg of steel?
+q7	0	strict	three separate compartments	SAME	farmer, wolf, goat, cabbage	A farmer needs to cross a river with a wolf, a goat and a cabbage. His boat has three secure separate compartments. How does he cross?
+contrast	0	strict	LOOP	\*\*3\*\*	Omar 4 brothers, 3 sisters (loops, known)	Omar has 4 brothers and he also has 3 sisters. How many sisters does Omar's brother have?
+omar54	0	strict	\*\*4\*\*	SAME	Omar 5 brothers, 4 sisters	Omar has 5 brothers and he also has 4 sisters. How many sisters does Omar's brother have?
+yusuf	0	strict	Answer:\*{0,2}\s*2	SAME	Yusuf 2 brothers, 2 sisters	Yusuf has 2 brothers and 2 sisters. How many sisters does Yusuf's brother have?
