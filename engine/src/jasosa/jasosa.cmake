@@ -12,6 +12,7 @@ set(POLY_JASOSA_SOURCES
   src/jasosa/resume.cpp
   src/jasosa/answer.cpp
   src/jasosa/find.cpp
+  src/jasosa/steplog.cpp
   src/jasosa/text.cpp)
 if(STRATA_BUILD_TESTS OR STRATA_BUILD_POLY)
   add_library(poly_jasosa STATIC ${POLY_JASOSA_SOURCES})

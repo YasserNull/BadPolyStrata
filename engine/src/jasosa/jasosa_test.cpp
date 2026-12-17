@@ -10,6 +10,7 @@
 #include "answer.hpp"
 #include "find.hpp"
 #include "key.hpp"
+#include "steplog.hpp"
 #include "loop.hpp"
 #include "resume.hpp"
 #include "spy.hpp"
@@ -842,6 +843,52 @@ void test_find() {
     check(shell_quote("it's a \"test\" $x") == "'it'\\''s a \"test\" $x'", "find: shell quoting");
 }
 
+void test_steplog() {
+    check(json_escape("a\"b\\c\n\t\x01\xc3") == "a\\\"b\\\\c\\n\\t\\u0001\\u00c3", "steplog: escaping");
+    LogStep s;
+    s.step = 7;
+    s.pos = 107;
+    s.token = 12;
+    s.top = {{12, 20.5f}, {13, 19.25f}};
+    s.scores = {0.5f, 0.9984f};
+    s.fires = {{1, 0.9984f, 0.98f}};
+    s.guard = {true, true, false, 1, 0, 2};
+    const auto text = [](int32_t id) { return id == 12 ? std::string("a \"q\"\n") : std::string("t") + std::to_string(id); };
+    const std::string line = step_line(s, text);
+    const LoggedStep r = parse_step_line(line);
+    check(r.step == 7 && r.pos == 107 && r.token == 12 && r.text == "a \"q\"\n" && r.top.size() == 2 && r.top[1].token == 13 &&
+              std::fabs(r.top[1].logit - 19.25f) < 1e-3f && r.n_fires == 1 && r.scores.size() == 2 && r.guard == "armed",
+          "steplog: a line is read back");
+    check(line.find('\n') == std::string::npos && line.find("\"guard\"") != std::string::npos, "steplog: one line, with the guard");
+    LogStep none = s;
+    none.guard = {};
+    check(step_line(none, nullptr).find("guard") == std::string::npos && step_line(none, nullptr).find("text") == std::string::npos,
+          "steplog: no guard and no text when there are none");
+    check(throws([&] { (void) parse_step_line("{\"step\":1"); }) && throws([&] { (void) parse_step_line("{}"); }), "steplog: a bad line is refused");
+    // diff
+    const auto mk = [&](int64_t step, int32_t tok) {
+        LoggedStep l;
+        l.step = step;
+        l.token = tok;
+        l.text = "t" + std::to_string(tok);
+        l.top = {{tok, 10.f}, {99, 9.f}};
+        return l;
+    };
+    std::vector<LoggedStep> a, b;
+    for (int i = 0; i < 6; ++i) a.push_back(mk(100 + i, i));
+    b = a;
+    check(diff_runs(a, b).find("same tokens") != std::string::npos, "diff: equal runs");
+    b[3].token = 50;
+    b[3].text = "t50";
+    b[3].n_fires = 1;
+    const std::string d = diff_runs(a, b, 2, 2);
+    check(d.find("first different step: 103") != std::string::npos && d.find("t3") != std::string::npos && d.find("t50") != std::string::npos &&
+              d.find("SPY") != std::string::npos && d.find("    101 |") != std::string::npos && d.find("    100 |") == std::string::npos,
+          "diff: starts at the first different step, with the context and the rows asked for");
+    std::vector<LoggedStep> shorter(a.begin(), a.begin() + 4);   // B stops early: the first step it lacks differs
+    check(diff_runs(a, shorter).find("first different step: 104") != std::string::npos, "diff: a run that stops early differs where it stops");
+}
+
 int main() {
     test_model_id();
     test_keys();
@@ -855,6 +902,7 @@ int main() {
     test_resume();
     test_answer_stop();
     test_find();
+    test_steplog();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }

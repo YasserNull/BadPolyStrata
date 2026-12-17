@@ -6144,6 +6144,10 @@ int main(int argc, char** argv) {
                                      (uint32_t) engine.n_embd(), (uint32_t) engine.n_vocab()};
             ss.jasosa = jas::Hook::make(js, header);
             if (js.loop) ss.jasosa->attach_loop(jas::loop_tokens(jas::Vocab::load(o.model)));   // the guard reads the GGUF's vocabulary
+            if (!js.log_file.empty()) {   // the step log gets the tokens' text from the GGUF's vocabulary
+                const auto lv = std::make_shared<jas::Vocab>(jas::Vocab::load(o.model));
+                ss.jasosa->set_log([lv](int32_t id) { return lv->decode(id); }, (int64_t) resumed.size());
+            }
             ss.jasosa->seed_loop(resumed, (int64_t) resume_prompt_len);   // a resumed run: the guard knows the earlier tokens
             ss.jasosa->require(jas::EngineGives{{jas::kOutputLayer}, false});   // the output row; no routes yet
             engine.keep_out_row(true);
