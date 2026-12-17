@@ -90,6 +90,8 @@ STRATA_JASOSA_LAYERS=20,30,out    the layers the trace keeps (default: out, the 
 
 Both can be set together, to check with the spy on whether a new record fixes the answer.
 
+For greedy runs that repeat (a trace and a run of the same prompt must match), start strata-poly with `STRATA_GPU_EXPERTS=N`, an N the card holds (1800 for the 6.5 GB mini model on a 6 GB card): the number of experts the card holds otherwise depends on the free VRAM at that moment.
+
 ## The `.jssa` file (version 1)
 
 Little-endian. A header, the records, and a CRC-32 of everything before it.
