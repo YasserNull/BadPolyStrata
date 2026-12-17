@@ -578,7 +578,8 @@ print(r.choices[0].message.content)
 - **`chat_template_caps`** (llama.cpp's field names) is checked by rendering small requests when the template loads. A rejected
   feature is `false`. `supports_tools`, `supports_tool_calls`, `supports_parallel_tool_calls`, `supports_system_role` and
   `supports_preserve_reasoning` are hints for clients, not a promise that the model follows a request. Zed's llama.cpp provider
-  reads this object to offer tools.
+  reads this object to offer tools. With [`thinking_levels`](#config-keys) on, it also has `reasoning_effort_levels`: the
+  thinking levels the server takes for this model (empty when it knows none).
 
 ### Thinking levels: none, low, medium, high
 
@@ -592,6 +593,26 @@ in `chat.py` (`/think low`) or over the API:
 
 Without a setting the model uses its own default, **high**. `none` answers at once. The levels are instructions the model was
 trained with, not a hard token limit.
+
+**Levels for any model (`"thinking_levels": true`, off by default).** `/v1/models` lists levels
+(`supported_reasoning_efforts`) only for Qwen4, Inkling 2 and Hy4-Flash. With this config key the server also reads, when
+the template loads, which levels another model's template takes, and lists them in `/v1/models` and `/props`. Some
+templates (many small Qwen3-style models) only turn thinking on or off with `enable_thinking`. For those each level becomes
+a thinking budget:
+
+| Level | Thinking budget (tokens) |
+| --- | --- |
+| `none`, `minimal` | thinking off |
+| `low` | 1024 |
+| `medium` | 4096 |
+| `high` | 8192 |
+| `xhigh` | 16384 |
+| `max` | 32768 |
+| `unlimited` | no budget |
+
+At the budget the server ends the thinking the same way as [`reasoning_budget_tokens`](#config-keys). A level wins over the
+config's `reasoning_budget_tokens`, and a budget number in the request wins over the level. Without a level the config's
+budget applies, as before.
 
 <a id="config-keys"></a>
 
@@ -609,6 +630,7 @@ key, MCP and program keys are not editable there.
 | --- | --- | --- |
 | `reasoning_effort` | model default (high) | Level for requests that name none. The engine has no such option; `--reasoning-effort` in `"args"` is moved here with a note. A request's level and the shared settings (`POST /settings`) win. |
 | `reasoning_budget_tokens` | `0` (no budget) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
+| `thinking_levels` | off | Lists the thinking levels any model's template takes in `/v1/models` and `/props`, and makes each level a thinking budget for a template that only turns thinking on or off ([Thinking levels](#thinking-levels-none-low-medium-high)). |
 | `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. |
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
 | `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
