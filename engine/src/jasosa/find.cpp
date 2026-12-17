@@ -5,9 +5,10 @@
 
 namespace strata::poly::jasosa {
 
-std::vector<FindCandidate> find_candidates(const Trace& t, float max_gap, int32_t think_end, size_t max_steps) {
+std::vector<FindCandidate> find_candidates(const Trace& t, float max_gap, int32_t think_end, size_t max_steps, size_t from,
+                                           size_t to) {
     std::vector<FindCandidate> out;
-    for (size_t i = 0; i < t.steps.size(); ++i) {
+    for (size_t i = from; i < t.steps.size() && i < to; ++i) {
         const Step& s = t.steps[i];
         if (think_end >= 0 && s.picked == think_end) break;
         if (s.picked < 0) continue;

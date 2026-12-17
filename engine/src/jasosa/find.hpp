@@ -17,8 +17,9 @@ struct FindCandidate {
 };
 
 /// The steps worth trying: before the first pick of `think_end` (the thinking; -1: all steps), with a kept
-/// alternative and a gap of at most `max_gap`, the smallest gaps first (ties by step), at most `max_steps`.
-std::vector<FindCandidate> find_candidates(const Trace& t, float max_gap, int32_t think_end, size_t max_steps);
+/// alternative and a gap of at most `max_gap` (only steps from `from` up to, not including, `to`), the smallest gaps first (ties by step), at most `max_steps`.
+std::vector<FindCandidate> find_candidates(const Trace& t, float max_gap, int32_t think_end, size_t max_steps,
+                                           size_t from = 0, size_t to = (size_t) -1);
 
 /// What follows the first "</think>" of `text` with the white space at both ends cut; "" when there is none.
 std::string answer_of(const std::string& text);
