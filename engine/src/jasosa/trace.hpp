@@ -64,13 +64,31 @@ struct MarkOptions {
     int32_t alt = kAutoAlt;      ///< kAutoAlt: the likeliest kept token that is not the bad one; -1: no alternative
     float threshold = 0.9f;
     float strength = 8.f;
+    bool strength_set = false;   ///< true: use `strength` as given, never the automatic one
+    float margin = 1.f;          ///< automatic strength: how far the alternative should end above every other token
+    float strength_min = 8.f;    ///< automatic strength: never below this
+    float strength_max = 16.f;   ///< automatic strength: never above this
     bool with_route = true;
     std::vector<int> layers;     ///< the step's keys to use; empty: all of them
 };
 
+/// What mark chose, when it chose the strength (an alternative was given and no strength was set).
+struct MarkReport {
+    bool automatic = false;
+    float strength = 0.f;
+    const char* term = "";        ///< "other token", "bad token", "minimum" or "maximum": what set the strength
+    bool has_other = false;       ///< there is a kept token that is neither the bad one nor the alternative
+    float over_other = 0.f;       ///< predicted: the alternative's logit minus the best other token's, at this step
+    float over_bad = 0.f;         ///< predicted: the alternative's logit minus the bad token's, at this step
+    bool capped = false;          ///< the margin could not be reached within strength_max
+};
+
 /// The record that fires at this step's path and lowers the token picked there.  Throws std::invalid_argument when
-/// the step has no picked token or none of the asked layers.
-Record mark(const Step& s, const MarkOptions& o);
+/// the step has no picked token or none of the asked layers.  With an alternative (o.alt >= 0) and no o.strength_set,
+/// the strength is the smallest in [strength_min, strength_max] that puts the alternative o.margin above the best other
+/// kept token at this step (the spy raises it by alt_gain times what it lowers the bad token by); throws when the
+/// alternative is not among the kept tokens.  `report`, if given, says what was chosen.
+Record mark(const Step& s, const MarkOptions& o, MarkReport* report = nullptr);
 
 std::vector<uint8_t> encode(const Trace& t);
 Trace decode_trace(const std::vector<uint8_t>& bytes);

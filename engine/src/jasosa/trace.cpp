@@ -3,9 +3,11 @@
 
 #include "io.hpp"
 #include "key.hpp"
+#include "spy.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace strata::poly::jasosa {
@@ -74,8 +76,9 @@ void TraceRecorder::on_rewind(int64_t pos) {
     s.erase(std::find_if(s.begin(), s.end(), [&](const Step& x) { return x.pos >= pos; }), s.end());
 }
 
-Record mark(const Step& s, const MarkOptions& o) {
+Record mark(const Step& s, const MarkOptions& o, MarkReport* report) {
     if (s.picked < 0) throw std::invalid_argument("jasosa: the step has no picked token to mark");
+    if (report) *report = MarkReport{};
     Record r;
     r.bad_token = s.picked;
     r.threshold = o.threshold;
@@ -92,6 +95,36 @@ Record mark(const Step& s, const MarkOptions& o) {
             }
     } else {
         r.alt_token = o.alt;
+    }
+    if (o.alt >= 0 && !o.strength_set) {
+        const auto find = [&](int32_t t) { return std::find_if(s.top.begin(), s.top.end(), [&](const Candidate& c) { return c.token == t; }); };
+        const auto a = find(o.alt), b = find(s.picked);
+        if (a == s.top.end() || b == s.top.end())
+            throw std::invalid_argument("jasosa: the alternative (or the bad token) is not among the kept top tokens of "
+                                        "this step; give --strength");
+        const float g = SpyConfig{}.alt_gain;
+        float other = -std::numeric_limits<float>::infinity();
+        for (const Candidate& c : s.top)
+            if (c.token != o.alt && c.token != s.picked) other = std::max(other, c.logit);
+        const bool has_other = std::isfinite(other);
+        // the alternative ends at alt + g*S and the bad token at bad - S
+        const float need_other = has_other ? (other - a->logit + o.margin) / g : -1e30f;
+        const float need_bad = (b->logit - a->logit + o.margin) / (1.f + g);
+        float S = std::max(need_other, need_bad);
+        const char* term = need_other >= need_bad ? "other token" : "bad token";
+        bool capped = false;
+        if (S < o.strength_min) { S = o.strength_min; term = "minimum"; }
+        if (S > o.strength_max) { S = o.strength_max; term = "maximum"; capped = true; }
+        r.strength = S;
+        if (report) {
+            report->automatic = true;
+            report->strength = S;
+            report->term = term;
+            report->has_other = has_other;
+            report->over_other = has_other ? a->logit + g * S - other : 0.f;
+            report->over_bad = a->logit + g * S - (b->logit - S);
+            report->capped = capped && (S < std::max(need_other, need_bad));
+        }
     }
     if (o.with_route) r.route = s.route;
     return r;

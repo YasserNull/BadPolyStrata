@@ -23,7 +23,7 @@ const char* const kUsage =
     "  jasosa_tool show TRACE.jstr [--model M.gguf]\n"
     "      every step: its position, the token picked, the layers kept, the experts, the likeliest tokens;\n"
     "      with --model their text too, and the trace's whole text at the end\n"
-    "  jasosa_tool mark TRACE.jstr STEP --out FILE.jssa [--alt ID|none] [--strength S] [--threshold T]\n"
+    "  jasosa_tool mark TRACE.jstr STEP --out FILE.jssa [--alt ID|none] [--strength S] [--margin M] [--threshold T]\n"
     "                   [--layers L,L|out] [--no-route] [--model M.gguf]\n"
     "      the step where the wrong reasoning started, as a record added to FILE.jssa (made if missing)\n"
     "  jasosa_tool calibrate FILE.jssa RECORD [--fire TRACE.jstr:STEP]... [--quiet TRACE.jstr:STEP]...\n"
@@ -119,7 +119,10 @@ int mark_cmd(const std::vector<std::string>& a) {
         else if (a[i] == "--alt") {
             const std::string& v = val();
             o.alt = v == "none" ? -1 : (int32_t) number(v, "--alt");
-        } else if (a[i] == "--strength") o.strength = real(val(), "--strength");
+        } else if (a[i] == "--strength") {
+            o.strength = real(val(), "--strength");
+            o.strength_set = true;
+        } else if (a[i] == "--margin") o.margin = real(val(), "--margin");
         else if (a[i] == "--threshold") o.threshold = real(val(), "--threshold");
         else if (a[i] == "--layers") o.layers = parse_layers(val());
         else if (a[i] == "--no-route") o.with_route = false;
@@ -129,7 +132,8 @@ int mark_cmd(const std::vector<std::string>& a) {
     if (out.empty()) usage_error("mark needs --out FILE.jssa");
     const std::unique_ptr<Vocab> v = vocab_of(model);
     const Trace t = load_trace(trace_path);
-    const Record r = mark(step_of(t, step, trace_path), o);
+    MarkReport rep;
+    const Record r = mark(step_of(t, step, trace_path), o, &rep);
     Fingerprints f;
     if (std::filesystem::exists(out)) {
         f = load(out);
@@ -145,6 +149,16 @@ int mark_cmd(const std::vector<std::string>& a) {
                 f.records.size() - 1, out.c_str(), tok(v.get(), r.bad_token).c_str(),
                 r.alt_token < 0 ? "none" : tok(v.get(), r.alt_token).c_str(), r.threshold, r.strength, r.keys.size(),
                 r.route.size());
+    if (rep.automatic) {
+        std::printf("strength %.2f chosen automatically (set by the %s%s): at this step the alternative ends %.2f above the "
+                    "bad token",
+                    rep.strength, rep.term, std::string(rep.term) == "minimum" ? " floor" : "", rep.over_bad);
+        if (rep.has_other) std::printf(" and %.2f above the best other token\n", rep.over_other);
+        else std::printf(" (no other token kept)\n");
+        if (rep.capped)
+            std::printf("warning: the margin %.2f is not reached within the maximum strength %.2f; set --strength or "
+                        "--margin\n", o.margin, o.strength_max);
+    }
     return 0;
 }
 
