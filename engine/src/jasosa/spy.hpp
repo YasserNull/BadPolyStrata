@@ -40,6 +40,8 @@ public:
     void on_rewind(int64_t) override { forget(); }
 
     size_t records() const { return f_.records.size(); }
+    /// Every layer a record has a key at, rising.
+    const std::vector<uint16_t>& layers() const { return layers_; }
     /// The neurons that acted on the last on_logits(), the strongest first.
     const std::vector<Fire>& last_fires() const { return fires_; }
     /// The records the index would look at for this row at `layer` (all of them below brute_below).  For tests and

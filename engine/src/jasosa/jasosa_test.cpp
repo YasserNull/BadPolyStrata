@@ -508,6 +508,38 @@ void test_hook() {
           "the trace keeps the logits as the spy left them");
     hook->finish();
     check(load_trace(trace).steps.size() == 1, "finish writes the trace");
+
+    // what the engine gives today: the output row, no routes
+    const EngineGives out_only{{kOutputLayer}, false};
+    check(throws([&] { hook->require(out_only); }), "a trace layer the engine does not give is refused");
+    check(!throws([&] { hook->require(EngineGives{{20, kOutputLayer}, true}); }), "an engine that gives it all passes");
+    env["STRATA_JASOSA_LAYERS"] = "out";
+    auto out_hook = Hook::make(settings_from_env(get), h);
+    check(!throws([&] { out_hook->require(out_only); }), "output-row keys and trace pass with the output row alone");
+
+    // one turn through before_pick(): the row, then the logits, then the pick
+    std::vector<float> l2((size_t) n_vocab, 0.f);
+    l2[4] = 3.f;
+    l2[5] = 2.f;
+    out_hook->before_pick(7, wrong.data(), n_embd, l2.data(), n_vocab);
+    out_hook->on_picked(7, 5);
+    check(l2[4] < 3.f && out_hook->recorder()->trace().steps.size() == 1 &&
+              out_hook->recorder()->trace().steps[0].pos == 7 && out_hook->recorder()->trace().steps[0].keys.size() == 1,
+          "before_pick feeds the row and fires on the logits");
+    out_hook->on_rewind(0);
+    check(out_hook->recorder()->trace().steps.empty(), "a rewind to the start forgets the steps");
+
+    Record routed = rec;
+    routed.route.push_back(Route{3, 17});
+    save(run, Fingerprints{h, {routed}});
+    env.erase("STRATA_JASOSA_TRACE");
+    auto routed_hook = Hook::make(settings_from_env(get), h);
+    check(throws([&] { routed_hook->require(out_only); }), "a record with a route is refused without routes");
+    Record mid = rec;
+    mid.keys[0].layer = 20;
+    save(run, Fingerprints{h, {mid}});
+    auto mid_hook = Hook::make(settings_from_env(get), h);
+    check(throws([&] { mid_hook->require(out_only); }), "a key at a middle layer is refused without that layer");
     std::filesystem::remove(run);
     std::filesystem::remove(trace);
 }
