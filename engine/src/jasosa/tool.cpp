@@ -211,12 +211,12 @@ int score_cmd(const std::vector<std::string>& a) {
             if (std::isnan(v)) continue;
             if (v > best) { best = v; best_step = n; }
             if (v >= r.threshold) {
-                if (at_or_above < 5) first += " " + std::to_string(n) + "(" + std::to_string(v).substr(0, 6) + ")";
+                first += " " + std::to_string(n) + "(" + std::to_string(v).substr(0, 6) + ")";
                 ++at_or_above;
             }
         }
         std::printf("%s: best %.4f at step %zu; %zu steps at or above %.2f%s\n", a[i].c_str(), best, best_step, at_or_above,
-                    r.threshold, at_or_above ? (" (first:" + first + ")").c_str() : "");
+                    r.threshold, at_or_above ? (" (" + first + ")").c_str() : "");
     }
     return 0;
 }
