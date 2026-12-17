@@ -92,6 +92,8 @@ Both can be set together, to check with the spy on whether a new record fixes th
 
 For greedy runs that repeat (a trace and a run of the same prompt must match), start strata-poly with `STRATA_GPU_EXPERTS=N`, an N the card holds (1800 for the 6.5 GB mini model on a 6 GB card): the number of experts the card holds otherwise depends on the free VRAM at that moment.
 
+The regression set in `regress/` runs ten questions with and without `both.jssa` and checks the answers, N and the tokens: `python3 engine/src/jasosa/regress/run.py` (about 12 minutes on a GTX 1660 Ti at `--experts 1600`). Its saved baselines depend on the card, the build and the expert count (`meta.json` says which, and `run.py` prints both beside each other when they differ); after a build or a card change, run it once with `--save` to write them again.
+
 ## The `.jssa` file (version 1)
 
 Little-endian. A header, the records, and a CRC-32 of everything before it.
