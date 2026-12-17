@@ -73,8 +73,21 @@ Size: one key of 2048 values is about 2 KB in int8. 100,000 records with one key
 | `trace.hpp`, `trace.cpp` | Training mode: `TraceRecorder`, the `.jstr` trace file, and `mark()`. |
 | `spy.hpp`, `spy.cpp` | Runtime mode: `Spy`, the index, and the penalty neurons. |
 | `calibrate.hpp`, `calibrate.cpp` | Sets a record's threshold from paths that must and must not fire. |
+| `hook.hpp`, `hook.cpp` | What the engine will hold: settings from the environment, one `Tap` for both modes. |
 | `tool.cpp` | `jasosa_tool`: show a trace, mark a step, calibrate, list a file. |
 | `jasosa_test.cpp` | Tests. No GPU and no model needed. |
+
+## Turning it on
+
+Nothing changes unless one of these is set (once the engine calls the hook, see "What is next"):
+
+```
+STRATA_JASOSA_RUN=FILE.jssa       runtime mode: load the fingerprints and fire the penalty neurons
+STRATA_JASOSA_TRACE=FILE.jstr     training mode: record every token's path, written when the answer ends
+STRATA_JASOSA_LAYERS=20,30,out    the layers the trace keeps (default: out, the output row)
+```
+
+Both can be set together, to check with the spy on whether a new record fixes the answer.
 
 ## The `.jssa` file (version 1)
 

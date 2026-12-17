@@ -1,0 +1,61 @@
+// src/poly/jasosa/hook.hpp - what an engine holds to run the spy: the settings read from the environment, and one Tap
+// that feeds the spy (runtime mode) and the trace recorder (training mode) together.  With neither set there is no
+// Hook at all, and the engine does what it did without one.
+//
+//   STRATA_JASOSA_RUN=FILE.jssa       runtime mode: load the fingerprints, fire the penalty neurons
+//   STRATA_JASOSA_TRACE=FILE.jstr     training mode: record every token's path, written by finish()
+//   STRATA_JASOSA_LAYERS=20,30,out    the layers the trace keeps (default: out, the output row)
+//
+// Both may be set: training with the spy on is how a person checks that a new record fixes the answer.
+#pragma once
+
+#include "spy.hpp"
+#include "trace.hpp"
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace strata::poly::jasosa {
+
+struct HookSettings {
+    std::string run_file;
+    std::string trace_file;
+    std::vector<int> trace_layers{kOutputLayer};
+    bool on() const { return !run_file.empty() || !trace_file.empty(); }
+};
+
+/// The settings from the environment; `get` stands for std::getenv (tests pass their own).  Throws
+/// std::invalid_argument on a layer list it cannot read.
+HookSettings settings_from_env(const std::function<const char*(const char*)>& get);
+
+class Hook final : public Tap {
+public:
+    /// nullptr when the settings are off.  Throws std::runtime_error when the fingerprints cannot be loaded or were
+    /// made for another model: a spy that was asked for and is not there must not pass for one that found nothing.
+    static std::unique_ptr<Hook> make(const HookSettings& s, const Header& model, SpyConfig cfg = {});
+
+    bool wants_layer(int il) const override;
+    bool wants_routes() const override;
+    void on_hidden(int il, int64_t pos, const float* h, int n_embd) override;
+    void on_route(int il, int64_t pos, const int32_t* experts, int k) override;
+    /// The spy acts first; the trace keeps the logits the token is then picked from.
+    void on_logits(int64_t pos, float* logits, int n_vocab) override;
+    void on_picked(int64_t pos, int32_t token) override;
+    void on_rewind(int64_t pos) override;
+
+    /// Writes the trace, when there is one.  The engine calls it when an answer ends.
+    void finish();
+
+    const Spy* spy() const { return spy_ ? &*spy_ : nullptr; }
+    const TraceRecorder* recorder() const { return rec_ ? &*rec_ : nullptr; }
+
+private:
+    Hook() = default;
+    std::optional<Spy> spy_;
+    std::optional<TraceRecorder> rec_;
+    std::string trace_file_;
+};
+
+}  // namespace strata::poly::jasosa

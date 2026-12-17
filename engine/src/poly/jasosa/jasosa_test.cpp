@@ -5,6 +5,7 @@
 #include "jasosa.hpp"
 #include "calibrate.hpp"
 #include "fingerprint.hpp"
+#include "hook.hpp"
 #include "key.hpp"
 #include "spy.hpp"
 #include "trace.hpp"
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -456,6 +458,59 @@ void test_calibrate() {
           "a firing path without the record's layer is refused");
 }
 
+void test_hook() {
+    std::mt19937 rng(7);
+    const int n_embd = 64, n_vocab = 100;
+    const Header h{99, (uint32_t) n_embd, (uint32_t) n_vocab};
+    std::map<std::string, std::string> env;
+    const auto get = [&](const char* k) -> const char* {
+        auto it = env.find(k);
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+
+    check(!settings_from_env(get).on() && Hook::make(settings_from_env(get), h) == nullptr,
+          "nothing set: no hook, the engine runs as before");
+
+    env["STRATA_JASOSA_LAYERS"] = "20,out";
+    check(settings_from_env(get).trace_layers == std::vector<int>{20, kOutputLayer}, "the layer list is read");
+    env["STRATA_JASOSA_LAYERS"] = "20,,out";
+    check(throws([&] { (void) settings_from_env(get); }), "a layer list it cannot read is refused");
+    env["STRATA_JASOSA_LAYERS"] = "20,out";
+
+    const std::string run = temp_path("hook.jssa"), trace = temp_path("hook.jstr");
+    env["STRATA_JASOSA_RUN"] = run;
+    check(throws([&] { (void) Hook::make(settings_from_env(get), h); }), "a missing fingerprint file fails loudly");
+
+    const auto wrong = random_row(rng, n_embd);
+    Record rec;
+    rec.bad_token = 4;
+    rec.alt_token = 5;
+    rec.keys.push_back(quantize(wrong.data(), n_embd, kOutputLayer));
+    save(run, Fingerprints{h, {rec}});
+    Header other = h;
+    other.model_id = 1;
+    check(throws([&] { (void) Hook::make(settings_from_env(get), other); }), "fingerprints of another model fail loudly");
+
+    env["STRATA_JASOSA_TRACE"] = trace;
+    auto hook = Hook::make(settings_from_env(get), h);
+    check(hook && hook->spy() && hook->recorder(), "both modes at once");
+    check(hook->wants_layer(20) && hook->wants_layer(kOutputLayer) && !hook->wants_layer(3), "the hook wants both sets");
+
+    std::vector<float> logits((size_t) n_vocab, 0.f);
+    logits[4] = 3.f;
+    logits[5] = 2.f;
+    hook->on_hidden(kOutputLayer, 0, wrong.data(), n_embd);
+    hook->on_logits(0, logits.data(), n_vocab);
+    hook->on_picked(0, 5);
+    check(logits[4] < 3.f && hook->spy()->last_fires().size() == 1, "the spy acted on the logits");
+    check(hook->recorder()->trace().steps.size() == 1 && hook->recorder()->trace().steps[0].top[0].token == 5,
+          "the trace keeps the logits as the spy left them");
+    hook->finish();
+    check(load_trace(trace).steps.size() == 1, "finish writes the trace");
+    std::filesystem::remove(run);
+    std::filesystem::remove(trace);
+}
+
 }  // namespace
 
 int main() {
@@ -466,6 +521,7 @@ int main() {
     test_spy();
     test_spy_index();
     test_calibrate();
+    test_hook();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }
