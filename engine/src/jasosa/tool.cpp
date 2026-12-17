@@ -1,13 +1,15 @@
 // src/jasosa/tool.cpp - jasosa_tool: the person's side of training mode.  It shows a trace's steps, makes the
 // step where the wrong reasoning started into a record, sets a record's threshold from other paths, and lists a file.
-// Tokens are ids: this tool has no tokenizer.
+// Tokens are ids; with --model M.gguf show and mark also print their text, from that file's vocabulary (text.hpp).
 #include "calibrate.hpp"
 #include "fingerprint.hpp"
+#include "text.hpp"
 #include "trace.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,10 +20,11 @@ namespace {
 
 const char* const kUsage =
     "usage:\n"
-    "  jasosa_tool show TRACE.jstr\n"
-    "      every step: its position, the token picked, the layers kept, the experts, the likeliest tokens\n"
+    "  jasosa_tool show TRACE.jstr [--model M.gguf]\n"
+    "      every step: its position, the token picked, the layers kept, the experts, the likeliest tokens;\n"
+    "      with --model their text too, and the trace's whole text at the end\n"
     "  jasosa_tool mark TRACE.jstr STEP --out FILE.jssa [--alt ID|none] [--strength S] [--threshold T]\n"
-    "                   [--layers L,L|out] [--no-route]\n"
+    "                   [--layers L,L|out] [--no-route] [--model M.gguf]\n"
     "      the step where the wrong reasoning started, as a record added to FILE.jssa (made if missing)\n"
     "  jasosa_tool calibrate FILE.jssa RECORD [--fire TRACE.jstr:STEP]... [--quiet TRACE.jstr:STEP]...\n"
     "      set the record's threshold between the paths it must fire on and those it must stay quiet on\n"
@@ -70,7 +73,17 @@ const Step& step_of(const Trace& t, long long i, const std::string& path) {
     return t.steps[(size_t) i];
 }
 
-int show(const std::string& path) {
+// A token's id, and its text in [..] when there is a vocabulary
+std::string tok(const Vocab* v, int32_t id) {
+    return v ? std::to_string(id) + "[" + v->show(id) + "]" : std::to_string(id);
+}
+
+std::unique_ptr<Vocab> vocab_of(const std::string& model) {
+    return model.empty() ? nullptr : std::make_unique<Vocab>(Vocab::load(model));
+}
+
+int show(const std::string& path, const std::string& model) {
+    const std::unique_ptr<Vocab> v = vocab_of(model);
     const Trace t = load_trace(path);
     std::printf("trace %s: model %016llx, width %u, vocabulary %u, %zu steps\n", path.c_str(),
                 (unsigned long long) t.header.model_id, t.header.n_embd, t.header.n_vocab, t.steps.size());
@@ -79,9 +92,14 @@ int show(const std::string& path) {
         std::string layers;
         for (const Key& k : s.keys) layers += (layers.empty() ? "" : ",") + layer_name(k.layer);
         std::string top;
-        for (const Candidate& c : s.top) top += " " + std::to_string(c.token) + "(" + std::to_string(c.logit) + ")";
-        std::printf("step %zu  pos %lld  picked %d  layers %s  experts %zu  top%s\n", i, (long long) s.pos, s.picked,
-                    layers.empty() ? "-" : layers.c_str(), s.route.size(), top.c_str());
+        for (const Candidate& c : s.top) top += " " + tok(v.get(), c.token) + "(" + std::to_string(c.logit) + ")";
+        std::printf("step %zu  pos %lld  picked %s  layers %s  experts %zu  top%s\n", i, (long long) s.pos,
+                    tok(v.get(), s.picked).c_str(), layers.empty() ? "-" : layers.c_str(), s.route.size(), top.c_str());
+    }
+    if (v) {
+        std::vector<int32_t> picked;
+        for (const Step& s : t.steps) picked.push_back(s.picked);
+        std::printf("--- the trace as text ---\n%s\n--- end ---\n", v->decode(picked).c_str());
     }
     return 0;
 }
@@ -90,7 +108,7 @@ int mark_cmd(const std::vector<std::string>& a) {
     if (a.size() < 3) usage_error("mark needs a trace and a step");
     const std::string trace_path = a[1];
     const long long step = number(a[2], "STEP");
-    std::string out;
+    std::string out, model;
     MarkOptions o;
     for (size_t i = 3; i < a.size(); ++i) {
         const auto val = [&]() -> const std::string& {
@@ -105,9 +123,11 @@ int mark_cmd(const std::vector<std::string>& a) {
         else if (a[i] == "--threshold") o.threshold = real(val(), "--threshold");
         else if (a[i] == "--layers") o.layers = parse_layers(val());
         else if (a[i] == "--no-route") o.with_route = false;
+        else if (a[i] == "--model") model = val();
         else usage_error("unknown option " + a[i]);
     }
     if (out.empty()) usage_error("mark needs --out FILE.jssa");
+    const std::unique_ptr<Vocab> v = vocab_of(model);
     const Trace t = load_trace(trace_path);
     const Record r = mark(step_of(t, step, trace_path), o);
     Fingerprints f;
@@ -121,8 +141,9 @@ int mark_cmd(const std::vector<std::string>& a) {
     }
     f.records.push_back(r);
     save(out, f);
-    std::printf("record %zu in %s: bad %d, alternative %d, threshold %.3f, strength %.2f, %zu keys, %zu experts\n",
-                f.records.size() - 1, out.c_str(), r.bad_token, r.alt_token, r.threshold, r.strength, r.keys.size(),
+    std::printf("record %zu in %s: bad %s, alternative %s, threshold %.3f, strength %.2f, %zu keys, %zu experts\n",
+                f.records.size() - 1, out.c_str(), tok(v.get(), r.bad_token).c_str(),
+                r.alt_token < 0 ? "none" : tok(v.get(), r.alt_token).c_str(), r.threshold, r.strength, r.keys.size(),
                 r.route.size());
     return 0;
 }
@@ -186,7 +207,8 @@ int main(int argc, char** argv) {
         return a.empty() ? 2 : 0;
     }
     try {
-        if (a[0] == "show" && a.size() == 2) return show(a[1]);
+        if (a[0] == "show" && a.size() == 2) return show(a[1], "");
+        if (a[0] == "show" && a.size() == 4 && a[2] == "--model") return show(a[1], a[3]);
         if (a[0] == "mark") return mark_cmd(a);
         if (a[0] == "calibrate") return calibrate_cmd(a);
         if (a[0] == "info" && a.size() == 2) return info(a[1]);
