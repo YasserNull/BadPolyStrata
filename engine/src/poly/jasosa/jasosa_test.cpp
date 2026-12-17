@@ -5,6 +5,7 @@
 #include "jasosa.hpp"
 #include "fingerprint.hpp"
 #include "key.hpp"
+#include "trace.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -172,12 +173,86 @@ void test_fingerprint_file() {
     check(throws([&] { (void) load(path); }), "a missing file is refused");
 }
 
+// Feeds the recorder what an engine would for one position.
+void feed(Tap& t, int64_t pos, const std::vector<float>& out_row, const std::vector<float>& mid_row,
+          std::vector<float>& logits, int32_t picked) {
+    if (t.wants_layer(20)) t.on_hidden(20, pos, mid_row.data(), (int) mid_row.size());
+    if (t.wants_layer(kOutputLayer)) t.on_hidden(kOutputLayer, pos, out_row.data(), (int) out_row.size());
+    if (t.wants_routes()) {
+        const int32_t ex[3] = {(int32_t) (pos % 7), 40, 41};
+        t.on_route(20, pos, ex, 3);
+    }
+    t.on_logits(pos, logits.data(), (int) logits.size());
+    t.on_picked(pos, picked);
+}
+
+void test_trace() {
+    std::mt19937 rng(3);
+    const int n_embd = 32, n_vocab = 50;
+    const Header h{model_id("qwen35moe", 40, n_embd, n_vocab, 1), (uint32_t) n_embd, (uint32_t) n_vocab};
+    TraceConfig cfg;
+    cfg.layers = {20, kOutputLayer};
+    cfg.top_k = 3;
+    TraceRecorder rec(h, cfg);
+    check(rec.wants_layer(20) && rec.wants_layer(kOutputLayer) && !rec.wants_layer(5), "wants only its layers");
+
+    std::vector<std::vector<float>> outs;
+    for (int64_t pos = 10; pos < 14; ++pos) {
+        outs.push_back(random_row(rng, n_embd));
+        const auto mid = random_row(rng, n_embd);
+        std::vector<float> logits((size_t) n_vocab, 0.f);
+        logits[7] = 5.f;
+        logits[9] = 4.f;
+        logits[3] = 3.f;
+        const auto before = logits;
+        feed(rec, pos, outs.back(), mid, logits, 7);
+        check(logits == before, "the recorder leaves the logits alone");
+    }
+    const Trace& t = rec.trace();
+    check(t.steps.size() == 4 && t.steps[0].pos == 10 && t.steps[3].pos == 13, "one step per position");
+    const Step& s = t.steps[2];
+    check(s.picked == 7 && s.keys.size() == 2 && s.route.size() == 3, "a step has its token, keys and route");
+    check(s.top.size() == 3 && s.top[0].token == 7 && s.top[1].token == 9 && s.top[2].token == 3, "top tokens in order");
+    check(cosine(s.keys[1], outs[2].data(), n_embd) > 0.999f, "the output key is the output row");
+
+    Record r = mark(s, MarkOptions{});
+    check(r.bad_token == 7 && r.alt_token == 9, "mark: the picked token is bad, the next likeliest the alternative");
+    check(r.keys.size() == 2 && r.route.size() == 3, "mark keeps the path");
+    MarkOptions only_out;
+    only_out.layers = {kOutputLayer};
+    only_out.alt = -1;
+    only_out.with_route = false;
+    r = mark(s, only_out);
+    check(r.keys.size() == 1 && r.keys[0].layer == kOutputLayer && r.alt_token == -1 && r.route.empty(),
+          "mark with one layer, no alternative and no route");
+    MarkOptions missing;
+    missing.layers = {3};
+    check(throws([&] { (void) mark(s, missing); }), "mark of a layer the step does not have is refused");
+    Step unpicked = s;
+    unpicked.picked = -1;
+    check(throws([&] { (void) mark(unpicked, MarkOptions{}); }), "mark of a step with no token is refused");
+
+    const Trace back = decode_trace(encode(t));
+    check(back.steps.size() == 4 && back.steps[2].picked == 7 && back.steps[2].keys[0].q == s.keys[0].q &&
+              back.steps[2].route == s.route && back.steps[2].top.size() == 3 && back.steps[2].top[1].token == 9,
+          "a trace file keeps its steps");
+    auto damaged = encode(t);
+    damaged[damaged.size() / 2] ^= 0x10;
+    check(throws([&] { (void) decode_trace(damaged); }), "a damaged trace is refused");
+
+    rec.on_rewind(12);
+    check(rec.trace().steps.size() == 2, "rewind forgets the positions from there");
+    std::vector<float> lg((size_t) n_vocab, 0.f);
+    check(throws([&] { rec.on_logits(5, lg.data(), n_vocab); }), "going back without a rewind is a bug, and loud");
+}
+
 }  // namespace
 
 int main() {
     test_model_id();
     test_keys();
     test_fingerprint_file();
+    test_trace();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }
