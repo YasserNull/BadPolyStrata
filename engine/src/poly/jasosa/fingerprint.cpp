@@ -1,0 +1,131 @@
+// src/poly/jasosa/fingerprint.cpp - writing and reading the .jssa fingerprint file.
+#include "fingerprint.hpp"
+
+#include "io.hpp"
+
+#include <cmath>
+#include <set>
+#include <stdexcept>
+
+namespace strata::poly::jasosa {
+
+namespace {
+
+[[noreturn]] void bad(const std::string& why) { throw std::invalid_argument("jasosa: a record " + why); }
+
+}  // namespace
+
+void validate(const Header& h, const Record& r) {
+    if (r.bad_token < 0 || (uint32_t) r.bad_token >= h.n_vocab) bad("has a bad token outside the vocabulary");
+    if (r.alt_token != -1 && (r.alt_token < 0 || (uint32_t) r.alt_token >= h.n_vocab))
+        bad("has an alternative outside the vocabulary");
+    if (r.alt_token == r.bad_token) bad("has the bad token as its alternative");
+    if (!(r.threshold > -1.f && r.threshold < 1.f)) bad("has a threshold outside (-1, 1)");
+    if (!std::isfinite(r.strength) || r.strength < 0.f) bad("has a strength below 0 or not finite");
+    if (r.keys.empty()) bad("has no key");
+    if (r.keys.size() > 0xFFFF || r.route.size() > 0xFFFF) bad("has too many keys or experts");
+    std::set<uint16_t> layers;
+    for (const Key& k : r.keys) {
+        if (k.q.size() != h.n_embd) bad("has a key of another width than the model's");
+        if (!std::isfinite(k.scale) || k.scale < 0.f) bad("has a key with a bad scale");
+        if (!layers.insert(k.layer).second) bad("has two keys at one layer");
+    }
+    for (const Route& x : r.route)
+        if (x.expert < 0) bad("has a negative expert");
+}
+
+std::vector<uint8_t> encode(const Fingerprints& f) {
+    if (f.header.n_embd == 0 || f.header.n_vocab == 0) throw std::invalid_argument("jasosa: a header without dimensions");
+    if (f.records.size() > 0xFFFFFFFFu) throw std::invalid_argument("jasosa: too many records for one file");
+    io::Writer w;
+    w.put_bytes(kFingerprintMagic, 4);
+    w.put<uint16_t>(kFingerprintVersion);
+    w.put<uint16_t>(0);
+    w.put<uint64_t>(f.header.model_id);
+    w.put<uint32_t>(f.header.n_embd);
+    w.put<uint32_t>(f.header.n_vocab);
+    w.put<uint32_t>((uint32_t) f.records.size());
+    for (const Record& r : f.records) {
+        validate(f.header, r);
+        w.put<int32_t>(r.bad_token);
+        w.put<int32_t>(r.alt_token);
+        w.put<float>(r.threshold);
+        w.put<float>(r.strength);
+        w.put<uint16_t>((uint16_t) r.keys.size());
+        w.put<uint16_t>((uint16_t) r.route.size());
+        for (const Key& k : r.keys) {
+            w.put<uint16_t>(k.layer);
+            w.put<uint16_t>(0);
+            w.put<float>(k.scale);
+            w.put_bytes(k.q.data(), k.q.size());
+        }
+        for (const Route& x : r.route) {
+            w.put<uint16_t>(x.layer);
+            w.put<uint16_t>(0);
+            w.put<int32_t>(x.expert);
+        }
+    }
+    w.seal();
+    return std::move(w.bytes);
+}
+
+Fingerprints decode(const std::vector<uint8_t>& bytes) {
+    io::Reader rd(bytes, "fingerprint file");
+    rd.check_seal();
+    char magic[4];
+    rd.get_bytes(magic, 4);
+    if (std::memcmp(magic, kFingerprintMagic, 4) != 0) rd.fail("is not one (no JSSA at its start)");
+    const auto version = rd.get<uint16_t>();
+    if (version != kFingerprintVersion) rd.fail("has version " + std::to_string(version) + ", this build reads 1");
+    (void) rd.get<uint16_t>();
+    Fingerprints f;
+    f.header.model_id = rd.get<uint64_t>();
+    f.header.n_embd = rd.get<uint32_t>();
+    f.header.n_vocab = rd.get<uint32_t>();
+    if (f.header.n_embd == 0 || f.header.n_vocab == 0) rd.fail("has no dimensions");
+    const auto n = rd.get<uint32_t>();
+    for (uint32_t i = 0; i < n; ++i) {
+        Record r;
+        r.bad_token = rd.get<int32_t>();
+        r.alt_token = rd.get<int32_t>();
+        r.threshold = rd.get<float>();
+        r.strength = rd.get<float>();
+        const auto nk = rd.get<uint16_t>();
+        const auto nr = rd.get<uint16_t>();
+        r.keys.resize(nk);
+        for (Key& k : r.keys) {
+            k.layer = rd.get<uint16_t>();
+            (void) rd.get<uint16_t>();
+            k.scale = rd.get<float>();
+            k.q.resize(f.header.n_embd);
+            rd.get_bytes(k.q.data(), k.q.size());
+        }
+        r.route.resize(nr);
+        for (Route& x : r.route) {
+            x.layer = rd.get<uint16_t>();
+            (void) rd.get<uint16_t>();
+            x.expert = rd.get<int32_t>();
+        }
+        try {
+            validate(f.header, r);
+        } catch (const std::invalid_argument& e) {
+            rd.fail("record " + std::to_string(i) + ": " + e.what());
+        }
+        f.records.push_back(std::move(r));
+    }
+    if (!rd.done()) rd.fail("has bytes after its last record");
+    return f;
+}
+
+void save(const std::string& path, const Fingerprints& f) { io::write_file(path, encode(f)); }
+
+Fingerprints load(const std::string& path) { return decode(io::read_file(path)); }
+
+Fingerprints load_for(const std::string& path, const Header& model) {
+    Fingerprints f = load(path);
+    if (f.header.model_id != model.model_id || f.header.n_embd != model.n_embd || f.header.n_vocab != model.n_vocab)
+        throw std::runtime_error("jasosa: " + path + " was made for another model");
+    return f;
+}
+
+}  // namespace strata::poly::jasosa
