@@ -1,6 +1,6 @@
 """serve/test_effort_levels.py - the thinking levels a model with no family of its own gets from its chat template
-(frontend.ChatTemplate._detect_efforts), and, with the config's "thinking_levels", the budget each level of an on/off
-template stands for (no GPU).
+(frontend.ChatTemplate._detect_efforts), and the budget each level of an on/off template stands for, with the config's
+"thinking_levels" on (the default) or off (no GPU).
 
     python -m unittest serve.test_effort_levels -v
 """
@@ -63,7 +63,7 @@ class BudgetLevels(unittest.TestCase):
         cls.svc = Service(MockEngine(tok, "<think>\nhm\n</think>\n\nok", max_context=8192), tok, template(SWITCH))
 
     def setUp(self):
-        self.svc.thinking_levels = True            # config "thinking_levels": true
+        self.svc.thinking_levels = True            # config "thinking_levels" (the default)
         self.svc.set_family(None)                  # the module's level table follows the last Service made
         self.svc.reasoning_budget_tokens = 0
         self.addCleanup(frontend.use_budget_levels, False)
@@ -96,7 +96,15 @@ class BudgetLevels(unittest.TestCase):
         self.assertEqual(b({"reasoning_effort": "high", "reasoning_budget_tokens": 300}), 300)   # the request's number wins
         self.assertIsNone(b({"reasoning_effort": "low", "reasoning_budget_tokens": 0}))
 
-    def test_off_without_the_key(self):
+    def test_on_by_default(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=8192), tok, template(SWITCH))
+        self.addCleanup(frontend.use_budget_levels, False)
+        svc.set_family(None)
+        self.assertTrue(svc.budget_levels_on())
+        self.assertEqual(svc.reasoning_budget({"reasoning_effort": "medium"}), 4096)
+
+    def test_off_with_the_key_false(self):
         self.svc.thinking_levels = False
         self.svc.set_family(None)
         self.svc.reasoning_budget_tokens = 2000
@@ -113,7 +121,8 @@ class BudgetLevels(unittest.TestCase):
 
 
 class ListedLevels(unittest.TestCase):
-    """With "thinking_levels", /v1/models (and /props) list the levels a family-less template was seen to take."""
+    """/v1/models (and /props) list the levels a family-less template was seen to take, unless "thinking_levels" is
+    false."""
 
     def service(self, source: str, on: bool = True) -> Service:
         tok = ByteTokenizer()
@@ -129,7 +138,7 @@ class ListedLevels(unittest.TestCase):
         self.assertEqual(svc.supported_reasoning_efforts(), want)
         self.assertEqual(svc.v1_models()[0]["supported_reasoning_efforts"], want)
 
-    def test_nothing_listed_without_the_key(self):
+    def test_nothing_listed_with_the_key_false(self):
         for source in (SWITCH, QWEN):
             svc = self.service(source, on=False)
             self.assertIsNone(svc.supported_reasoning_efforts())

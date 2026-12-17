@@ -426,8 +426,10 @@ class OnRequest(unittest.TestCase):
 
     def test_off_everything_is_as_before(self):
         """Without the key: /v1/models as 0.1.44.1-poly.6 said it, with the context under the names other APIs use too
-        (the Strata project's 0.2.17), and any name answered by the loaded model."""
-        ctx = {"max_model_len": 4096, "context_length": 4096, "max_context_length": 4096, "meta": {"n_ctx": 4096}}
+        (the Strata project's 0.2.17) and the thinking levels the template takes (thinking_levels, on by default), and
+        any name answered by the loaded model."""
+        ctx = {"max_model_len": 4096, "context_length": 4096, "max_context_length": 4096, "meta": {"n_ctx": 4096},
+               "supported_reasoning_efforts": ["none", "low", "medium", "high"]}
         loaded = {"object": "list", "data": [
             {"id": "alpha", "object": "model", "status": {"value": "loaded"}, **ctx,
              "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}, "aliases": ["a1"]},

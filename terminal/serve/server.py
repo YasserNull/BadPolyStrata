@@ -6906,11 +6906,11 @@ class Service:
         _frontend.use_family(family)
         _frontend.use_budget_levels(self.budget_levels_on())
 
-    thinking_levels = False                              # config "thinking_levels": the template's levels (opt-in)
+    thinking_levels = True                               # config "thinking_levels": the template's levels (false: off)
 
     def budget_levels_on(self) -> bool:
-        """With "thinking_levels", a family-less model whose template only turns thinking on and off: a level is a
-        thinking budget (frontend.BUDGET_LEVELS)."""
+        """Unless "thinking_levels" is false, a family-less model whose template only turns thinking on and off: a
+        level is a thinking budget (frontend.BUDGET_LEVELS)."""
         return (self.thinking_levels is True and getattr(self, "family", None) is None
                 and getattr(getattr(self, "template", None), "thinking_switch", False) is True)
 
@@ -7456,7 +7456,7 @@ class Service:
             return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         if self.qwen4:
             return ["none", "low", "medium", "high", "xhigh"]   # (medium is written as high: _render)
-        # other models, with the config's "thinking_levels": the levels read from the template when it loaded
+        # other models, unless the config's "thinking_levels" is false: the levels read from the template when it loaded
         # (frontend.ChatTemplate._detect_efforts), for the Qwen form only, where effort_kwargs takes them
         levels = getattr(getattr(self, "template", None), "effort_levels", None)
         if self.thinking_levels is True and getattr(self, "family", None) is None and levels:
@@ -14258,7 +14258,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")
     import serve.frontend as _frontend
     _frontend.ENV_TO_USER = etu
-    levels = cfg.get("thinking_levels", False)          # opt-in: the levels the template takes (frontend._detect_efforts)
+    levels = cfg.get("thinking_levels", True)           # the levels the template takes (frontend._detect_efforts); false: off
     if not isinstance(levels, bool):
         raise SystemExit(f"[strata] config \"thinking_levels\" must be true or false, not {levels!r}")
     svc.thinking_levels = levels

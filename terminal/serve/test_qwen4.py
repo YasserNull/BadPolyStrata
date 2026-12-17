@@ -630,8 +630,8 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         self.assertLess(got_tc.index("Paris"), got_tc.index("Tokyo"))
 
     def test_v1_models_advertises_supported_reasoning_efforts(self):
-        """GET /v1/models advertises `supported_reasoning_efforts` for known families (Qwen4, Inkling, Hy4) and omits
-        it when unknown so legacy /v1/models shapes stay unchanged."""
+        """GET /v1/models advertises `supported_reasoning_efforts` for known families (Qwen4, Inkling, Hy4) and for a
+        template whose levels were read when it loaded, and omits it when unknown."""
         st, raw = self.get("/v1/models")
         self.assertEqual(st, 200, raw)
         data = json.loads(raw)["data"]
@@ -673,8 +673,14 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         try:
             other = Service(MockEngine(self.tok, "ok", max_context=8192), self.tok, ChatTemplate(QWEN38_TPL),
                             model_name="generic")
+            # a generic template lists the effort words it was seen to take when it loaded (thinking_levels, on by
+            # default), and nothing with the key off
+            self.assertEqual(other.supported_reasoning_efforts(), ["none", "low", "medium", "high"])
+            self.assertEqual(other.v1_models()[0]["supported_reasoning_efforts"], ["none", "low", "medium", "high"])
+            other.thinking_levels = False
             self.assertIsNone(other.supported_reasoning_efforts())
             self.assertNotIn("supported_reasoning_efforts", other.v1_models()[0])
+            other.thinking_levels = True
             other.call_format = "inkling"
             self.assertEqual(other.supported_reasoning_efforts(),
                              ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
