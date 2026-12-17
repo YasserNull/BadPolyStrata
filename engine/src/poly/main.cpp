@@ -26,6 +26,7 @@
 #include "strata/spec/draft_policy.hpp"
 #include "cjd_store.hpp"
 #include "../jasosa/hook.hpp"   // the penalty spy (engine/src/jasosa), off unless STRATA_JASOSA_* is set
+#include "../jasosa/resume.hpp"   // --resume-ids / --resume-at
 #include "../jasosa/text.hpp"   // --prompt: text to ids and the answer back to text, from the GGUF's vocabulary
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -642,6 +643,7 @@ struct Session {
     Sampler sampler;
     std::mt19937_64 rng{std::random_device{}()};
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
+    const std::vector<int32_t>* replay = nullptr;   // --resume-mode step: the resumed answer tokens, run one at a time
     const float* picked_from = nullptr;             // the logits of the last token picked
     bool reads_logits = false;                      // something reads picked_from (--top-probs)
     long long asked = 0, reused = 0;   // prompt tokens of every request, and those of them not read again
@@ -1182,6 +1184,12 @@ struct Session {
             // pick (the engine's own stay as they are); the trace keeps what the spy left.
             std::vector<float> spied((size_t) engine.n_vocab());
             long long spy_turns = 0, spy_fired = 0;
+            if (replay)   // --resume-mode step: the saved tokens through the decode path, a token at a time as the run did
+                for (int32_t rt : *replay) {
+                    engine.eval(&rt, 1, true);
+                    kept.read(&rt, 1);
+                    history.push_back(rt);
+                }
             jasosa->on_rewind(engine.pos());   // a request on a shorter conversation goes back
             const auto spy_pick = [&]() {
                 const int64_t at = engine.pos();
@@ -4493,10 +4501,15 @@ void print_top(const float* logits, int n_vocab, int n) {
 }
 
 int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad, long long max_new,
-         const Sampling& s, int top_probs, const strata::poly::jasosa::Vocab* vocab = nullptr) {
+         const Sampling& s, int top_probs, const strata::poly::jasosa::Vocab* vocab = nullptr,
+         const std::vector<int32_t>& resumed = {}) {
     std::atomic<bool> stop{false};
     std::string out;
     std::vector<int32_t> answer;   // for --prompt's text
+    for (int32_t t : resumed) {    // --resume-ids: the line and the text start with the ids taken from the earlier run
+        out += (out.empty() ? "" : ",") + std::to_string(t);
+        answer.push_back(t);
+    }
     ss.reads_logits = top_probs > 0;
     const Session::Result r = ss.generate(
         ids, pictures, pad, -1, max_new, s, stop,
@@ -4690,6 +4703,11 @@ void usage() {
                  "  --prompt TEXT          one user message in Qwen3.6's chat format, the ids from the GGUF's own\n"
                  "                         vocabulary (ASCII text); the answer is printed as text too.  Thinking is\n"
                  "                         on as the template's default; --no-think closes it\n"
+                 "  --resume-ids FILE --resume-at K\n"
+                 "                         go on from step K of an earlier run: the first K ids of FILE's first line (the line\n"
+                 "                         a run prints first) follow the prompt.  Needs STRATA_JASOSA_RUN, _TRACE or _LOOP.\n"
+                 "  --resume-mode step|batch  step (default): the K tokens run one at a time, so the rest repeats the earlier\n"
+                 "                         run token for token; batch: read with the prompt, faster, other numbers (~0.1 on logits)\n"
                  "  --shard PATH           further GGUF file of the model, repeatable: a renamed or\n"
                  "                         metadata-stripped split the loader cannot derive from the\n"
                  "                         split metadata (each named file is opened as a shard)\n"
@@ -5210,6 +5228,11 @@ int main(int argc, char** argv) {
     std::vector<int32_t> ids, eos, follow;
     std::string prompt_text;    // --prompt
     bool prompt_think = true;   // --no-think
+    std::string resume_file;    // --resume-ids
+    std::string resume_mode = "step";   // --resume-mode step|batch (step repeats the saved run exactly; batch is faster, other numbers)
+    long long resume_at = -1;   // --resume-at
+    std::vector<int32_t> resumed;
+    size_t resume_prompt_len = 0;
     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && *v) {
         BatchMtpMode m = BatchMtpMode::kOff;
         if (!parse_batch_mtp_mode(v, m)) {
@@ -5731,6 +5754,9 @@ int main(int argc, char** argv) {
         else if (a == "--max-new") max_new = std::atoll(val());
         else if (a == "--prompt") prompt_text = val();
         else if (a == "--no-think") prompt_think = false;
+        else if (a == "--resume-ids") resume_file = val();
+        else if (a == "--resume-at") resume_at = std::atoll(val());
+        else if (a == "--resume-mode") resume_mode = val();
         else if (a == "--temperature") s.temperature = std::strtof(val(), nullptr);
         else if (a == "--top-k") s.top_k = std::atoi(val());
         else if (a == "--top-p") s.top_p = std::strtof(val(), nullptr);
@@ -5775,6 +5801,34 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: --prompt: %s\n", e.what());
             return 2;
         }
+    }
+    if (!resume_file.empty() || resume_at >= 0) {
+        // the saved ids go after the whole prompt (the chat template with the assistant prefix and <think>), where the
+        // run's own tokens sit, and are read with it; the answer goes on from there
+        if (resume_file.empty() || resume_at < 0 || want_serve || ids.empty()) {
+            std::fprintf(stderr, "strata-poly: --resume-ids FILE and --resume-at K go together, with one prompt (--prompt or --tokens)\n");
+            return 2;
+        }
+        try {
+            resumed = strata::poly::jasosa::load_resume_ids(resume_file, resume_at);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-poly: --resume-ids: %s\n", e.what());
+            return 2;
+        }
+        if (max_new <= (long long) resumed.size()) {
+            std::fprintf(stderr, "strata-poly: --max-new %lld leaves nothing to write after the %zu resumed ids (it counts them)\n", max_new, resumed.size());
+            return 2;
+        }
+        if (resume_mode != "batch" && resume_mode != "step") {
+            std::fprintf(stderr, "strata-poly: --resume-mode is batch or step\n");
+            return 2;
+        }
+        resume_prompt_len = ids.size();
+        if (resume_mode == "batch") ids.insert(ids.end(), resumed.begin(), resumed.end());   // read with the prompt in batches
+        max_new -= (long long) resumed.size();
+        std::fprintf(stderr, "strata-poly: resumed at %zu (%s): the first %zu ids of %s follow the %zu prompt tokens; this run's trace and step numbers start at step %zu of the full run\n",
+                     resumed.size(), resume_mode == "batch" ? "read in batches with the prompt" : "run one token at a time",
+                     resumed.size(), resume_file.c_str(), resume_prompt_len, resumed.size());
     }
     if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
         if (argc <= 1) {
@@ -6069,6 +6123,9 @@ int main(int argc, char** argv) {
         if (want_lookup_aimd && ss.look && engine.can_burst_window())
             std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
                          std::min(64, engine.max_burst_window()));
+        if (!resume_file.empty() && !strata::poly::jasosa::settings_from_env(std::getenv).on())
+            throw std::runtime_error("--resume-ids needs STRATA_JASOSA_RUN, STRATA_JASOSA_TRACE or STRATA_JASOSA_LOOP: "
+                                     "without one the engine decodes with other kernels and the saved run does not repeat");
         if (const strata::poly::jasosa::HookSettings js = strata::poly::jasosa::settings_from_env(std::getenv); js.on()) {
             namespace jas = strata::poly::jasosa;
             if (want_serve || check > 0)
@@ -6080,6 +6137,7 @@ int main(int argc, char** argv) {
                                      (uint32_t) engine.n_embd(), (uint32_t) engine.n_vocab()};
             ss.jasosa = jas::Hook::make(js, header);
             if (js.loop) ss.jasosa->attach_loop(jas::loop_tokens(jas::Vocab::load(o.model)));   // the guard reads the GGUF's vocabulary
+            ss.jasosa->seed_loop(resumed, (int64_t) resume_prompt_len);   // a resumed run: the guard knows the earlier tokens
             ss.jasosa->require(jas::EngineGives{{jas::kOutputLayer}, false});   // the output row; no routes yet
             engine.keep_out_row(true);
             std::fprintf(stderr, "strata-poly: jasosa on (model id %016llx):%s%s%s%s%s; a token at a time, no guesses\n",
@@ -6108,7 +6166,8 @@ int main(int argc, char** argv) {
                 if (!wrong.empty()) throw std::runtime_error(wrong);
             }
             if (!follow.empty()) ss.follow = &follow;
-            rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, prompt_vocab.get());
+            if (!resume_file.empty() && resume_mode == "step") ss.replay = &resumed;
+            rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, prompt_vocab.get(), resumed);
         }
         engine.save_profile();
         // with the catch below and on_terminate(), every way out the engine takes itself leaves a last line: a log

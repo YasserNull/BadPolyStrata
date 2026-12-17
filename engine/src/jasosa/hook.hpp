@@ -69,6 +69,8 @@ public:
     /// The loop guard needs the vocabulary: call this with loop_tokens() when the settings ask for one.  `log` gets its
     /// lines (default: stderr).
     void attach_loop(LoopTokens t, LoopGuard::Log log = nullptr);
+    /// A resumed run: the ids taken from the earlier run, as the guard's history (see LoopGuard::seed).
+    void seed_loop(const std::vector<int32_t>& ids, int64_t first_pos) { if (loop_) loop_->seed(ids, first_pos); }
     const LoopGuard* loop() const { return loop_ ? &*loop_ : nullptr; }
 
     const Spy* spy() const { return spy_ ? &*spy_ : nullptr; }

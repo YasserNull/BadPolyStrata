@@ -56,6 +56,9 @@ public:
     void on_picked(int64_t pos, int32_t token);
     /// The logits the next token is picked from (at `pos`), changed when the guard acts.
     void on_logits(int64_t pos, float* logits, int n_vocab);
+    /// The tokens a resumed run took from an earlier one (no compute, only the list): as if they were picked at
+    /// positions first_pos, first_pos + 1, ...  The guard may arm during it, and says so.
+    void seed(const std::vector<int32_t>& ids, int64_t first_pos);
     /// Forget the tokens from `pos` on (a request that goes back).
     void on_rewind(int64_t pos);
 
