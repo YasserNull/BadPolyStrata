@@ -2,6 +2,7 @@
 #include "hook.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -36,12 +37,14 @@ HookSettings settings_from_env(const std::function<const char*(const char*)>& ge
     if (const char* v = get("STRATA_JASOSA_RUN")) s.run_file = v;
     if (const char* v = get("STRATA_JASOSA_TRACE")) s.trace_file = v;
     if (const char* v = get("STRATA_JASOSA_LAYERS"); v && *v) s.trace_layers = parse_layers(v);
+    s.loop = parse_loop(get("STRATA_JASOSA_LOOP"));
     return s;
 }
 
 std::unique_ptr<Hook> Hook::make(const HookSettings& s, const Header& model, SpyConfig cfg) {
     if (!s.on()) return nullptr;
     std::unique_ptr<Hook> h(new Hook());
+    h->loop_cfg_ = s.loop;
     if (!s.run_file.empty()) h->spy_.emplace(load_for(s.run_file, model), cfg);
     if (!s.trace_file.empty()) {
         TraceConfig tc;
@@ -71,20 +74,30 @@ void Hook::on_route(int il, int64_t pos, const int32_t* experts, int k) {
 
 void Hook::on_logits(int64_t pos, float* logits, int n_vocab) {
     if (spy_) spy_->on_logits(pos, logits, n_vocab);
+    if (loop_) loop_->on_logits(pos, logits, n_vocab);
     if (rec_) rec_->on_logits(pos, logits, n_vocab);
 }
 
 void Hook::on_picked(int64_t pos, int32_t token) {
     if (spy_) spy_->on_picked(pos, token);
     if (rec_) rec_->on_picked(pos, token);
+    if (loop_) loop_->on_picked(pos, token);
 }
 
 void Hook::on_rewind(int64_t pos) {
     if (spy_) spy_->on_rewind(pos);
     if (rec_) rec_->on_rewind(pos);
+    if (loop_) loop_->on_rewind(pos);
+}
+
+void Hook::attach_loop(LoopTokens t, LoopGuard::Log log) {
+    if (!loop_cfg_) throw std::logic_error("jasosa: attach_loop without STRATA_JASOSA_LOOP");
+    if (!log) log = [](const std::string& s) { std::fprintf(stderr, "strata-poly: jasosa: %s\n", s.c_str()); };
+    loop_.emplace(*loop_cfg_, std::move(t), std::move(log));
 }
 
 void Hook::require(const EngineGives& g) const {
+    if (loop_cfg_ && !loop_) throw std::runtime_error("jasosa: STRATA_JASOSA_LOOP is set and the loop guard was not given the vocabulary");
     const auto given = [&](int il) { return std::find(g.layers.begin(), g.layers.end(), il) != g.layers.end(); };
     const auto name = [](int il) { return il == kOutputLayer ? std::string("out") : std::to_string(il); };
     if (spy_) {

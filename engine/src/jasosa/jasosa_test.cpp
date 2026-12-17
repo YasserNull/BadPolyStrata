@@ -8,6 +8,7 @@
 #include "fingerprint.hpp"
 #include "hook.hpp"
 #include "key.hpp"
+#include "loop.hpp"
 #include "spy.hpp"
 #include "trace.hpp"
 
@@ -587,6 +588,119 @@ void test_hook() {
 
 }  // namespace
 
+void test_loop() {
+    // vocabulary of 20: 7 = </think>, 9 = "\n\n" (a sentence end), 12 = "." (a sentence end); the rest are not
+    LoopTokens tk;
+    tk.think_end = 7;
+    tk.boundary.assign(20, 0);
+    tk.boundary[9] = tk.boundary[12] = 1;
+    LoopConfig cfg;
+    cfg.n = 4;
+    cfg.copies = 4;
+    std::vector<std::string> lines;
+    const auto log = [&](const std::string& s) { lines.push_back(s); };
+    const auto feed = [](LoopGuard& g, int64_t& pos, const std::vector<int32_t>& ts) {
+        for (int32_t t : ts) g.on_picked(pos++, t);
+    };
+    const auto flat = []() { return std::vector<float>(20, 0.f); };
+
+    {   // 3 copies of a 4-token span do not arm it, the 4th does
+        LoopGuard g(cfg, tk, log);
+        int64_t pos = 100;
+        feed(g, pos, {1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4});
+        check(!g.armed() && lines.empty(), "loop: 3 copies do not arm the guard");
+        feed(g, pos, {1, 2, 3, 4});
+        check(g.armed() && lines.size() == 1 && lines[0].find("armed") != std::string::npos, "loop: the 4th copy arms it and says so");
+    }
+    {   // overlapping copies do not count: a run of one token
+        LoopGuard g(cfg, tk, log);
+        int64_t pos = 0;
+        feed(g, pos, {5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5});   // 11 tokens: only 2 non-overlapping copies of 5,5,5,5
+        check(!g.armed(), "loop: copies that overlap are not counted");
+    }
+    {   // it acts only at a sentence end
+        lines.clear();
+        LoopGuard g(cfg, tk, log);
+        int64_t pos = 0;
+        feed(g, pos, {1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4});   // armed; last token 4 is no sentence end
+        std::vector<float> l = flat();
+        l[3] = 10.f;
+        l[7] = 2.f;
+        const auto before = l;
+        g.on_logits(pos, l.data(), 20);
+        check(l == before && g.acts() == 0, "loop: no change mid-sentence");
+        g.on_picked(pos++, 9);   // a sentence end
+        g.on_logits(pos, l.data(), 20);
+        check(g.acts() == 1 && l[7] > 0.f, "loop: acts at a sentence end");
+    }
+    {   // </think> among the top 8 is raised to 1.0 above the top token, from the real logits
+        lines.clear();
+        LoopGuard g(cfg, tk, log);
+        int64_t pos = 0;
+        for (int r = 0; r < 4; ++r) feed(g, pos, {1, 2, 3, 9});   // 4 copies of 1,2,3,9; the last token 9 is a sentence end
+        std::vector<float> l = flat();
+        for (int i = 0; i < 20; ++i) l[(size_t) i] = (float) i * 0.1f;   // the top is token 19 at 1.9
+        l[7] = 1.65f;                                                      // </think> is the 4th likeliest
+        g.on_logits(pos, l.data(), 20);
+        check(std::fabs(l[7] - 2.9f) < 1e-5f && g.acts() == 1, "loop: </think> in the top 8 goes to top + 1.0");
+        check(lines.back().find("raised </think>") != std::string::npos, "loop: the action is logged");
+        g.on_picked(pos++, 7);
+        check(g.off(), "loop: off once </think> is picked");
+        std::vector<float> l2 = flat();
+        l2[3] = 5.f;
+        const auto b2 = l2;
+        for (int r = 0; r < 4; ++r) feed(g, pos, {1, 2, 3, 9});
+        g.on_logits(pos, l2.data(), 20);
+        check(l2 == b2 && !g.armed(), "loop: nothing after </think>");
+    }
+    {   // </think> out of reach: the token that continued the earlier copy is lowered, 3 acts at most
+        lines.clear();
+        LoopGuard g(cfg, tk, log);
+        int64_t pos = 0;
+        // context 1,2,3,4,9 is always followed by 11
+        for (int r = 0; r < 4; ++r) feed(g, pos, {1, 2, 3, 4, 9, 11, 6, 8});
+        feed(g, pos, {1, 2, 3, 4, 9});   // a sentence end, the 5th time round; the earlier ones went on with 11
+        check(g.armed(), "loop: armed by the copies of 1,2,3,4,9,11,6,8");
+        int changed = 0;
+        for (int k = 0; k < 5; ++k) {
+            std::vector<float> l = flat();
+            l[11] = 8.f;
+            l[7] = -50.f;   // </think> far out of the top 8
+            g.on_logits(pos, l.data(), 20);
+            if (l[11] != 8.f) {
+                check(std::fabs(l[11] - (8.f - 10.f)) < 1e-5f && l[7] == -50.f, "loop: only the continuing token is lowered, by 10");
+                ++changed;
+            }
+        }
+        check(changed == 3 && g.acts() == 3, "loop: at most 3 acts in a generation, then quiet");
+    }
+    {   // a rewind forgets what was picked from there on
+        LoopGuard g(cfg, tk, log);
+        int64_t pos = 100;
+        feed(g, pos, {1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4});
+        check(g.armed(), "loop: armed before the rewind");
+        g.on_rewind(112);
+        check(!g.armed(), "loop: a rewind to before the 4th copy disarms it");
+    }
+    // the switch
+    check(!parse_loop(nullptr) && !parse_loop(""), "loop: unset is off");
+    const auto p = parse_loop("24:4");
+    check(p && p->n == 24 && p->copies == 4 && p->max_acts == 3, "loop: 24:4 is read");
+    for (const char* bad : {"24", "x:4", "24:", "1:4", "24:1", "24:4x", ":"})
+        check(throws([&] { (void) parse_loop(bad); }), "loop: a switch it cannot read is refused");
+    const Header h{model_id("qwen35moe", 40, 32, 20, 1), 32, 20};
+    std::map<std::string, std::string> env;
+    const auto get = [&](const char* k) -> const char* { return env.count(k) ? env[k].c_str() : nullptr; };
+    check(!settings_from_env(get).on() && Hook::make(settings_from_env(get), h) == nullptr, "loop: no variable, no hook");
+    env["STRATA_JASOSA_LOOP"] = "4:4";
+    check(settings_from_env(get).on(), "loop: the switch alone turns the hook on");
+    auto hook = Hook::make(settings_from_env(get), h);
+    check(hook && throws([&] { hook->require(EngineGives{{kOutputLayer}, false}); }), "loop: a hook that needs the vocabulary says so");
+    hook->attach_loop(tk, log);
+    hook->require(EngineGives{{kOutputLayer}, false});
+    check(hook->loop() != nullptr, "loop: attached");
+}
+
 int main() {
     test_model_id();
     test_keys();
@@ -596,6 +710,7 @@ int main() {
     test_spy_index();
     test_calibrate();
     test_hook();
+    test_loop();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }

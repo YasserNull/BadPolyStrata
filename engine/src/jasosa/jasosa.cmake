@@ -8,6 +8,7 @@ set(POLY_JASOSA_SOURCES
   src/jasosa/spy.cpp
   src/jasosa/calibrate.cpp
   src/jasosa/hook.cpp
+  src/jasosa/loop.cpp
   src/jasosa/text.cpp)
 if(STRATA_BUILD_TESTS OR STRATA_BUILD_POLY)
   add_library(poly_jasosa STATIC ${POLY_JASOSA_SOURCES})

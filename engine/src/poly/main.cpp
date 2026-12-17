@@ -6041,11 +6041,13 @@ int main(int argc, char** argv) {
             const jas::Header header{jas::model_id(engine.arch(), engine.n_layer(), engine.n_embd(), engine.n_vocab(), bytes),
                                      (uint32_t) engine.n_embd(), (uint32_t) engine.n_vocab()};
             ss.jasosa = jas::Hook::make(js, header);
+            if (js.loop) ss.jasosa->attach_loop(jas::loop_tokens(jas::Vocab::load(o.model)));   // the guard reads the GGUF's vocabulary
             ss.jasosa->require(jas::EngineGives{{jas::kOutputLayer}, false});   // the output row; no routes yet
             engine.keep_out_row(true);
-            std::fprintf(stderr, "strata-poly: jasosa on (model id %016llx):%s%s%s%s; a token at a time, no guesses\n",
+            std::fprintf(stderr, "strata-poly: jasosa on (model id %016llx):%s%s%s%s%s; a token at a time, no guesses\n",
                          (unsigned long long) header.model_id, js.run_file.empty() ? "" : " spy ",
-                         js.run_file.c_str(), js.trace_file.empty() ? "" : " trace ", js.trace_file.c_str());
+                         js.run_file.c_str(), js.trace_file.empty() ? "" : " trace ", js.trace_file.c_str(),
+                         js.loop ? (" loop " + std::to_string(js.loop->n) + ":" + std::to_string(js.loop->copies)).c_str() : "");
         }
         int rc = 0;
         if (want_serve) {

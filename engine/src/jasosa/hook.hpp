@@ -5,10 +5,12 @@
 //   STRATA_JASOSA_RUN=FILE.jssa       runtime mode: load the fingerprints, fire the penalty neurons
 //   STRATA_JASOSA_TRACE=FILE.jstr     training mode: record every token's path, written by finish()
 //   STRATA_JASOSA_LAYERS=20,30,out    the layers the trace keeps (default: out, the output row)
+//   STRATA_JASOSA_LOOP=24:4           the loop guard (loop.hpp): after 4 copies of a 24-token span, help the model out
 //
 // Both may be set: training with the spy on is how a person checks that a new record fixes the answer.
 #pragma once
 
+#include "loop.hpp"
 #include "spy.hpp"
 #include "trace.hpp"
 
@@ -23,7 +25,8 @@ struct HookSettings {
     std::string run_file;
     std::string trace_file;
     std::vector<int> trace_layers{kOutputLayer};
-    bool on() const { return !run_file.empty() || !trace_file.empty(); }
+    std::optional<LoopConfig> loop;
+    bool on() const { return !run_file.empty() || !trace_file.empty() || loop.has_value(); }
 };
 
 /// The settings from the environment; `get` stands for std::getenv (tests pass their own).  Throws
@@ -63,6 +66,11 @@ public:
     /// Writes the trace, when there is one.  The engine calls it when an answer ends.
     void finish();
 
+    /// The loop guard needs the vocabulary: call this with loop_tokens() when the settings ask for one.  `log` gets its
+    /// lines (default: stderr).
+    void attach_loop(LoopTokens t, LoopGuard::Log log = nullptr);
+    const LoopGuard* loop() const { return loop_ ? &*loop_ : nullptr; }
+
     const Spy* spy() const { return spy_ ? &*spy_ : nullptr; }
     const TraceRecorder* recorder() const { return rec_ ? &*rec_ : nullptr; }
 
@@ -70,6 +78,8 @@ private:
     Hook() = default;
     std::optional<Spy> spy_;
     std::optional<TraceRecorder> rec_;
+    std::optional<LoopConfig> loop_cfg_;
+    std::optional<LoopGuard> loop_;
     std::string trace_file_;
     std::vector<int> trace_layers_;
 };
