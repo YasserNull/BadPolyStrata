@@ -15,8 +15,9 @@ It works on the path, not on the word. The same text can be right after one prom
 The token is the same. The hidden state is not, because it holds the prompt. So a fingerprint of the first case
 must not fire in the second one. Calibration (below) checks that.
 
-Status: this folder is the foundation only. The library, the file formats, the hook, the tool and the tests are here
-and run without a GPU. The engine does not call the hook yet (see "What is next").
+Status: the library, the file formats, the hook, the tool and the tests run without a GPU. strata-poly calls the
+hook for the output row on a single prompt (`--tokens`), one token at a time. Middle layers, routed experts and
+`--serve` are not wired yet (see "What is next").
 
 ## Two modes
 
@@ -73,13 +74,13 @@ Size: one key of 2048 values is about 2 KB in int8. 100,000 records with one key
 | `trace.hpp`, `trace.cpp` | Training mode: `TraceRecorder`, the `.jstr` trace file, and `mark()`. |
 | `spy.hpp`, `spy.cpp` | Runtime mode: `Spy`, the index, and the penalty neurons. |
 | `calibrate.hpp`, `calibrate.cpp` | Sets a record's threshold from paths that must and must not fire. |
-| `hook.hpp`, `hook.cpp` | What the engine will hold: settings from the environment, one `Tap` for both modes. |
+| `hook.hpp`, `hook.cpp` | What the engine holds: settings from the environment, one `Tap` for both modes. |
 | `tool.cpp` | `jasosa_tool`: show a trace, mark a step, calibrate, list a file. |
 | `jasosa_test.cpp` | Tests. No GPU and no model needed. |
 
 ## Turning it on
 
-Nothing changes unless one of these is set (once the engine calls the hook, see "What is next"):
+Nothing changes unless one of these is set:
 
 ```
 STRATA_JASOSA_RUN=FILE.jssa       runtime mode: load the fingerprints and fire the penalty neurons
@@ -103,23 +104,47 @@ trailer: u32 crc32
 
 A file made for another model (another `model_id` or `n_embd`) is refused when it loads.
 
+## In the engine
+
+With `STRATA_JASOSA_RUN` or `STRATA_JASOSA_TRACE` set, strata-poly:
+
+- makes the hook after the model loads, with the model id from the loaded file, and refuses a `.jssa` file that
+  needs more than the engine gives (a middle-layer key or a route);
+- keeps a copy of the output row on the host after each token (`Engine::keep_out_row`), in the recorded launches
+  and in the plain path;
+- picks one token at a time with no guessed tokens and no card picks: `before_pick` (the output row, then the
+  logits), the sampler, then `on_picked`;
+- writes the trace when the answer ends and prints how many tokens the spy acted on;
+- refuses `--serve` and `--check-batch`.
+
+Without them, the engine runs as before: no row copy, no new launches, the same decode loop.
+
+## Build and a first test (GTX 1660 Ti, sm_75)
+
+```
+cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 \
+      -DCMAKE_CXX_FLAGS=-DSTRATA_I8M_DOT4_CUDA -DCMAKE_CUDA_FLAGS=-DSTRATA_I8M_DOT4_CUDA -DSTRATA_BUILD_POLY=ON
+cmake --build build --target strata-poly jasosa_tool
+```
+
+1. Record a trace of an answer that goes wrong (greedy, so it repeats):
+   `STRATA_JASOSA_TRACE=t.jstr ./build/strata-poly --model M.gguf --tokens ID,ID,... --max-new 64`
+2. Find the step where it went wrong: `./build/jasosa_tool show t.jstr`
+3. Mark it: `./build/jasosa_tool mark t.jstr STEP --out fix.jssa --no-route` (add `--alt ID` to pick the better token)
+4. Run the same prompt with the spy on and a new trace:
+   `STRATA_JASOSA_RUN=fix.jssa STRATA_JASOSA_TRACE=t2.jstr ./build/strata-poly --model M.gguf --tokens ID,ID,... --max-new 64`
+   The run prints "the spy acted on N of M tokens"; `jasosa_tool show t2.jstr` shows the token at that step changed.
+5. Run a prompt where the same token is right and check the spy stays quiet (N is 0).
+
 ## What is next
 
-The library is done and tested on the CPU. What is left is the engine calling `Hook`, which needs a CUDA build and a
-real model to check, so it is not in this branch yet.
-
-1. **Hold a hook.** strata-poly makes one with `Hook::make(settings_from_env(std::getenv), header)` after the model
-   loads. When it is null, nothing below runs and the engine is as it was.
-2. **The rows.** Qwen3.6 runs in `engine/src/poly/qwen35.cpp`. Qwen4 already copies a layer's normed row (`xn_`) to
-   a device buffer for its DFlash2 drafter (`qwen4.cpp`, `tap_copy_rows`); Qwen3.6 needs the same copy for the layers
-   `Hook::wants_layer` names, then one copy to the host after the token, then `Hook::on_hidden`. The output row is
-   `xn_` after `output_rows()`. Routed experts come from `route()` on the host path and `route_card()` on the card.
-   The copies go into the recorded launches, so a run with a hook records its own.
-3. **The logits.** In `main.cpp` the token is picked from `engine.logits()` (the `pick` lambda, and the slots of
-   `--serve`). With a hook, the engine keeps the logits on the host (no `eval_picks()`, no card picks), calls
-   `on_logits` before `Sampler::pick` and `on_picked` after, and runs without guessed tokens at first, since a
-   window's rows would each need their own path. `on_rewind` goes where the sequence is reset or cut back, and
-   `finish` where an answer ends.
+1. **Middle layers.** Qwen3.6 runs in `engine/src/poly/qwen35.cpp`. Qwen4 already copies a layer's normed row
+   (`xn_`) to a device buffer for its DFlash2 drafter (`qwen4.cpp`, `tap_copy_rows`); Qwen3.6 needs the same copy for
+   the layers `Hook::wants_layer` names, one copy to the host after the token, then `Hook::on_hidden`, and
+   `EngineGives` in `main.cpp` lists those layers.
+2. **Routes.** Routed experts come from `route()` on the host path and `route_card()` on the card; with them,
+   `EngineGives::routes` becomes true and records keep their route.
+3. **Guessed tokens and `--serve`.** A window's rows each need their own path, and each slot its own hook.
 4. **Measure** the cost per token with a file of many records, and check the first records on a real mistake.
 
 ## Open choices
