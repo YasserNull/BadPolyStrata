@@ -30,6 +30,13 @@ struct HookSettings {
 /// std::invalid_argument on a layer list it cannot read.
 HookSettings settings_from_env(const std::function<const char*(const char*)>& get);
 
+/// What an engine can hand the hook: the layers whose rows it copies (kOutputLayer for the output row), and whether
+/// it reports the routed experts.
+struct EngineGives {
+    std::vector<int> layers;
+    bool routes = false;
+};
+
 class Hook final : public Tap {
 public:
     /// nullptr when the settings are off.  Throws std::runtime_error when the fingerprints cannot be loaded or were
@@ -45,6 +52,14 @@ public:
     void on_picked(int64_t pos, int32_t token) override;
     void on_rewind(int64_t pos) override;
 
+    /// Throws std::runtime_error when the spy or the trace needs a layer or the routes that `g` does not give: a record
+    /// that can never fire, or a trace without the rows asked for, must not pass for one that works.
+    void require(const EngineGives& g) const;
+
+    /// One token's turn with only the output row: on_hidden(kOutputLayer) when it is wanted, then on_logits().  The
+    /// caller picks from `logits` after it and calls on_picked().
+    void before_pick(int64_t pos, const float* out_row, int n_embd, float* logits, int n_vocab);
+
     /// Writes the trace, when there is one.  The engine calls it when an answer ends.
     void finish();
 
@@ -56,6 +71,7 @@ private:
     std::optional<Spy> spy_;
     std::optional<TraceRecorder> rec_;
     std::string trace_file_;
+    std::vector<int> trace_layers_;
 };
 
 }  // namespace strata::poly::jasosa

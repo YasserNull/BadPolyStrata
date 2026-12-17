@@ -1,6 +1,7 @@
 // src/jasosa/hook.cpp - the environment's settings, and the Tap that feeds the spy and the recorder.
 #include "hook.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -47,6 +48,7 @@ std::unique_ptr<Hook> Hook::make(const HookSettings& s, const Header& model, Spy
         tc.layers = s.trace_layers;
         h->rec_.emplace(model, tc);
         h->trace_file_ = s.trace_file;
+        h->trace_layers_ = s.trace_layers;
     }
     return h;
 }
@@ -80,6 +82,29 @@ void Hook::on_picked(int64_t pos, int32_t token) {
 void Hook::on_rewind(int64_t pos) {
     if (spy_) spy_->on_rewind(pos);
     if (rec_) rec_->on_rewind(pos);
+}
+
+void Hook::require(const EngineGives& g) const {
+    const auto given = [&](int il) { return std::find(g.layers.begin(), g.layers.end(), il) != g.layers.end(); };
+    const auto name = [](int il) { return il == kOutputLayer ? std::string("out") : std::to_string(il); };
+    if (spy_) {
+        for (uint16_t il : spy_->layers())
+            if (!given(il))
+                throw std::runtime_error("jasosa: the fingerprints have keys at layer " + name(il) +
+                                         ", and this engine gives only the output row (out) for now");
+        if (spy_->wants_routes() && !g.routes)
+            throw std::runtime_error("jasosa: the fingerprints have records with routed experts, and this engine does "
+                                     "not report them yet: mark them with --no-route");
+    }
+    for (int il : trace_layers_)
+        if (rec_ && !given(il))
+            throw std::runtime_error("jasosa: STRATA_JASOSA_LAYERS asks for layer " + name(il) +
+                                     ", and this engine gives only the output row (out) for now");
+}
+
+void Hook::before_pick(int64_t pos, const float* out_row, int n_embd, float* logits, int n_vocab) {
+    if (wants_layer(kOutputLayer)) on_hidden(kOutputLayer, pos, out_row, n_embd);
+    on_logits(pos, logits, n_vocab);
 }
 
 void Hook::finish() {
