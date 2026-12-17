@@ -16,6 +16,7 @@ struct SpyConfig {
     float min_route_overlap = 0.5f;   ///< a record with a route fires only when this share of its experts is on the path
     float alt_gain = 0.5f;            ///< the alternative is raised by alt_gain times what the bad token is lowered by
     int max_fire = 4;                 ///< the most neurons that act on one token, the strongest first
+    bool keep_scores = false;         ///< keep every record's score at each token (last_scores(), for the step log)
 };
 
 /// One neuron that acted on a token.
@@ -44,6 +45,8 @@ public:
     const std::vector<uint16_t>& layers() const { return layers_; }
     /// The neurons that acted on the last on_logits(), the strongest first.
     const std::vector<Fire>& last_fires() const { return fires_; }
+    /// With keep_scores: every record's score at the last on_logits() (NaN when a layer it needs was not seen).
+    const std::vector<float>& last_scores() const { return scores_; }
     /// The records the index would look at for this row at `layer` (all of them below brute_below).  For tests and
     /// for measuring how much the index skips.
     std::vector<size_t> candidates(uint16_t layer, const float* h) const;
@@ -68,6 +71,7 @@ private:
     std::map<uint16_t, std::vector<float>> seen_;   ///< this position's rows
     std::vector<Route> seen_route_;
     std::vector<Fire> fires_;
+    std::vector<float> scores_;
 };
 
 }  // namespace strata::poly::jasosa

@@ -157,11 +157,14 @@ bool Spy::route_ok(const Record& r) const {
 
 void Spy::on_logits(int64_t pos, float* logits, int n_vocab) {
     fires_.clear();
+    scores_.clear();
     if (f_.records.empty() || pos != seen_pos_) {
         forget();
         return;
     }
     if ((uint32_t) n_vocab < f_.header.n_vocab) throw std::invalid_argument("jasosa: fewer logits than the vocabulary");
+    if (cfg_.keep_scores)
+        for (const Record& r : f_.records) scores_.push_back(score(r));
     std::vector<size_t> look;
     for (const auto& [layer, g] : groups_) {
         auto it = seen_.find(layer);

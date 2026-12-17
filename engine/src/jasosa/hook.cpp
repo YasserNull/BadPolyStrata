@@ -38,6 +38,7 @@ HookSettings settings_from_env(const std::function<const char*(const char*)>& ge
     if (const char* v = get("STRATA_JASOSA_TRACE")) s.trace_file = v;
     if (const char* v = get("STRATA_JASOSA_LAYERS"); v && *v) s.trace_layers = parse_layers(v);
     s.loop = parse_loop(get("STRATA_JASOSA_LOOP"));
+    if (const char* v = get("STRATA_JASOSA_LOG")) s.log_file = v;
     return s;
 }
 
@@ -45,6 +46,11 @@ std::unique_ptr<Hook> Hook::make(const HookSettings& s, const Header& model, Spy
     if (!s.on()) return nullptr;
     std::unique_ptr<Hook> h(new Hook());
     h->loop_cfg_ = s.loop;
+    if (!s.log_file.empty()) {
+        h->log_.open(s.log_file);
+        if (!h->log_) throw std::runtime_error("jasosa: cannot write " + s.log_file);
+        cfg.keep_scores = true;
+    }
     if (!s.run_file.empty()) h->spy_.emplace(load_for(s.run_file, model), cfg);
     if (!s.trace_file.empty()) {
         TraceConfig tc;
@@ -76,12 +82,32 @@ void Hook::on_logits(int64_t pos, float* logits, int n_vocab) {
     if (spy_) spy_->on_logits(pos, logits, n_vocab);
     if (loop_) loop_->on_logits(pos, logits, n_vocab);
     if (rec_) rec_->on_logits(pos, logits, n_vocab);
+    if (log_.is_open()) {   // what the token is picked from, and what acted on it
+        pending_ = LogStep{};
+        pending_.pos = pos;
+        std::vector<int32_t> idx((size_t) n_vocab);
+        for (int i = 0; i < n_vocab; ++i) idx[(size_t) i] = i;
+        const size_t k = std::min<size_t>(8, idx.size());
+        std::partial_sort(idx.begin(), idx.begin() + (long) k, idx.end(), [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+        for (size_t i = 0; i < k; ++i) pending_.top.push_back({idx[i], logits[idx[i]]});
+        if (spy_) {
+            pending_.scores = spy_->last_scores();
+            for (const Fire& f : spy_->last_fires()) pending_.fires.push_back({f.record, f.score, f.gate});
+        }
+    }
 }
 
 void Hook::on_picked(int64_t pos, int32_t token) {
     if (spy_) spy_->on_picked(pos, token);
     if (rec_) rec_->on_picked(pos, token);
     if (loop_) loop_->on_picked(pos, token);
+    if (log_.is_open()) {
+        pending_.step = log_step_++;
+        pending_.token = token;
+        if (loop_) pending_.guard = {true, loop_->armed(), loop_->off(), loop_->raises(), loop_->lowers(), loop_->blocks()};
+        log_ << step_line(pending_, log_text_) << '\n';
+        log_.flush();
+    }
 }
 
 void Hook::on_rewind(int64_t pos) {

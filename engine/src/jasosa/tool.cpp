@@ -3,6 +3,7 @@
 // Tokens are ids; with --model M.gguf show and mark also print their text, from that file's vocabulary (text.hpp).
 #include "calibrate.hpp"
 #include "find.hpp"
+#include "steplog.hpp"
 #include "fingerprint.hpp"
 #include "text.hpp"
 #include "trace.hpp"
@@ -37,6 +38,8 @@ const char* const kUsage =
     "      for each step of the thinking whose top-2 gap is small: resume from there with the second choice forced\n"
     "      (strata-poly --resume-ids, a jasosa run, STRATA_GPU_EXPERTS as in the environment), stop after the answer's\n"
     "      first paragraph (not with --full-answer) and say whether the answer matches REGEX\n"
+    "  jasosa_tool diff A.jsonl B.jsonl [--context 3] [--rows 20]\n"
+    "      two step logs (STRATA_JASOSA_LOG) side by side from the first step whose tokens differ\n"
     "  jasosa_tool info FILE.jssa\n"
     "      the file's model and records\n"
     "STEP is the step's number as show lists it.  Layer 'out' is the output row.\n";
@@ -296,6 +299,19 @@ int find_cmd(const std::vector<std::string>& a) {
     return 0;
 }
 
+int diff_cmd(const std::vector<std::string>& a) {
+    if (a.size() < 3) usage_error("diff needs two step logs");
+    size_t context = 3, rows = 20;
+    for (size_t i = 3; i < a.size(); ++i) {
+        if (i + 1 >= a.size()) usage_error(a[i] + " needs a value");
+        if (a[i] == "--context") context = (size_t) number(a[++i], "--context");
+        else if (a[i] == "--rows") rows = (size_t) number(a[++i], "--rows");
+        else usage_error("unknown option " + a[i]);
+    }
+    std::printf("%s", diff_runs(read_log(a[1]), read_log(a[2]), context, rows).c_str());
+    return 0;
+}
+
 int info(const std::string& path) {
     const Fingerprints f = load(path);
     std::printf("fingerprints %s: model %016llx, width %u, vocabulary %u, %zu records\n", path.c_str(),
@@ -324,6 +340,7 @@ int main(int argc, char** argv) {
         if (a[0] == "mark") return mark_cmd(a);
         if (a[0] == "calibrate") return calibrate_cmd(a);
         if (a[0] == "find") return find_cmd(a);
+        if (a[0] == "diff") return diff_cmd(a);
         if (a[0] == "info" && a.size() == 2) return info(a[1]);
         usage_error("unknown command or wrong arguments");
     } catch (const std::exception& e) {

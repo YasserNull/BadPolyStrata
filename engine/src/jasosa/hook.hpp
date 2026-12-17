@@ -5,6 +5,7 @@
 //   STRATA_JASOSA_RUN=FILE.jssa       runtime mode: load the fingerprints, fire the penalty neurons
 //   STRATA_JASOSA_TRACE=FILE.jstr     training mode: record every token's path, written by finish()
 //   STRATA_JASOSA_LAYERS=20,30,out    the layers the trace keeps (default: out, the output row)
+//   STRATA_JASOSA_LOG=FILE.jsonl      one JSON line per step: token, top 8 logits, scores of the records, fires, guard (steplog.hpp)
 //   STRATA_JASOSA_LOOP=24:4           the loop guard (loop.hpp): after 4 copies of a 24-token span, help the model out
 //
 // Both may be set: training with the spy on is how a person checks that a new record fixes the answer.
@@ -12,8 +13,10 @@
 
 #include "loop.hpp"
 #include "spy.hpp"
+#include "steplog.hpp"
 #include "trace.hpp"
 
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -26,7 +29,8 @@ struct HookSettings {
     std::string trace_file;
     std::vector<int> trace_layers{kOutputLayer};
     std::optional<LoopConfig> loop;
-    bool on() const { return !run_file.empty() || !trace_file.empty() || loop.has_value(); }
+    std::string log_file;
+    bool on() const { return !run_file.empty() || !trace_file.empty() || loop.has_value() || !log_file.empty(); }
 };
 
 /// The settings from the environment; `get` stands for std::getenv (tests pass their own).  Throws
@@ -71,6 +75,9 @@ public:
     void attach_loop(LoopTokens t, LoopGuard::Log log = nullptr);
     /// A resumed run: the ids taken from the earlier run, as the guard's history (see LoopGuard::seed).
     void seed_loop(const std::vector<int32_t>& ids, int64_t first_pos) { if (loop_) loop_->seed(ids, first_pos); }
+    /// The step log (STRATA_JASOSA_LOG): `text` gives a token's text; `base` is the step number of the first token this
+    /// run picks (a resumed run: the K ids it took over).
+    void set_log(std::function<std::string(int32_t)> text, int64_t base) { log_text_ = std::move(text); log_step_ = base; }
     const LoopGuard* loop() const { return loop_ ? &*loop_ : nullptr; }
 
     const Spy* spy() const { return spy_ ? &*spy_ : nullptr; }
@@ -82,6 +89,10 @@ private:
     std::optional<TraceRecorder> rec_;
     std::optional<LoopConfig> loop_cfg_;
     std::optional<LoopGuard> loop_;
+    std::ofstream log_;
+    std::function<std::string(int32_t)> log_text_;
+    int64_t log_step_ = 0;
+    LogStep pending_;
     std::string trace_file_;
     std::vector<int> trace_layers_;
 };
