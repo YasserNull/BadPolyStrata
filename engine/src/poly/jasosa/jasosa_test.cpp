@@ -3,6 +3,7 @@
 //   c++ -std=c++20 -Isrc/poly/jasosa src/poly/jasosa/jasosa_test.cpp src/poly/jasosa/*.cpp -o jasosa_test
 //   (leave tool.cpp out) && ./jasosa_test
 #include "jasosa.hpp"
+#include "calibrate.hpp"
 #include "fingerprint.hpp"
 #include "key.hpp"
 #include "spy.hpp"
@@ -420,6 +421,41 @@ void test_spy_index() {
     std::printf("  index: %zu of %d records looked at per token on average\n", looked / 300, n);
 }
 
+void test_calibrate() {
+    std::mt19937 rng(6);
+    const int n_embd = 256;
+    const auto token_part = random_row(rng, n_embd);
+    const auto ctx_c = random_row(rng, n_embd);
+    const auto ctx_c2 = random_row(rng, n_embd);
+    const auto ctx_asked = random_row(rng, n_embd);
+    const auto path_of = [&](const std::vector<float>& ctx, float w) {
+        const auto row = mix(token_part, 1.f, ctx, w);
+        return Path{quantize(row.data(), n_embd, kOutputLayer)};
+    };
+    Record r;
+    r.bad_token = 1;
+    r.keys = path_of(mix(ctx_c, 1.f, ctx_c2, 0.f), 1.f);   // "write C code"
+
+    const Path same = path_of(ctx_c, 1.f);
+    const Path also_wrong = path_of(mix(ctx_c, 1.f, ctx_c2, 0.4f), 1.f);   // a close rewording of the C prompt
+    const Path asked = path_of(ctx_asked, 1.f);                             // "write import stdio.h"
+    check(std::fabs(path_score(r, same) - 1.f) < 1e-3f, "a record scores 1 on its own path");
+    check(std::isnan(path_score(r, Path{quantize(token_part.data(), n_embd, 3)})), "a missing layer scores NaN");
+
+    const Calibration c = calibrate(r, {same, also_wrong}, {asked});
+    check(c.ok && c.threshold > c.highest_quiet && c.threshold < c.lowest_fire, "the threshold sits between the two sides");
+    check(path_score(r, also_wrong) > c.threshold && path_score(r, asked) < c.threshold,
+          "it fires on the rewording and stays quiet on the other prompt");
+
+    const Calibration clash = calibrate(r, {asked}, {same});
+    check(!clash.ok, "a quiet path closer than a firing one cannot be told apart");
+
+    const Calibration alone = calibrate(r, {}, {});
+    check(alone.ok && alone.threshold > 0.9f && alone.threshold < 1.f, "with no paths: just under its own path");
+    check(throws([&] { (void) calibrate(r, {Path{quantize(token_part.data(), n_embd, 3)}}, {}); }),
+          "a firing path without the record's layer is refused");
+}
+
 }  // namespace
 
 int main() {
@@ -429,6 +465,7 @@ int main() {
     test_trace();
     test_spy();
     test_spy_index();
+    test_calibrate();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }
