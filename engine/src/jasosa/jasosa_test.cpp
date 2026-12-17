@@ -8,6 +8,7 @@
 #include "fingerprint.hpp"
 #include "hook.hpp"
 #include "answer.hpp"
+#include "find.hpp"
 #include "key.hpp"
 #include "loop.hpp"
 #include "resume.hpp"
@@ -814,6 +815,33 @@ void test_answer_stop() {
     }
 }
 
+void test_find() {
+    Trace t;
+    const auto step = [&](int32_t picked, std::vector<Candidate> top) {
+        Step s;
+        s.picked = picked;
+        s.top = std::move(top);
+        t.steps.push_back(s);
+    };
+    step(5, {{5, 10.f}, {6, 9.5f}});            // 0: gap 0.5
+    step(7, {{7, 20.f}, {8, 10.f}});            // 1: gap 10, too big
+    step(5, {{5, 10.f}, {9, 8.5f}, {6, 8.f}});  // 2: gap 1.5, the alternative is 9
+    step(4, {{4, 3.f}});                         // 3: no alternative
+    step(5, {{6, 10.f}, {5, 9.9f}});            // 4: picked is the second kept token: gap -0.1
+    step(99, {{99, 5.f}, {1, 4.9f}});           // 5: </think> (id 99): the thinking ends here
+    step(5, {{5, 10.f}, {6, 9.9f}});            // 6: after it
+    auto c = find_candidates(t, 2.f, 99, 40);
+    check(c.size() == 3 && c[0].step == 4 && c[0].alt == 6 && c[1].step == 0 && c[1].alt == 6 && c[2].step == 2 && c[2].alt == 9,
+          "find: close calls before </think>, the smallest gap first, the likeliest other token");
+    check(std::fabs(c[2].gap - 1.5f) < 1e-5f && std::fabs(c[0].gap + 0.1f) < 1e-5f, "find: the gap is picked minus alternative");
+    c = find_candidates(t, 2.f, 99, 2);
+    check(c.size() == 2 && c[1].step == 0, "find: capped at max_steps");
+    check(find_candidates(t, 0.2f, 99, 40).size() == 1 && find_candidates(t, 2.f, -1, 40).size() == 5, "find: the gap limit, and every step without a think id");
+    check(answer_of("abc</think>\n\n 3 sisters. \n") == "3 sisters." && answer_of("no end of thinking").empty() && answer_of("x</think>\n\n").empty(),
+          "find: the answer after </think>, trimmed");
+    check(shell_quote("it's a \"test\" $x") == "'it'\\''s a \"test\" $x'", "find: shell quoting");
+}
+
 int main() {
     test_model_id();
     test_keys();
@@ -826,6 +854,7 @@ int main() {
     test_loop();
     test_resume();
     test_answer_stop();
+    test_find();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }

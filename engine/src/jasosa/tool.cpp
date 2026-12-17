@@ -2,14 +2,18 @@
 // step where the wrong reasoning started into a record, sets a record's threshold from other paths, and lists a file.
 // Tokens are ids; with --model M.gguf show and mark also print their text, from that file's vocabulary (text.hpp).
 #include "calibrate.hpp"
+#include "find.hpp"
 #include "fingerprint.hpp"
 #include "text.hpp"
 #include "trace.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,6 +32,11 @@ const char* const kUsage =
     "      the step where the wrong reasoning started, as a record added to FILE.jssa (made if missing)\n"
     "  jasosa_tool calibrate FILE.jssa RECORD [--fire TRACE.jstr:STEP]... [--quiet TRACE.jstr:STEP]...\n"
     "      set the record's threshold between the paths it must fire on and those it must stay quiet on\n"
+    "  jasosa_tool find --trace T.jstr --model M.gguf --prompt TEXT --expect REGEX [--gap 2.0] [--max-steps 40]\n"
+    "                   [--run F.jssa] [--loop N:C] [--max-new 4096] [--full-answer] [--no-think] [--bin strata-poly]\n"
+    "      for each step of the thinking whose top-2 gap is small: resume from there with the second choice forced\n"
+    "      (strata-poly --resume-ids, a jasosa run, STRATA_GPU_EXPERTS as in the environment), stop after the answer's\n"
+    "      first paragraph (not with --full-answer) and say whether the answer matches REGEX\n"
     "  jasosa_tool info FILE.jssa\n"
     "      the file's model and records\n"
     "STEP is the step's number as show lists it.  Layer 'out' is the output row.\n";
@@ -198,6 +207,95 @@ int calibrate_cmd(const std::vector<std::string>& a) {
     return 0;
 }
 
+// find: for the steps of a trace that were close calls, resume from the step with the second choice forced and see
+// whether the answer comes out right.  It runs strata-poly (next to this tool, or --bin) once per step.
+int find_cmd(const std::vector<std::string>& a) {
+    std::string trace_path, model, prompt, expect, bin, run_file, loop;
+    float gap = 2.f;
+    long long max_steps = 40, max_new = 4096;
+    bool early = true, think = true;
+    for (size_t i = 1; i < a.size(); ++i) {
+        const auto val = [&]() -> const std::string& {
+            if (i + 1 >= a.size()) usage_error(a[i] + " needs a value");
+            return a[++i];
+        };
+        if (a[i] == "--trace") trace_path = val();
+        else if (a[i] == "--model") model = val();
+        else if (a[i] == "--prompt") prompt = val();
+        else if (a[i] == "--expect") expect = val();
+        else if (a[i] == "--gap") gap = real(val(), "--gap");
+        else if (a[i] == "--max-steps") max_steps = number(val(), "--max-steps");
+        else if (a[i] == "--max-new") max_new = number(val(), "--max-new");
+        else if (a[i] == "--bin") bin = val();
+        else if (a[i] == "--run") run_file = val();
+        else if (a[i] == "--loop") loop = val();
+        else if (a[i] == "--full-answer") early = false;
+        else if (a[i] == "--no-think") think = false;
+        else usage_error("unknown option " + a[i]);
+    }
+    if (trace_path.empty() || model.empty() || prompt.empty() || expect.empty())
+        usage_error("find needs --trace, --model, --prompt and --expect");
+    if (bin.empty()) bin = (std::filesystem::read_symlink("/proc/self/exe").parent_path() / "strata-poly").string();
+    const std::regex re(expect, std::regex::ECMAScript);
+    const Vocab v = Vocab::load(model);
+    const int32_t think_end = v.encode("</think>").at(0);
+    const Trace t = load_trace(trace_path);
+    std::vector<int32_t> picked;
+    for (const Step& s : t.steps) picked.push_back(s.picked);
+    const std::string original = answer_of(v.decode(picked));
+    std::printf("trace %s: %zu steps; its own answer %s /%s/\n", trace_path.c_str(), t.steps.size(),
+                !original.empty() && std::regex_search(original, re) ? "matches" : "does not match", expect.c_str());
+    const std::vector<FindCandidate> cands = find_candidates(t, gap, think_end, (size_t) max_steps);
+    std::printf("%zu steps in the thinking with a gap of at most %.2f to the second choice (the %lld smallest gaps), each resumed with the second choice forced%s\n",
+                cands.size(), gap, max_steps, early ? ", stopped after the answer's first paragraph" : "");
+    std::printf("%6s  %-16s %-16s %6s  %-5s  answer\n", "step", "picked", "tried", "gap", "fixed");
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / ("jasosa_find_" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(tmp);
+    int fixed_n = 0;
+    for (const FindCandidate& c : cands) {
+        {
+            std::ofstream f(tmp / "ids");
+            for (size_t i = 0; i < c.step; ++i) f << picked[i] << ',';
+            f << c.alt << '\n';
+        }
+        std::string cmd = "env STRATA_JASOSA_TRACE=" + shell_quote((tmp / "run.jstr").string());
+        if (!run_file.empty()) cmd += " STRATA_JASOSA_RUN=" + shell_quote(run_file);
+        if (!loop.empty()) cmd += " STRATA_JASOSA_LOOP=" + shell_quote(loop);
+        cmd += " " + shell_quote(bin) + " --model " + shell_quote(model) + " --prompt " + shell_quote(prompt) + " --max-new " +
+               std::to_string(max_new) + " --resume-ids " + shell_quote((tmp / "ids").string()) + " --resume-at " +
+               std::to_string(c.step + 1) + " --resume-mode step";
+        if (early) cmd += " --stop-after-answer";
+        if (!think) cmd += " --no-think";
+        cmd += " 2>" + shell_quote((tmp / "err").string());
+        std::string out;
+        if (FILE* p = popen(cmd.c_str(), "r")) {
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+            pclose(p);
+        }
+        const size_t at = out.find("--- the answer as text ---\n");
+        std::string text = at == std::string::npos ? "" : out.substr(at + 27);
+        if (const size_t e = text.rfind("\n--- end ---"); e != std::string::npos) text.resize(e);
+        const std::string ans = answer_of(text);
+        const bool fixed = !ans.empty() && std::regex_search(ans, re);
+        fixed_n += fixed;
+        std::string shown = at == std::string::npos ? "(strata-poly gave no answer text: see " + (tmp / "err").string() + ")"
+                            : ans.empty()           ? "(thinking not closed)" : ans;
+        for (char& ch : shown) if (ch == '\n') ch = ' ';
+        if (shown.size() > 70) shown = shown.substr(0, 70) + "...";
+        std::printf("%6zu  %-16s %-16s %6.2f  %-5s  %s\n", c.step, v.show(c.picked).c_str(), v.show(c.alt).c_str(), c.gap,
+                    fixed ? "yes" : "no", shown.c_str());
+        std::fflush(stdout);
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("%zu steps tried, %d fixed, %.0f s in all (%.1f s a step)\n", cands.size(), fixed_n, secs,
+                cands.empty() ? 0.0 : secs / (double) cands.size());
+    std::filesystem::remove_all(tmp);
+    return 0;
+}
+
 int info(const std::string& path) {
     const Fingerprints f = load(path);
     std::printf("fingerprints %s: model %016llx, width %u, vocabulary %u, %zu records\n", path.c_str(),
@@ -225,6 +323,7 @@ int main(int argc, char** argv) {
         if (a[0] == "show" && a.size() == 4 && a[2] == "--model") return show(a[1], a[3]);
         if (a[0] == "mark") return mark_cmd(a);
         if (a[0] == "calibrate") return calibrate_cmd(a);
+        if (a[0] == "find") return find_cmd(a);
         if (a[0] == "info" && a.size() == 2) return info(a[1]);
         usage_error("unknown command or wrong arguments");
     } catch (const std::exception& e) {
