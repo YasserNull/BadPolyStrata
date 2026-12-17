@@ -7,10 +7,11 @@ set(POLY_JASOSA_SOURCES
   src/jasosa/trace.cpp
   src/jasosa/spy.cpp
   src/jasosa/calibrate.cpp
-  src/jasosa/hook.cpp)
+  src/jasosa/hook.cpp
+  src/jasosa/text.cpp)
 if(STRATA_BUILD_TESTS OR STRATA_BUILD_POLY)
   add_library(poly_jasosa STATIC ${POLY_JASOSA_SOURCES})
-  target_include_directories(poly_jasosa PUBLIC src/jasosa)
+  target_include_directories(poly_jasosa PUBLIC src/jasosa PRIVATE include)   # include: text.cpp's GGUF reader
   add_executable(jasosa_tool src/jasosa/tool.cpp)
   target_link_libraries(jasosa_tool PRIVATE poly_jasosa)
 endif()
