@@ -6,6 +6,7 @@
 #include "jasosa.hpp"
 #include "calibrate.hpp"
 #include "fingerprint.hpp"
+#include "io.hpp"
 #include "hook.hpp"
 #include "answer.hpp"
 #include "find.hpp"
@@ -185,6 +186,85 @@ void test_fingerprint_file() {
     check(throws([&] { (void) load_for(path, other); }), "load_for another model is refused");
     std::filesystem::remove(path);
     check(throws([&] { (void) load(path); }), "a missing file is refused");
+}
+
+// Version 2: the action and the note.  Version 1 files load as penalty records and re-save byte for byte.
+void test_note_format() {
+    std::mt19937 rng(21);
+    Fingerprints f;
+    f.header = {model_id("qwen35moe", 40, 64, 1000, 9), 64, 1000};
+    f.records.push_back(make_record(rng, 64, 10, 11));
+    f.records.push_back(make_record(rng, 64, 999, -1));
+    const auto v1 = encode(f);
+    check(v1[4] == 1 && v1[5] == 0, "a file of penalty records is written as version 1");
+    check(version_for(f) == 1, "version_for: penalty only is 1");
+    const Fingerprints back = decode(v1);
+    check(back.records[0].action == kActPenalty && back.records[0].note.empty(), "a version 1 record reads as a penalty");
+    check(encode(back) == v1, "a version 1 file re-saves byte for byte");
+
+    Fingerprints n = f;
+    Record note = make_record(rng, 64, 12, -1);
+    note.action = kActNote;
+    note.note = "Sara is one of the sisters.\nCount her too.";
+    n.records.push_back(note);
+    Record both = make_record(rng, 64, 13, 14);
+    both.action = kActBoth;
+    both.note = "Check the type of x first.";
+    n.records.push_back(both);
+    Record no_bad = make_record(rng, 64, -1, -1);
+    no_bad.action = kActNote;
+    no_bad.note = "A note with no token named.";
+    n.records.push_back(no_bad);
+    const auto v2 = encode(n);
+    check(v2[4] == 2 && version_for(n) == 2, "a file with a note is written as version 2");
+    const Fingerprints m = decode(v2);
+    check(m.records.size() == 5, "every record of a version 2 file comes back");
+    check(m.records[0].action == kActPenalty && m.records[0].note.empty(), "a penalty record in version 2 stays one");
+    check(m.records[2].action == kActNote && m.records[2].note == note.note, "a note record and its text come back");
+    check(m.records[3].action == kActBoth && m.records[3].note == both.note && m.records[3].alt_token == 14,
+          "a both record comes back");
+    check(m.records[4].bad_token == -1, "a note record may name no bad token");
+    check(m.records[2].keys.size() == note.keys.size() && m.records[2].keys[0].q == note.keys[0].q, "a note record's keys come back");
+    check(encode(m) == v2, "a version 2 file re-saves byte for byte");
+
+    Fingerprints bad = n;
+    bad.records[2].note.clear();
+    check(throws([&] { (void) encode(bad); }), "the note bit without a note is refused");
+    bad = n;
+    bad.records[0].note = "a note on a penalty-only record";
+    check(throws([&] { (void) encode(bad); }), "a note without the note bit is refused");
+    bad = n;
+    bad.records[2].action = 4;
+    check(throws([&] { (void) encode(bad); }), "an unknown action is refused");
+    bad = n;
+    bad.records[2].action = 0;
+    check(throws([&] { (void) encode(bad); }), "action 0 is refused");
+    bad = n;
+    bad.records[3].bad_token = -1;
+    check(throws([&] { (void) encode(bad); }), "the penalty bit needs a bad token");
+    bad = n;
+    bad.records[2].note = std::string(kMaxNoteBytes + 1, 'a');
+    check(throws([&] { (void) encode(bad); }), "a note over the limit is refused");
+    bad.records[2].note = std::string(kMaxNoteBytes, 'a');
+    check(!throws([&] { (void) encode(bad); }), "a note at the limit is fine");
+    for (const char* t : {"then </think> the answer", "<|im_end|>", "open <think> again", "caf\xc3\xa9", "bell\x07"}) {
+        bad = n;
+        bad.records[2].note = t;
+        check(throws([&] { (void) encode(bad); }), "a note with a special token or a byte outside printable ASCII is refused");
+    }
+    check(check_note("Count the sister herself.").empty() && !check_note("").empty(), "check_note");
+
+    auto future = v2;
+    future[4] = 3;   // version 3, with the checksum made again
+    future.resize(future.size() - 4);
+    const uint32_t c = io::crc32(future.data(), future.size());
+    for (int i = 0; i < 4; ++i) future.push_back((uint8_t) (c >> (8 * i)));
+    check(throws([&] { (void) decode(future); }), "a version this build does not know is refused");
+
+    const std::string path = temp_path("notes.jssa");
+    save(path, n);
+    check(load(path).records[3].note == both.note, "a version 2 file saves and loads");
+    std::filesystem::remove(path);
 }
 
 // Feeds the recorder what an engine would for one position.
@@ -922,6 +1002,7 @@ int main() {
     test_model_id();
     test_keys();
     test_fingerprint_file();
+    test_note_format();
     test_trace();
     test_spy();
     test_spy_index();

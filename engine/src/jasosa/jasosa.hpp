@@ -3,7 +3,9 @@
 #pragma once
 
 #include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -28,14 +30,26 @@ struct Route {
     bool operator==(const Route&) const = default;
 };
 
-/// One penalty neuron: where it fires (keys, route), how much (threshold, strength), and on what (bad, alt).
+/// What a record does when it fires (NOTES.md): lower the bad token (and raise the alternative), put its note into the
+/// thinking, or both.  Bits of Record::action.
+inline constexpr uint8_t kActPenalty = 1;
+inline constexpr uint8_t kActNote = 2;
+inline constexpr uint8_t kActBoth = kActPenalty | kActNote;
+
+/// The longest note, in bytes.
+inline constexpr size_t kMaxNoteBytes = 400;
+
+/// One penalty neuron: where it fires (keys, route), how much (threshold, strength), and on what (bad, alt).  A record
+/// with the note bit also carries a short text the engine writes into the model's thinking when it fires.
 struct Record {
-    int32_t bad_token = -1;
+    int32_t bad_token = -1;      ///< -1 only for a record without the penalty bit
     int32_t alt_token = -1;      ///< -1: none, only the bad token is lowered
     float threshold = 0.9f;      ///< cosine at or below it: the neuron gives exactly nothing
     float strength = 8.f;        ///< logits taken off the bad token at a perfect match
     std::vector<Key> keys;       ///< at least one; one per layer
     std::vector<Route> route;    ///< may be empty: then the route is not looked at
+    uint8_t action = kActPenalty;   ///< kActPenalty, kActNote or kActBoth
+    std::string note;            ///< with kActNote: printable ASCII and newlines, 1 to kMaxNoteBytes bytes; else empty
 };
 
 /// What a fingerprint file belongs to.
