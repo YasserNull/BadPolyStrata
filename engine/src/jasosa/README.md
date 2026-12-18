@@ -158,9 +158,28 @@ With `STRATA_JASOSA_RUN` or `STRATA_JASOSA_TRACE` set, strata-poly:
 - picks one token at a time with no guessed tokens and no card picks: `before_pick` (the output row, then the
   logits), the sampler, then `on_picked`;
 - writes the trace when the answer ends and prints how many tokens the spy acted on;
-- refuses `--serve` and `--check-batch`.
+- refuses `--serve` and `--check-batch` (with `--serve`, use the JASOSA line below).
 
 Without them, the engine runs as before: no row copy, no new launches, the same decode loop.
+
+### Per request, in `--serve` (serve.hpp)
+
+A server asks for the spy, notes and a trace for one request with a line before its GEN:
+
+```
+JASOSA run=L1.jssa run=L4.jssa notes=3:0 trace=/tmp/r.jstr log=/tmp/r.jsonl
+  -> JASOSA ok records=2 notes=on trace=yes        (or ERR JASOSA: why)
+GEN ...
+  -> T ... T ...
+  -> JNOTE 57 0 L4.jssa      a note went in at answer step 57: record 0 of L4.jssa (the path as sent)
+  -> JSPY 1 212              the spy acted on 1 of 212 tokens
+  -> JTRACE 212 /tmp/r.jstr  the trace was written
+  -> DONE ...
+```
+
+The files are checked when the line comes (they must be of the loaded model). The line holds for the next GEN
+only; it is refused for BGEN, while batch slots write, with `prefill=1` and with a temperature above 0. That answer
+runs a token at a time as above, and the row copy stops when it ends. Paths must not hold white space.
 
 ## Build and a first test (GTX 1660 Ti, sm_75)
 

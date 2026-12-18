@@ -18,6 +18,7 @@
 #include "loop.hpp"
 #include "notes.hpp"
 #include "resume.hpp"
+#include "serve.hpp"
 #include "spy.hpp"
 #include "trace.hpp"
 
@@ -1002,6 +1003,64 @@ void test_hook_files() {
     std::filesystem::remove(log);
 }
 
+// The JASOSA line of strata-poly --serve, and the lines it prints after the answer.
+void test_serve_line() {
+    check(throws([] { (void) parse_serve_line("JASOSA"); }), "serve: a line with nothing asked is refused");
+    check(throws([] { (void) parse_serve_line("JASOSAX run=a"); }), "serve: another command is refused");
+    check(throws([] { (void) parse_serve_line("JASOSA run="); }), "serve: an empty value is refused");
+    check(throws([] { (void) parse_serve_line("JASOSA color=red"); }), "serve: an unknown key is refused");
+    check(throws([] { (void) parse_serve_line("JASOSA run=a.jssa run=a.jssa"); }), "serve: one file twice is refused");
+    check(throws([] { (void) parse_serve_line("JASOSA run=a.jssa notes=x"); }), "serve: notes it cannot read are refused");
+    check(throws([] { (void) parse_serve_line("JASOSA notes=3:0"); }), "serve: notes alone ask for nothing");
+    const ServeJasosa r = parse_serve_line("JASOSA run=a.jssa  run=b.jssa notes=2:0 trace=t.jstr log=l.jsonl\r");
+    check(r.settings.run_files == std::vector<std::string>{"a.jssa", "b.jssa"} && r.settings.trace_file == "t.jstr" &&
+              r.settings.log_file == "l.jsonl" && r.settings.notes.max_notes == 2 && r.settings.notes.wait == 0,
+          "serve: every key is read");
+    check(parse_serve_line("JASOSA trace=t.jstr").settings.notes.wait == NoteConfig{}.wait, "serve: notes keep their default");
+
+    std::mt19937 rng(17);
+    const int n_embd = 64, n_vocab = 32;
+    const Header h{99, (uint32_t) n_embd, (uint32_t) n_vocab};
+    const std::string a = temp_path("serve_a.jssa"), b = temp_path("serve_b.jssa"), tr = temp_path("serve.jstr");
+    const auto row = random_row(rng, n_embd);
+    Record pen;
+    pen.bad_token = 4;
+    pen.alt_token = 5;
+    pen.keys.push_back(quantize(random_row(rng, n_embd).data(), n_embd, kOutputLayer));
+    Record note;
+    note.action = kActNote;
+    note.bad_token = -1;
+    note.note = "count again";
+    note.keys.push_back(quantize(row.data(), n_embd, kOutputLayer));
+    save(a, Fingerprints{h, {pen}});
+    save(b, Fingerprints{h, {note}});
+    const ServeJasosa req = parse_serve_line("JASOSA run=" + a + " run=" + b + " notes=3:0 trace=" + tr);
+    auto hook = Hook::make(req.settings, h);
+    check(serve_ok_line(*hook, req.settings) == "JASOSA ok records=2 notes=on trace=yes", "serve: the ok line");
+    hook->attach_notes(toy_note_tokens(), {NoteText{1, note.note, {10, 14, 15}, 1}}, [](const std::string&) {});
+    hook->seed_notes({1}, 0);
+    std::vector<float> logits((size_t) n_vocab, 0.f);
+    logits[20] = 1.f;
+    int64_t pos = 0;
+    hook->before_pick(pos, random_row(rng, n_embd).data(), n_embd, logits.data(), n_vocab);
+    hook->on_picked(pos++, 20);
+    hook->before_pick(pos, row.data(), n_embd, logits.data(), n_vocab);   // the note record fires: wait 0, in at step 1
+    while (hook->forced() >= 0) {
+        const int32_t t = hook->forced();
+        hook->on_picked(pos++, t);
+        if (hook->forced() < 0) break;
+        hook->before_pick(pos, row.data(), n_embd, logits.data(), n_vocab);
+    }
+    hook->finish();
+    const std::vector<std::string> lines = serve_result_lines(*hook, req.settings, 1, 5);
+    check(lines.size() == 3 && lines[0] == "JNOTE 1 0 " + b && lines[1] == "JSPY 1 5" && lines[2].rfind("JTRACE ", 0) == 0 &&
+              lines[2].find(" " + tr) != std::string::npos,
+          "serve: JNOTE names the step, the record's number in its file and the file; then JSPY and JTRACE");
+    std::filesystem::remove(a);
+    std::filesystem::remove(b);
+    std::filesystem::remove(tr);
+}
+
 void test_loop() {
     // vocabulary of 20: 7 = </think>, 13 = <|im_end|>, 9 = "\n\n" and 12 = "." (sentence ends); the rest are not
     LoopTokens tk;
@@ -1397,6 +1456,7 @@ int main() {
     test_notes();
     test_hook_notes();
     test_hook_files();
+    test_serve_line();
     test_loop();
     test_resume();
     test_answer_stop();

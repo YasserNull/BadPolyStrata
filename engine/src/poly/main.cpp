@@ -30,6 +30,7 @@
 #include "../jasosa/resume.hpp"   // --resume-ids / --resume-at
 #include "../jasosa/text.hpp"   // --prompt: text to ids and the answer back to text, from the GGUF's vocabulary
 #include "../jasosa/trials.hpp"   // --trials FILE: many trials of one run in one process
+#include "../jasosa/serve.hpp"   // --serve: the JASOSA line, the spy and notes for one request
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -632,6 +633,15 @@ struct CacheFlags {
     std::string shared_prefix_dir;   // --shared-prefix-dir: persistent disk cache for auto-captured shared prefixes
 };
 
+// The model as the spy's files name it: arch, layers, width, vocabulary and the weights' size.
+static strata::poly::jasosa::Header jasosa_model(const Engine& engine) {
+    uint64_t bytes = 0;
+    for (const auto& v : engine.model_views()) bytes += v.second;
+    return strata::poly::jasosa::Header{
+        strata::poly::jasosa::model_id(engine.arch(), engine.n_layer(), engine.n_embd(), engine.n_vocab(), bytes),
+        (uint32_t) engine.n_embd(), (uint32_t) engine.n_vocab()};
+}
+
 struct Session {
     Engine& engine;
     std::vector<int32_t> eos;
@@ -675,6 +685,7 @@ struct Session {
     // STRATA_JASOSA_RUN / STRATA_JASOSA_TRACE: the penalty spy and the trace of every token's path (engine/src/jasosa).
     // Null without them, and generate() runs as it always did.
     std::unique_ptr<strata::poly::jasosa::Hook> jasosa;
+    long long jasosa_acted = 0, jasosa_seen = 0;   // the last answer's: tokens the spy acted on, and saw
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     // --partial-window: the window tokens the block's guesses may fill, from 2 up while they are right (wide_cap.hpp).
     // One for the Session, so for every request and room of --serve: each answer starts at 2, and what it learned of
@@ -687,6 +698,7 @@ struct Session {
     bool has_mild_shrink_ = false;
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
+    std::string model_file;               // --model: the GGUF, whose vocabulary a JASOSA request's notes read
     std::string conv_cache_dir;           // --conversation-cache-dir: folder of spilled conv-<hash>.bin rooms
     long long conv_cache_disk_mib = 0;    // effective requested disk quota in MiB (0 = off)
     std::string shared_prefix_dir;        // --shared-prefix-dir: folder of persisted prefix-<hash>.bin auto prefixes
@@ -1310,6 +1322,8 @@ struct Session {
                 std::fprintf(stderr, "strata-poly: jasosa: the trace holds %zu tokens\n", rec->trace().steps.size());
             if (const auto* notes = jasosa->notes())
                 std::fprintf(stderr, "strata-poly: jasosa: %d note(s) went into the thinking\n", notes->written());
+            jasosa_acted = spy_fired;
+            jasosa_seen = spy_turns;
         } else if (max_new > 0) {
             const int sam_burst_cap =
                 (omni_tree_on && most > 1 && engine.can_burst_window()) ? std::min(48, engine.max_burst_window()) : most;
@@ -3080,6 +3094,9 @@ int serve(Session& ss) {
 #endif
     static Lines lines;   // its thread may still be in a read when this function returns
     Pictures pictures;    // the engine reads the last request's until the next one's are set
+    // JASOSA line: the spy, notes and trace for the next GEN alone (jasosa/serve.hpp); the vocabulary is read once
+    std::optional<strata::poly::jasosa::ServeJasosa> jas_next;
+    std::shared_ptr<const strata::poly::jasosa::Vocab> jas_vocab;
     // the experts' use (--expert-profile): as if it was last saved long ago, so that the first answer saves it
     Clock::time_point saved = Clock::now() - std::chrono::milliseconds((long long) kProfileSaveMs);
     const auto writing = [&] {
@@ -3957,6 +3974,38 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        if (line.rfind("JASOSA", 0) == 0 && (line.size() == 6 || line[6] == ' ' || line[6] == '\r')) {
+            // JASOSA run=F.jssa ... notes=M:W trace=F.jstr log=F.jsonl: for the next GEN.  The files are checked here
+            // (they must be of this model), so the GEN that follows does not fail on them.
+            namespace jas = strata::poly::jasosa;
+            jas_next.reset();
+            try {
+                jas::ServeJasosa req = jas::parse_serve_line(line);
+                if (!req.settings.trace_file.empty() || !req.settings.log_file.empty()) {
+                    // check the folders now: a trace that cannot be written must fail before the answer, not after
+                    for (const std::string& f : {req.settings.trace_file, req.settings.log_file}) {
+                        if (f.empty()) continue;
+                        const std::filesystem::path dir = std::filesystem::path(f).parent_path();
+                        if (!dir.empty() && !std::filesystem::is_directory(dir))
+                            throw std::runtime_error("no folder " + dir.string());
+                    }
+                }
+                jas::HookSettings probe_settings = req.settings;
+                probe_settings.log_file.clear();   // the probe writes nothing
+                if (probe_settings.on()) {
+                    const auto probe = jas::Hook::make(probe_settings, jasosa_model(engine));   // the files load, for this model
+                    std::printf("%s\n", jas::serve_ok_line(*probe, req.settings).c_str());
+                } else {
+                    std::printf("JASOSA ok records=0 notes=off trace=no\n");
+                }
+                jas_next = std::move(req);
+            } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                std::printf("ERR JASOSA: %s\n", e.what());
+            }
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("VRAM", 0) == 0 && (line.size() == 4 || line[4] == ' ')) {
             if (writing()) {
                 std::printf("ERR VRAM: not while batch slots are writing\n");
@@ -4236,6 +4285,59 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        // A JASOSA line before this GEN: the spy, notes and trace for this answer alone.  Its decode runs a token at a
+        // time with the logits on the host (generate()'s jasosa path), so the batch slots must be idle and the pick
+        // greedy, for a run that repeats.  The hook, the kept row and the counts go when the request ends, however it ends.
+        std::optional<strata::poly::jasosa::ServeJasosa> jreq = std::move(jas_next);
+        jas_next.reset();
+        struct JasosaEnd {
+            Session& ss;
+            bool on = false;
+            ~JasosaEnd() {
+                if (!on) return;
+                ss.jasosa.reset();
+                ss.jasosa_acted = ss.jasosa_seen = 0;
+                try { ss.engine.keep_out_row(false); } catch (const std::exception& e) {
+                    std::fprintf(stderr, "strata-poly: jasosa: keep_out_row(false): %s\n", e.what());
+                }
+            }
+        } jasosa_end{ss};
+        if (jreq) {
+            namespace jas = strata::poly::jasosa;
+            std::string why;
+            if (admit >= 0) why = "for GEN only, not BGEN";
+            else if (writing()) why = "not while batch slots are writing";
+            else if (req_prefill_only) why = "not with prefill=1";
+            else if (s.temperature > 0.f) why = "needs temperature 0 (a run that repeats)";
+            if (why.empty()) {
+                try {
+                    const jas::HookSettings& js = jreq->settings;
+                    ss.jasosa = jas::Hook::make(js, jasosa_model(engine));
+                    jasosa_end.on = true;
+                    if (ss.jasosa->wants_notes() || !js.log_file.empty()) {
+                        if (!jas_vocab) jas_vocab = std::make_shared<const jas::Vocab>(jas::Vocab::load(ss.model_file));
+                        if (!js.log_file.empty()) {
+                            const auto lv = jas_vocab;
+                            ss.jasosa->set_log([lv](int32_t id) { return lv->decode(id); }, 0);
+                        }
+                        if (ss.jasosa->wants_notes()) {
+                            ss.jasosa->attach_notes(*jas_vocab);
+                            ss.jasosa->seed_notes(ids, 0);   // the prompt says whether the thinking is open
+                        }
+                    }
+                    ss.jasosa->require(jas::EngineGives{{jas::kOutputLayer}, false});
+                    engine.keep_out_row(true);
+                } catch (const std::exception& e) {
+                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                    why = e.what();
+                }
+            }
+            if (!why.empty()) {
+                std::printf("ERR JASOSA: %s\n", why.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+        }
         std::string wrong;
         if (file.empty()) pictures = Pictures{};
         else if (!engine.sees()) wrong = "this model does not read pictures";
@@ -4395,7 +4497,7 @@ int serve(Session& ss) {
                         }
                         std::fflush(stdout);
                     },
-                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
+                    (slots.empty() || req_prefill_only || ss.jasosa) ? nullptr : &between, req_prefill_only, prefix_at,
                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
@@ -4434,6 +4536,12 @@ int serve(Session& ss) {
             std::printf("ERR %s\n", e.what());
             std::fflush(stdout);
             continue;
+        }
+        if (ss.jasosa && jreq) {   // JNOTE / JSPY / JTRACE lines, before DONE (jasosa/serve.hpp)
+            for (const std::string& l : strata::poly::jasosa::serve_result_lines(*ss.jasosa, jreq->settings, ss.jasosa_acted,
+                                                                               ss.jasosa_seen))
+                std::printf("%s\n", l.c_str());
+            std::fflush(stdout);
         }
         // STRATA_REQUEST_LINES=1: one stdout line per finished request, like Strata's own engine (the same summary, to
         // the log on stderr so echo_requests picks it up): prompts, cached, fresh tokens read, and both rates.  Any
@@ -6218,6 +6326,7 @@ int main(int argc, char** argv) {
         engine.warn_host_ram_config();
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
+        ss.model_file = o.model;
         ss.trace_events = want_trace_events;
         if (engine.drafts() && !engine.guesses_at_once() && ss.mtp_window != kBlockWindow)
             std::fprintf(stderr, "strata-poly: MTP window %d (cumulative confidence threshold %.2f)\n",
@@ -6236,12 +6345,10 @@ int main(int argc, char** argv) {
         if (const strata::poly::jasosa::HookSettings js = strata::poly::jasosa::settings_from_env(std::getenv); js.on()) {
             namespace jas = strata::poly::jasosa;
             if (want_serve || check > 0)
-                throw std::runtime_error("jasosa: STRATA_JASOSA_RUN and STRATA_JASOSA_TRACE work with one prompt for now, "
-                                         "not with --serve or --check-batch");
-            uint64_t bytes = 0;
-            for (const auto& v : engine.model_views()) bytes += v.second;
-            const jas::Header header{jas::model_id(engine.arch(), engine.n_layer(), engine.n_embd(), engine.n_vocab(), bytes),
-                                     (uint32_t) engine.n_embd(), (uint32_t) engine.n_vocab()};
+                throw std::runtime_error("jasosa: STRATA_JASOSA_RUN and STRATA_JASOSA_TRACE work with one prompt, not with "
+                                         "--serve or --check-batch; with --serve, send a JASOSA line before a GEN "
+                                         "(engine/src/jasosa/serve.hpp)");
+            const jas::Header header = jasosa_model(engine);
             ss.jasosa = jas::Hook::make(js, header);
             if (js.loop) ss.jasosa->attach_loop(jas::loop_tokens(jas::Vocab::load(o.model)));   // the guard reads the GGUF's vocabulary
             if (!js.log_file.empty()) {   // the step log gets the tokens' text from the GGUF's vocabulary
