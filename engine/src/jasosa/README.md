@@ -81,7 +81,7 @@ Size: one key of 2048 values is about 2 KB in int8. 100,000 records with one key
 | `learn.hpp`, `learn.cpp` | The pure parts of `jasosa_tool learn` (trial lines, the note prompt, cleaning the note). |
 | `judges/code.py` | A judge for code answers: runs the answer's code block (python, c, cpp or any command). |
 | `tool.cpp` | `jasosa_tool`: show, mark (`--note`), calibrate, info, find (`--judge`), score, diff, learn. |
-| `toy_poly.cpp` | Test builds only: a CPU stand-in for strata-poly that drives the real Hook, for `ctest -R jasosa_learn_toy`. |
+| `toy_poly.cpp` | Test builds only: a CPU stand-in for strata-poly that drives the real Hook, for `ctest -R jasosa_learn_toy` and (with `--serve`, the JASOSA and GEN lines) `ctest -R jasosa_serve_toy`. |
 | `NOTES.md` | The design of notes and `learn`. |
 | `jasosa_test.cpp` | Tests. No GPU and no model needed. |
 
@@ -186,6 +186,11 @@ picks, one at a time through the same path, so the trace holds the model's own l
 them, as if the run were made with `STRATA_JASOSA_TRACE` on. The answer is those ids and no more (GEN's max_new
 becomes their count). It does not go with `run=`. This is how a server finds the step of a past reply without
 having traced it when it was written.
+
+`ctest -R jasosa_serve_toy` checks these lines on the CPU with `toy_poly --serve` in place of strata-poly: a record
+that changes the toy's answer for one GEN only, the JNOTE/JSPY/JTRACE lines, two files as one set, a missing file,
+and a `follow=` replay that gives back the same ids with one trace step each. strata-poly's own JASOSA path is
+checked only on a GPU.
 
 ## Build and a first test (GTX 1660 Ti, sm_75)
 
