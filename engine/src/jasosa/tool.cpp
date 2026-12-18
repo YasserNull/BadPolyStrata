@@ -5,6 +5,7 @@
 #include "find.hpp"
 #include "steplog.hpp"
 #include "fingerprint.hpp"
+#include "notes.hpp"
 #include "text.hpp"
 #include "trace.hpp"
 
@@ -33,8 +34,10 @@ const char* const kUsage =
     "      every step: its position, the token picked, the layers kept, the experts, the likeliest tokens;\n"
     "      with --model their text too, and the trace's whole text at the end\n"
     "  jasosa_tool mark TRACE.jstr STEP --out FILE.jssa [--alt ID|none] [--strength S] [--margin M] [--threshold T]\n"
-    "                   [--layers L,L|out] [--no-route] [--model M.gguf]\n"
-    "      the step where the wrong reasoning started, as a record added to FILE.jssa (made if missing)\n"
+    "                   [--layers L,L|out] [--no-route] [--model M.gguf] [--note TEXT [--action note|both]]\n"
+    "      the step where the wrong reasoning started, as a record added to FILE.jssa (made if missing);\n"
+    "      with --note the record writes TEXT into the thinking when it fires (STRATA_JASOSA_NOTES) instead of\n"
+    "      penalizing the token (--action both: it does both); TEXT is printable ASCII, at most 400 bytes\n"
     "  jasosa_tool calibrate FILE.jssa RECORD [--fire TRACE.jstr:STEP]... [--quiet TRACE.jstr:STEP]...\n"
     "      set the record's threshold between the paths it must fire on and those it must stay quiet on\n"
     "  jasosa_tool find --trace T.jstr --model M.gguf --prompt TEXT --expect REGEX [--gap 2.0] [--max-steps 40]\n"
@@ -128,7 +131,8 @@ int mark_cmd(const std::vector<std::string>& a) {
     if (a.size() < 3) usage_error("mark needs a trace and a step");
     const std::string trace_path = a[1];
     const long long step = number(a[2], "STEP");
-    std::string out, model;
+    std::string out, model, note, action;
+    bool has_note = false;
     MarkOptions o;
     for (size_t i = 3; i < a.size(); ++i) {
         const auto val = [&]() -> const std::string& {
@@ -147,13 +151,30 @@ int mark_cmd(const std::vector<std::string>& a) {
         else if (a[i] == "--layers") o.layers = parse_layers(val());
         else if (a[i] == "--no-route") o.with_route = false;
         else if (a[i] == "--model") model = val();
+        else if (a[i] == "--note") {
+            note = val();
+            has_note = true;
+        } else if (a[i] == "--action") action = val();
         else usage_error("unknown option " + a[i]);
     }
     if (out.empty()) usage_error("mark needs --out FILE.jssa");
+    if (!action.empty() && !has_note) usage_error("--action goes with --note");
+    if (!action.empty() && action != "note" && action != "both") usage_error("--action is note or both, not " + action);
+    if (has_note)
+        if (const std::string why = check_note(note); !why.empty()) usage_error("--note " + why);
     const std::unique_ptr<Vocab> v = vocab_of(model);
     const Trace t = load_trace(trace_path);
     MarkReport rep;
-    const Record r = mark(step_of(t, step, trace_path), o, &rep);
+    Record r = mark(step_of(t, step, trace_path), o, &rep);
+    if (has_note) {
+        r.action = action == "both" ? kActBoth : kActNote;
+        r.note = note;
+        if (v) {   // the note as the engine will write it, with the default frame around it
+            Fingerprints one{t.header, {r}};
+            const std::vector<NoteText> nt = note_texts(one, NoteConfig{}, *v);
+            std::printf("the note is %zu tokens with the default frame around it\n", nt.at(0).ids.size());
+        }
+    }
     Fingerprints f;
     if (std::filesystem::exists(out)) {
         f = load(out);
@@ -169,7 +190,8 @@ int mark_cmd(const std::vector<std::string>& a) {
                 f.records.size() - 1, out.c_str(), tok(v.get(), r.bad_token).c_str(),
                 r.alt_token < 0 ? "none" : tok(v.get(), r.alt_token).c_str(), r.threshold, r.strength, r.keys.size(),
                 r.route.size());
-    if (rep.automatic) {
+    if (has_note) std::printf("action %s, note: %s\n", action == "both" ? "both (penalty and note)" : "note (no penalty)", r.note.c_str());
+    if (rep.automatic && (r.action & kActPenalty)) {
         std::printf("strength %.2f chosen automatically (set by the %s%s): at this step the alternative ends %.2f above the "
                     "bad token",
                     rep.strength, rep.term, std::string(rep.term) == "minimum" ? " floor" : "", rep.over_bad);
@@ -453,8 +475,10 @@ int info(const std::string& path) {
         const Record& r = f.records[i];
         std::string layers;
         for (const Key& k : r.keys) layers += (layers.empty() ? "" : ",") + layer_name(k.layer);
-        std::printf("record %zu  bad %d  alt %d  threshold %.4f  strength %.2f  layers %s  experts %zu\n", i,
+        const char* act = r.action == kActBoth ? "both" : r.action == kActNote ? "note" : "penalty";
+        std::printf("record %zu  %s  bad %d  alt %d  threshold %.4f  strength %.2f  layers %s  experts %zu\n", i, act,
                     r.bad_token, r.alt_token, r.threshold, r.strength, layers.c_str(), r.route.size());
+        if (r.action & kActNote) std::printf("    note: %s\n", r.note.c_str());
     }
     return 0;
 }
