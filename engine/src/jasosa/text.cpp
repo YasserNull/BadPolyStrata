@@ -182,6 +182,10 @@ Vocab Vocab::load(const std::string& path) {
     return v;
 }
 
+bool Vocab::special(int32_t id) const {
+    return id >= 0 && (size_t) id < types_.size() && (types_[(size_t) id] == 3 || types_[(size_t) id] == 4);
+}
+
 void Vocab::bpe(const std::string& piece, std::vector<int32_t>& out) const {
     std::vector<std::string> sym;
     for (unsigned char b : piece) {

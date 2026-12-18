@@ -34,6 +34,8 @@ public:
     /// decode(id) for showing: control characters and the bytes of a split UTF-8 character escaped.
     std::string show(int32_t id) const;
 
+    /// True for a special token (token type 3, control, or 4, user defined): <|im_end|>, <think>, ...
+    bool special(int32_t id) const;
     int32_t n_vocab() const { return (int32_t) tokens_.size(); }
     const std::string& pre() const { return pre_; }
 
