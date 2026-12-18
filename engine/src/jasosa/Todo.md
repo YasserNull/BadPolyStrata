@@ -14,6 +14,19 @@
   - `jasosa_tool find --trace T --model M --prompt TEXT --expect REGEX`: tries the second choice at each close call (smallest gaps first, 40 at most) by resuming, and says which fix the answer. About 19 s a step (most of it loading the model). On q1 at 1600 it found steps 35 and 125.
   - `STRATA_JASOSA_LOG=FILE.jsonl` and `jasosa_tool diff A B`: a line per step, and two logs side by side from the first different step.
 
+## Notes: self-learning without training (Dec 18, NOTES.md)
+- Built and pushed to origin/jasosa, all off unless a loaded record has a note:
+  - .jssa version 2: action (penalty, note, both) and a note of up to 400 ASCII bytes; files with no note are still written as version 1, so regress/both.jssa is byte for byte the same.
+  - notes.cpp: the injector. A note record that fires while the thinking is open writes its note as forced tokens at the next sentence end (STRATA_JASOSA_NOTES=3:64) or at once in place of the fired token (3:0); once per record per answer; spy and loop guard paused while it writes. strata-poly takes the forced pick; the step log marks forced tokens.
+  - `jasosa_tool mark --note`, `info` shows notes; `find --judge CMD`; judges/code.py (python, c, cpp, any command).
+  - `jasosa_tool learn`: run, judge, earliest passing trial, the model's own note, mark, validation rerun, add only if it passes; refuses a step a record of --out already fires at.
+  - Tests: poly_jasosa_test (308 checks) and ctest jasosa_learn_toy (learn end to end on jasosa_toy_poly, a CPU stand-in for strata-poly).
+- Not tested here (no GPU, no model): anything on the real model; the CUDA build of strata-poly's changes (checked only with a syntax pass); `mark --model` token counts on the real vocab.
+- Next for notes:
+  1. On the real model: a hand-written note on Sara/q1, 3:64 against 3:0; then learn on a small code task with judges/code.py.
+  2. Absorb mode: let the model rewrite the note in its own words, roll back to before the note and keep its line (hybrid state cannot drop tokens).
+  3. Middle-layer keys (shared with item 4 below): output-row keys fire on common words.
+
 ## Where I stopped (read this first)
 - Pushed: everything up to f20ceb086. Not pushed since: the commits below. The server is stopped.
 - Local commits since then:
