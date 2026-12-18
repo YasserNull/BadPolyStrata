@@ -11945,6 +11945,12 @@ def make_handler(svc: Service):
             elif path == "/props":
                 if self._authorized():
                     self._props()
+            elif path == "/v1/jasosa/lessons":
+                if self._authorized():
+                    try:
+                        self._json(200, jasosa_api.list_lessons(svc))
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             elif path == "/slots":
                 if self._authorized():
                     loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
@@ -12416,7 +12422,29 @@ def make_handler(svc: Service):
                 except EngineDied as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
+            if path == "/v1/jasosa/record":
+                self._json(200, jasosa_api.make_record(svc, req))
+                return
+            if path == "/v1/jasosa/lessons/save":
+                self._json(200, jasosa_api.save_lesson(svc, req))
+                return
             self._json(404, {"error": {"message": "not found"}})
+
+        def do_DELETE(self):
+            """DELETE /v1/jasosa/lessons/<id> (serve/jasosa_api.py): the key, and not from another site's page."""
+            path = urlsplit(self.path).path
+            if not self._authorized():
+                return
+            if self._foreign_origin():
+                self._json(403, {"error": {"message": "lessons can be removed only from PolyStrata's own page"}})
+                return
+            if not path.startswith("/v1/jasosa/lessons/"):
+                self._json(404, {"error": {"message": "not found"}})
+                return
+            try:
+                self._json(200, jasosa_api.remove_lesson(svc, unquote(path[len("/v1/jasosa/lessons/"):])))
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
 
         def _own_page(self, what) -> bool:
             """Only JSON (a form or a "simple" cross-site request can't send it without a CORS preflight, which this

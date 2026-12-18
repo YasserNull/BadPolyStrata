@@ -268,3 +268,150 @@ def trace_reply(svc, body: dict, cancel, to_messages) -> dict:
         if part == "think" and THINK_CLOSE in so_far:
             part, think_end = "answer", i
     return {"trace": trace_id, "exact": exact, "think_end": think_end, "steps": steps}
+
+
+# ------------------------------------------------------------------------------------- records: make, save, list, remove
+#
+#   POST /v1/jasosa/record  {"trace": "t8e2...", "step": 57, "note": "Ask which GTK version ...",
+#                            "action": "note" | "both", "threshold": 0.9}
+#     -> {"candidate": "c41a...", "note_tokens": 31, "bad": 1234}
+#        jasosa_tool mark TRACE STEP --note NOTE (no shell): one record in a candidate file of its own, which a chat
+#        request can load with strata_jasosa.candidate before it is saved.  "both" also penalizes the step's token
+#        (--alt none --strength 8).
+#   POST /v1/jasosa/lessons/save  {"candidate": "c41a...", "id": "L3"}  -> {"id": "L3"}
+#   GET  /v1/jasosa/lessons  -> {"model": "...", "lessons": [{"id", "note", "step", "action", "created"}]}
+#   DELETE /v1/jasosa/lessons/L3  -> {"removed": "L3"}
+#
+# jasosa_tool: $STRATA_JASOSA_TOOL, else beside the engine's program, else on PATH.
+
+NOTE_MAX = 400
+KEEP_CANDIDATES = 50
+
+
+def check_note(note) -> str:
+    if not isinstance(note, str) or not note.strip():
+        raise ValueError("note: the text the model reads, 1..400 printable ASCII bytes")
+    note = " ".join(note.split())
+    if len(note) > NOTE_MAX or any(not (32 <= ord(c) < 127) for c in note):
+        raise ValueError("note: 1..400 printable ASCII bytes (no other letters, no line breaks)")
+    for bad in ("<|", "<think>", "</think>"):
+        if bad in note:
+            raise ValueError(f"note: must not hold {bad!r}")
+    return note
+
+
+def tool_path(svc) -> str:
+    import shutil
+    env = os.environ.get("STRATA_JASOSA_TOOL", "").strip()
+    if env:
+        return env
+    spawn = getattr(svc.engine, "spawn", None)
+    name = "jasosa_tool.exe" if os.name == "nt" else "jasosa_tool"
+    if spawn:
+        p = Path(spawn[0]).resolve().parent / name
+        if p.is_file():
+            return str(p)
+    found = shutil.which("jasosa_tool")
+    if not found:
+        raise ValueError("jasosa_tool was not found: build it beside strata-poly or set STRATA_JASOSA_TOOL")
+    return found
+
+
+def run_tool(svc, args: list[str], timeout: float = 120.0) -> str:
+    import subprocess
+    try:
+        r = subprocess.run([tool_path(svc), *args], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ValueError(f"jasosa_tool did not run: {e}") from None
+    out = (r.stdout or "") + (r.stderr or "")
+    if r.returncode != 0:
+        raise ValueError("jasosa_tool: " + (out.strip().splitlines() or ["failed"])[-1])
+    return out
+
+
+def _meta(path: Path) -> dict:
+    import json
+    try:
+        return json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def make_record(svc, body: dict) -> dict:
+    import json
+    import time
+    mid = need_model(svc)
+    trace = check_id(body.get("trace"), "trace")
+    tpath = traces_dir(svc) / (trace + ".jstr")
+    if not tpath.is_file():
+        raise ValueError(f"no trace {trace!r} (POST /v1/jasosa/trace makes one)")
+    step = body.get("step")
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        raise ValueError("step: the trace step to key the record at (0 or more)")
+    note = check_note(body.get("note"))
+    action = body.get("action", "note")
+    if action not in ("note", "both"):
+        raise ValueError('action: "note" or "both" (both also penalizes the step\'s token)')
+    thr = body.get("threshold", 0.9)
+    if isinstance(thr, bool) or not isinstance(thr, (int, float)) or not 0.5 <= float(thr) <= 1.0:
+        raise ValueError("threshold: 0.5 .. 1.0")
+    d = candidates_dir(svc, mid)
+    d.mkdir(parents=True, exist_ok=True)
+    old = sorted(d.glob("*.jssa"), key=lambda p: p.stat().st_mtime)
+    for p in old[:max(0, len(old) - KEEP_CANDIDATES + 1)]:   # the oldest go: a candidate is for one /learn
+        p.unlink(missing_ok=True)
+        p.with_suffix(".json").unlink(missing_ok=True)
+    cid = "c" + uuid.uuid4().hex[:20]
+    out = d / (cid + ".jssa")
+    args = ["mark", str(tpath), str(step), "--out", str(out), "--threshold", f"{float(thr):.4f}",
+            "--note", note, "--action", action]
+    if action == "both":
+        args += ["--alt", "none", "--strength", "8"]
+    model = getattr(svc.engine, "model_path", None)
+    if isinstance(model, str) and model.endswith(".gguf"):
+        args += ["--model", model]
+    text = run_tool(svc, args)
+    m = re.search(r"the note is (\d+) tokens", text)
+    bad = re.search(r"bad (\d+)", text)
+    meta = {"note": note, "step": step, "action": action, "threshold": float(thr), "trace": trace,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    out.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
+    return {"candidate": cid, "note_tokens": int(m.group(1)) if m else None, "bad": int(bad.group(1)) if bad else None}
+
+
+def save_lesson(svc, body: dict) -> dict:
+    mid = need_model(svc)
+    cid = check_id(body.get("candidate"), "candidate")
+    lid = check_id(body.get("id"), "id")
+    src = candidates_dir(svc, mid) / (cid + ".jssa")
+    if not src.is_file():
+        raise ValueError(f"no candidate {cid!r} for the loaded model")
+    d = lessons_dir(svc, mid)
+    d.mkdir(parents=True, exist_ok=True)
+    dst = d / (lid + ".jssa")
+    if dst.exists():
+        raise ValueError(f"a lesson {lid!r} is saved already")
+    os.replace(src, dst)
+    if src.with_suffix(".json").is_file():
+        os.replace(src.with_suffix(".json"), dst.with_suffix(".json"))
+    return {"id": lid}
+
+
+def list_lessons(svc) -> dict:
+    mid = need_model(svc)
+    d = lessons_dir(svc, mid)
+    out = []
+    for lid in saved_lessons(svc, mid):
+        m = _meta(d / (lid + ".jssa"))
+        out.append({"id": lid, **{k: m.get(k) for k in ("note", "step", "action", "created")}})
+    return {"model": mid, "lessons": out}
+
+
+def remove_lesson(svc, lid: str) -> dict:
+    mid = need_model(svc)
+    p = lessons_dir(svc, mid) / (check_id(lid, "lesson id") + ".jssa")
+    if not p.is_file():
+        raise ValueError(f"no saved lesson {lid!r} for the loaded model")
+    p.unlink()
+    p.with_suffix(".json").unlink(missing_ok=True)
+    return {"removed": lid}

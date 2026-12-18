@@ -230,6 +230,68 @@ class Trace(Base):
         self.assertEqual(code, 403)
 
 
+BUILD = Path(os.environ.get("STRATA_JASOSA_BUILD", ROOT.parent / "build"))
+TOY_TRACE = BUILD / "jasosa_serve_toy" / "learn" / "w1" / "run.jstr"   # ctest jasosa_serve_toy makes it
+
+
+@unittest.skipUnless((BUILD / "jasosa_tool").is_file() and TOY_TRACE.is_file(),
+                     "needs jasosa_tool and the toy's trace: cmake --build build --target jasosa_tool && ctest -R jasosa")
+class Records(Base):
+    def setUp(self):
+        super().setUp()
+        os.environ["STRATA_JASOSA_TOOL"] = str(BUILD / "jasosa_tool")
+        d = Path(self.tmp.name) / "traces"
+        d.mkdir(parents=True)
+        (d / "tToy.jstr").write_bytes(TOY_TRACE.read_bytes())
+        self.engine.model_path = str(TOY_TRACE.parents[1] / "toy.gguf")   # the note's token count
+
+    def test_make_save_list_use_remove(self):
+        code, out = self.post("/v1/jasosa/record", {"trace": "tToy", "step": 31, "note": "Ask which GTK version  first."})
+        self.assertEqual(code, 200, out)
+        cid = out["candidate"]
+        self.assertGreater(out["note_tokens"], 0)
+        self.assertEqual(out["bad"], 115)
+        code, chat = self.chat({"strata_jasosa": {"candidate": cid}})
+        self.assertEqual(code, 200, chat)
+        self.assertEqual(chat["strata_jasosa"]["notes"], [{"candidate": cid, "step": 5}])
+        self.assertEqual(self.post("/v1/jasosa/lessons/save", {"candidate": cid, "id": "L1"}), (200, {"id": "L1"}))
+        code, again = self.post("/v1/jasosa/lessons/save", {"candidate": cid, "id": "L2"})
+        self.assertEqual(code, 400)
+        listed = self.get("/v1/jasosa/lessons")
+        self.assertEqual(listed["model"], MODEL)
+        self.assertEqual([(x["id"], x["note"], x["step"], x["action"]) for x in listed["lessons"]],
+                         [("L1", "Ask which GTK version first.", 31, "note")])
+        req = urllib.request.Request(self.base + "/v1/jasosa/lessons/L1", method="DELETE")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.assertEqual(json.loads(r.read()), {"removed": "L1"})
+        self.assertEqual(self.get("/v1/jasosa/lessons")["lessons"], [])
+        with self.assertRaises(urllib.error.HTTPError) as c:
+            urllib.request.urlopen(urllib.request.Request(self.base + "/v1/jasosa/lessons/L1", method="DELETE"))
+        self.assertEqual(c.exception.code, 400)
+
+    def test_both_penalizes_too(self):
+        code, out = self.post("/v1/jasosa/record", {"trace": "tToy", "step": 31, "note": "Add again.", "action": "both"})
+        self.assertEqual(code, 200, out)
+        f = Path(self.tmp.name) / "candidates" / MODEL / (out["candidate"] + ".jssa")
+        import subprocess
+        info = subprocess.run([str(BUILD / "jasosa_tool"), "info", str(f)], capture_output=True, text=True).stdout
+        self.assertIn("both", info)
+
+    def test_refusals(self):
+        for body, why in (({"trace": "tNo", "step": 1, "note": "x"}, "no trace"),
+                          ({"trace": "tToy", "step": -1, "note": "x"}, "step"),
+                          ({"trace": "tToy", "step": 1, "note": ""}, "note"),
+                          ({"trace": "tToy", "step": 1, "note": "x" * 401}, "400"),
+                          ({"trace": "tToy", "step": 1, "note": "caf\u00e9"}, "ASCII"),
+                          ({"trace": "tToy", "step": 1, "note": "a </think> b"}, "think"),
+                          ({"trace": "tToy", "step": 1, "note": "x", "action": "penalty"}, "action"),
+                          ({"trace": "tToy", "step": 99999, "note": "x"}, "jasosa_tool")):
+            code, out = self.post("/v1/jasosa/record", body)
+            self.assertEqual(code, 400, body)
+            self.assertIn(why, json.dumps(out), body)
+        self.assertEqual(self.post("/v1/jasosa/lessons/save", {"candidate": "cNo", "id": "L1"})[0], 400)
+
+
 class NoJasosa(Base):
     jasosa = False
 
