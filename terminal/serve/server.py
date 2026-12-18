@@ -392,6 +392,7 @@ from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
 from serve import reply_tokens  # noqa: E402
 from serve import hy4_kind  # noqa: E402
+from serve import jasosa_api  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -752,6 +753,13 @@ class MockEngine:
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.last_prompt = list(ids)
         self.last_embeddings = embeddings
+        job = (sampling or {}).get("_jasosa")
+        if job and job.get("line") and not job.get("sent"):   # a JASOSA line (serve/jasosa_api.py), as strata-poly
+            job["sent"] = True
+            self.jasosa_lines = getattr(self, "jasosa_lines", []) + [job["line"]]
+            answer = getattr(self, "jasosa_answer", None)   # tests: (line, ids) -> the JNOTE/JSPY/JTRACE lines
+            for line in (answer(job["line"], list(ids)) if answer else []):
+                jasosa_api.read_line(job["out"], line)
         if len(self.scripts) > 1:
             if self.cycle:
                 self.script = self.scripts[self.turns % len(self.scripts)]
@@ -4102,6 +4110,17 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
+        job = (sampling or {}).get("_jasosa")
+        if job and job.get("line") and not job.get("sent"):
+            # a JASOSA line (serve/jasosa_api.py): that answer runs a token at a time, alone, as prefill_only does
+            if embeddings is not None:
+                raise ValueError("strata_jasosa does not work with pictures")
+            if getattr(self, "batch", 0) and hasattr(self, "_exclusive_control"):
+                with self._exclusive_control():
+                    yield from self._generate_solo(ids, max_new, sampling, cancel)
+                return
+            yield from self._generate_solo(ids, max_new, sampling, cancel)
+            return
         if getattr(self, "batch", 0) and not prefill_only:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
@@ -4129,6 +4148,12 @@ class StrataEngine:
         keys = (self.sampling_keys(sampling or {}, hy4=hy4)
                 + ("" if hy4 else self.turn_key(ids))
                 + ("" if embeddings else self.prefix_key(sampling, ids)))
+        job = (sampling or {}).get("_jasosa")
+        if job and job.get("line") and not job.get("sent"):
+            job["sent"] = True
+            self._send_jasosa(job["line"], proc0)
+        else:
+            job = None
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -4253,6 +4278,8 @@ class StrataEngine:
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
+                elif job is not None and line.startswith("J") and jasosa_api.read_line(job["out"], line):
+                    pass                                  # JNOTE / JSPY / JTRACE, before DONE (jasosa/serve.hpp)
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
                         read_to = self.reused = int(line.split()[1])
@@ -4308,6 +4335,30 @@ class StrataEngine:
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
+
+    def _send_jasosa(self, line: str, proc0, timeout: float = 120.0) -> None:
+        """`JASOSA ...` before a GEN (serve/jasosa_api.py): the engine loads the records now and answers `JASOSA ok`, or
+        refuses (ValueError with its reason, the request's 400)."""
+        wlock = getattr(self, "wlock", None)
+        with (wlock if wlock is not None else contextlib.nullcontext()):
+            proc0.stdin.write(line + "\n")
+            proc0.stdin.flush()
+        deadline = time.time() + timeout
+        while True:
+            try:
+                got = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer the JASOSA line") from None
+            if got is None:
+                raise EngineDied("the engine ended")
+            got = got.strip()
+            if got.startswith("ERR"):
+                self._raise_if_fatal_gpu(got)
+                raise ValueError(got[4:].strip() or "the engine refused the JASOSA line")
+            if got.startswith("JASOSA ok"):
+                return
+            if time.time() > deadline:
+                raise EngineDied("the engine did not answer the JASOSA line")
 
     @staticmethod
     def _swallow_trailing_done(lines_q, wait: float = 0.3) -> None:
@@ -7478,6 +7529,9 @@ class Service:
         efforts = self.supported_reasoning_efforts()
         if efforts:
             model["supported_reasoning_efforts"] = efforts
+        jmodel = jasosa_api.model_id(self.engine)
+        if jmodel:                                        # note records work (serve/jasosa_api.py)
+            model["strata_jasosa"] = {"model": jmodel}
         if not loaded and (self.switch_on_request or self.idle_unload_s or getattr(self.engine, "unloaded", False)):
             model["status"] = {"value": "unloaded"}       # like llama-server's router: listed, loads on use
             loaded = True
@@ -12259,6 +12313,9 @@ def make_handler(svc: Service):
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
                 props["build_info"] = "PolyStrata " + str(version)
+            jmodel = jasosa_api.model_id(svc.engine)
+            if jmodel:                                        # note records work (serve/jasosa_api.py)
+                props["strata_jasosa"] = {"model": jmodel}
             self._json(200, props)
 
         def _control_body(self) -> bool:
@@ -12517,6 +12574,9 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             pin_spec = parse_strata_pin(req)
+            jasosa_job = jasosa_api.parse_request(svc, req)   # strata_jasosa: note records for this reply (a bad one: 400)
+            if jasosa_job is not None:
+                req["_jasosa"] = jasosa_job
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
@@ -12609,6 +12669,13 @@ def make_handler(svc: Service):
                                 c = {**c, "strata_pin": pin_info}
                             yield c
                     base_chunks = with_pin(base_chunks)
+                if jasosa_job is not None:
+                    def with_jasosa(src):
+                        for c in src:
+                            if isinstance(c, dict) and c.get("usage") is not None:
+                                c = {**c, "strata_jasosa": jasosa_api.result(jasosa_job)}
+                            yield c
+                    base_chunks = with_jasosa(base_chunks)
                 chunks = base_chunks
                 if validator is not None:
                     chunks = structured_chunks(chunks, validator)
