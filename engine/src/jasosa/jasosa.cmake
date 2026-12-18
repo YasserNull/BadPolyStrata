@@ -13,6 +13,7 @@ set(POLY_JASOSA_SOURCES
   src/jasosa/resume.cpp
   src/jasosa/answer.cpp
   src/jasosa/find.cpp
+  src/jasosa/judge.cpp
   src/jasosa/trials.cpp
   src/jasosa/steplog.cpp
   src/jasosa/text.cpp)
