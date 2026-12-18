@@ -177,7 +177,9 @@ GEN ...
   -> DONE ...
 ```
 
-The files are checked when the line comes (they must be of the loaded model). The line holds for the next GEN
+strata-poly's INFO line says `jasosa=1 jasosa_model=0x...`: it takes JASOSA lines, and records must carry that
+model id (the one `jasosa_tool info` prints). The files are checked when the line comes (they must be of the loaded
+model). The line holds for the next GEN
 only; it is refused for BGEN, while batch slots write, with `prefill=1` and with a temperature above 0. That answer
 runs a token at a time as above, and the row copy stops when it ends. Paths must not hold white space.
 
