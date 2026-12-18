@@ -35,4 +35,8 @@ if(STRATA_BUILD_TESTS)
            COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/src/jasosa/tests/learn_toy.sh
                    $<TARGET_FILE:jasosa_tool> $<TARGET_FILE:jasosa_toy_poly>
                    ${CMAKE_CURRENT_BINARY_DIR}/jasosa_learn_toy)
+  add_test(NAME jasosa_serve_toy   # the JASOSA line of --serve (serve.hpp), with toy_poly --serve
+           COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/src/jasosa/tests/serve_toy.sh
+                   $<TARGET_FILE:jasosa_tool> $<TARGET_FILE:jasosa_toy_poly>
+                   ${CMAKE_CURRENT_BINARY_DIR}/jasosa_serve_toy)
 endif()

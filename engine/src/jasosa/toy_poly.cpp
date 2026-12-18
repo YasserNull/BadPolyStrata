@@ -11,8 +11,13 @@
 //   toy_poly --write-gguf PATH        the vocabulary it uses (every byte one token, then the special tokens)
 //   toy_poly --model PATH --prompt TEXT [--no-think] [--max-new N] [--stop-after-answer]
 //   toy_poly --model PATH --prompt TEXT --trials FILE [--trial-max-new N] [--trial-full]
+//   toy_poly --model PATH --serve     a few lines of strata-poly --serve, for the JASOSA line (serve.hpp):
+//       JASOSA ...         as strata-poly: "JASOSA ok ..." or "ERR JASOSA: why"; it holds for the next GEN
+//       GEN TEXT           answers TEXT (thinking on): a "T ID" line per token, the JNOTE/JSPY/JTRACE lines, "DONE N"
+//     STRATA_JASOSA_* at start are not used with --serve, as in strata-poly.  End of input ends it.
 #include "answer.hpp"
 #include "hook.hpp"
+#include "serve.hpp"
 #include "text.hpp"
 #include "trials.hpp"
 
@@ -21,6 +26,9 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iostream>
+#include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -128,12 +136,109 @@ int32_t argmax(const std::vector<float>& l) {
     return (int32_t) b;
 }
 
+// One answer, as strata-poly's jasosa decode loop writes it: the hook (if any) sees each step before the pick, a note
+// it writes is taken in place of the pick, and `follow` (if not empty) is taken in place of every pick and is the whole
+// answer.  `acted`/`seen`: steps the spy acted on, and steps it saw.
+struct Answer {
+    std::vector<int32_t> ids;
+    long long acted = 0, seen = 0;
+};
+
+Answer decode(const Toy& toy, const Vocab& v, const std::vector<int32_t>& prompt_ids, Hook* hook, long long max_new,
+              const std::vector<int32_t>& follow, bool think, bool early) {
+    const int32_t eos = v.encode(kEos).at(0);
+    std::vector<float> logits((size_t) v.n_vocab()), row(kEmbd);
+    Answer a;
+    AnswerStop stop(answer_tokens(v), think);
+    if (!follow.empty()) max_new = (long long) follow.size();
+    for (long long n = 0; n < max_new; ++n) {
+        toy.step(v.decode(a.ids), logits, row);
+        const int64_t pos = (int64_t) (prompt_ids.size() + a.ids.size());
+        int32_t t;
+        if (hook) {
+            hook->before_pick(pos, row.data(), kEmbd, logits.data(), (int) logits.size());
+            const int32_t forced = hook->forced();
+            t = !follow.empty() ? follow[(size_t) n] : forced >= 0 ? forced : argmax(logits);
+            hook->on_picked(pos, t);
+            ++a.seen;
+            if (hook->spy() && !hook->spy()->last_fires().empty()) ++a.acted;
+        } else {
+            t = !follow.empty() ? follow[(size_t) n] : argmax(logits);
+        }
+        if (t == eos) break;
+        a.ids.push_back(t);
+        if (early && stop.feed(t)) break;
+    }
+    if (hook) hook->finish();
+    return a;
+}
+
+std::unique_ptr<Hook> make_hook(const HookSettings& js, const Vocab& v, const std::vector<int32_t>& prompt_ids) {
+    auto hook = Hook::make(js, Header{0x70e1u, (uint32_t) kEmbd, (uint32_t) v.n_vocab()});
+    if (js.loop) hook->attach_loop(loop_tokens(v));
+    if (!js.log_file.empty()) hook->set_log([&v](int32_t id) { return v.decode(id); }, 0);
+    if (hook->wants_notes()) {
+        hook->attach_notes(v);
+        hook->seed_notes(prompt_ids, 0);
+    }
+    hook->require(EngineGives{{kOutputLayer}, false});
+    return hook;
+}
+
+// --serve: JASOSA and GEN lines on stdin, as strata-poly answers them (see the top of this file).
+int serve(const Vocab& v, long long max_new) {
+    std::optional<ServeJasosa> next;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("JASOSA", 0) == 0 && (line.size() == 6 || line[6] == ' ')) {
+            next.reset();
+            try {
+                ServeJasosa req = parse_serve_line(line);
+                if (req.settings.on()) {
+                    HookSettings probe = req.settings;
+                    probe.log_file.clear();
+                    const auto h = Hook::make(probe, Header{0x70e1u, (uint32_t) kEmbd, (uint32_t) v.n_vocab()});
+                    std::printf("%s\n", serve_ok_line(*h, req.settings).c_str());
+                } else {
+                    std::printf("JASOSA ok records=0 notes=off trace=no\n");
+                }
+                next = std::move(req);
+            } catch (const std::exception& e) {
+                std::printf("ERR JASOSA: %s\n", e.what());
+            }
+        } else if (line.rfind("GEN ", 0) == 0) {
+            std::optional<ServeJasosa> req = std::move(next);
+            next.reset();
+            const Toy toy{v, line.substr(4)};
+            const std::vector<int32_t> prompt_ids = v.encode(qwen_chat_prompt(toy.prompt, true));
+            try {
+                for (int32_t t : req ? req->follow : std::vector<int32_t>{})
+                    if (t >= v.n_vocab()) throw std::runtime_error("follow= has an id outside the vocabulary");
+                std::unique_ptr<Hook> hook = req && req->settings.on() ? make_hook(req->settings, v, prompt_ids) : nullptr;
+                const Answer a = decode(toy, v, prompt_ids, hook.get(), max_new, req ? req->follow : std::vector<int32_t>{},
+                                        true, false);
+                for (int32_t t : a.ids) std::printf("T %d\n", t);
+                if (hook)
+                    for (const std::string& l : serve_result_lines(*hook, req->settings, a.acted, a.seen)) std::printf("%s\n", l.c_str());
+                std::printf("DONE %zu\n", a.ids.size());
+            } catch (const std::exception& e) {
+                std::printf("ERR JASOSA: %s\n", e.what());
+            }
+        } else if (!line.empty()) {
+            std::printf("ERR unknown line\n");
+        }
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         std::string model, prompt, trials_file;
-        bool think = true, early = false, trial_full = false;
+        bool think = true, early = false, trial_full = false, serve_mode = false;
         long long max_new = 4096, trial_max_new = 1500;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
@@ -152,9 +257,11 @@ int main(int argc, char** argv) {
             else if (a == "--trials") trials_file = val();
             else if (a == "--trial-max-new") trial_max_new = std::stoll(val());
             else if (a == "--trial-full") trial_full = true;
+            else if (a == "--serve") serve_mode = true;
             else throw std::runtime_error("toy_poly: unknown option " + a);
         }
         const Vocab v = Vocab::load(model);
+        if (serve_mode) return serve(v, max_new);
         const Toy toy{v, prompt};
         const int32_t eos = v.encode(kEos).at(0);
         const std::vector<int32_t> prompt_ids = v.encode(qwen_chat_prompt(prompt, think));
@@ -185,39 +292,10 @@ int main(int argc, char** argv) {
         }
 
         const HookSettings js = settings_from_env(std::getenv);
-        std::unique_ptr<Hook> hook;
-        if (js.on()) {
-            hook = Hook::make(js, Header{0x70e1u, (uint32_t) kEmbd, (uint32_t) v.n_vocab()});
-            if (js.loop) hook->attach_loop(loop_tokens(v));
-            if (!js.log_file.empty()) hook->set_log([&v](int32_t id) { return v.decode(id); }, 0);
-            if (hook->wants_notes()) {
-                hook->attach_notes(v);
-                hook->seed_notes(prompt_ids, 0);
-            }
-            hook->require(EngineGives{{kOutputLayer}, false});
-        }
-        std::vector<int32_t> answer;
-        AnswerStop stop(answer_tokens(v), think);
-        for (long long n = 0; n < max_new; ++n) {
-            toy.step(v.decode(answer), logits, row);
-            const int64_t pos = (int64_t) (prompt_ids.size() + answer.size());
-            int32_t t;
-            if (hook) {
-                hook->before_pick(pos, row.data(), kEmbd, logits.data(), (int) logits.size());
-                const int32_t forced = hook->forced();
-                t = forced >= 0 ? forced : argmax(logits);
-                hook->on_picked(pos, t);
-            } else {
-                t = argmax(logits);
-            }
-            if (t == eos) break;
-            answer.push_back(t);
-            if (early && stop.feed(t)) break;
-        }
-        if (hook) {
-            hook->finish();
+        std::unique_ptr<Hook> hook = js.on() ? make_hook(js, v, prompt_ids) : nullptr;
+        const std::vector<int32_t> answer = decode(toy, v, prompt_ids, hook.get(), max_new, {}, think, early).ids;
+        if (hook)
             if (const auto* nj = hook->notes()) std::fprintf(stderr, "toy_poly: %d note(s) went into the thinking\n", nj->written());
-        }
         std::printf("--- the answer as text ---\n%s\n--- end ---\n", v.decode(answer).c_str());
         return 0;
     } catch (const std::exception& e) {
