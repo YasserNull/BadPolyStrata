@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <set>
+#include <string>
 #include <stdexcept>
 
 namespace strata::poly::jasosa {
@@ -15,11 +16,35 @@ namespace {
 
 }  // namespace
 
+std::string check_note(const std::string& text) {
+    if (text.empty()) return "is empty";
+    if (text.size() > kMaxNoteBytes) return "is longer than " + std::to_string(kMaxNoteBytes) + " bytes";
+    for (unsigned char c : text)
+        if (!(c == '\n' || c == '\t' || (c >= 0x20 && c < 0x7F))) return "has a byte that is not printable ASCII";
+    for (const char* s : {"<|", "<think>", "</think>"})
+        if (text.find(s) != std::string::npos) return std::string("contains ") + s;
+    return "";
+}
+
+uint16_t version_for(const Fingerprints& f) {
+    for (const Record& r : f.records)
+        if (r.action != kActPenalty || !r.note.empty()) return 2;
+    return 1;
+}
+
 void validate(const Header& h, const Record& r) {
-    if (r.bad_token < 0 || (uint32_t) r.bad_token >= h.n_vocab) bad("has a bad token outside the vocabulary");
+    if (r.action < 1 || r.action > kActBoth) bad("has an action other than penalty, note or both");
+    const bool penalty = (r.action & kActPenalty) != 0;
+    if (penalty || r.bad_token != -1)
+        if (r.bad_token < 0 || (uint32_t) r.bad_token >= h.n_vocab) bad("has a bad token outside the vocabulary");
     if (r.alt_token != -1 && (r.alt_token < 0 || (uint32_t) r.alt_token >= h.n_vocab))
         bad("has an alternative outside the vocabulary");
-    if (r.alt_token == r.bad_token) bad("has the bad token as its alternative");
+    if (r.alt_token != -1 && r.alt_token == r.bad_token) bad("has the bad token as its alternative");
+    if ((r.action & kActNote) != 0) {
+        if (const std::string why = check_note(r.note); !why.empty()) bad("has a note that " + why);
+    } else if (!r.note.empty()) {
+        bad("has a note and no note action");
+    }
     if (!(r.threshold > -1.f && r.threshold < 1.f)) bad("has a threshold outside (-1, 1)");
     if (!std::isfinite(r.strength) || r.strength < 0.f) bad("has a strength below 0 or not finite");
     if (r.keys.empty()) bad("has no key");
@@ -37,9 +62,10 @@ void validate(const Header& h, const Record& r) {
 std::vector<uint8_t> encode(const Fingerprints& f) {
     if (f.header.n_embd == 0 || f.header.n_vocab == 0) throw std::invalid_argument("jasosa: a header without dimensions");
     if (f.records.size() > 0xFFFFFFFFu) throw std::invalid_argument("jasosa: too many records for one file");
+    const uint16_t version = version_for(f);
     io::Writer w;
     w.put_bytes(kFingerprintMagic, 4);
-    w.put<uint16_t>(kFingerprintVersion);
+    w.put<uint16_t>(version);
     w.put<uint16_t>(0);
     w.put<uint64_t>(f.header.model_id);
     w.put<uint32_t>(f.header.n_embd);
@@ -64,6 +90,12 @@ std::vector<uint8_t> encode(const Fingerprints& f) {
             w.put<uint16_t>(0);
             w.put<int32_t>(x.expert);
         }
+        if (version >= 2) {
+            w.put<uint8_t>(r.action);
+            w.put<uint8_t>(0);
+            w.put<uint16_t>((uint16_t) r.note.size());
+            w.put_bytes(r.note.data(), r.note.size());
+        }
     }
     w.seal();
     return std::move(w.bytes);
@@ -76,7 +108,8 @@ Fingerprints decode(const std::vector<uint8_t>& bytes) {
     rd.get_bytes(magic, 4);
     if (std::memcmp(magic, kFingerprintMagic, 4) != 0) rd.fail("is not one (no JSSA at its start)");
     const auto version = rd.get<uint16_t>();
-    if (version != kFingerprintVersion) rd.fail("has version " + std::to_string(version) + ", this build reads 1");
+    if (version < 1 || version > kFingerprintVersion)
+        rd.fail("has version " + std::to_string(version) + ", this build reads 1 and 2");
     (void) rd.get<uint16_t>();
     Fingerprints f;
     f.header.model_id = rd.get<uint64_t>();
@@ -105,6 +138,13 @@ Fingerprints decode(const std::vector<uint8_t>& bytes) {
             x.layer = rd.get<uint16_t>();
             (void) rd.get<uint16_t>();
             x.expert = rd.get<int32_t>();
+        }
+        if (version >= 2) {
+            r.action = rd.get<uint8_t>();
+            (void) rd.get<uint8_t>();
+            const auto nb = rd.get<uint16_t>();
+            r.note.resize(nb);
+            rd.get_bytes(r.note.data(), nb);
         }
         try {
             validate(f.header, r);
