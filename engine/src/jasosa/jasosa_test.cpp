@@ -846,6 +846,73 @@ void test_notes() {
     }
 }
 
+void test_hook_notes() {
+    std::mt19937 rng(11);
+    const int n_embd = 64, n_vocab = 32;
+    const Header h{99, (uint32_t) n_embd, (uint32_t) n_vocab};
+    std::map<std::string, std::string> env;
+    const auto get = [&](const char* k) -> const char* {
+        auto it = env.find(k);
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+    const std::string run = temp_path("notes.jssa"), log = temp_path("notes.jsonl");
+    const auto row = random_row(rng, n_embd);
+    Record rec;
+    rec.action = kActNote;
+    rec.bad_token = -1;
+    rec.note = "check the units";
+    rec.keys.push_back(quantize(row.data(), n_embd, kOutputLayer));
+    save(run, Fingerprints{h, {rec}});
+    env["STRATA_JASOSA_RUN"] = run;
+    env["STRATA_JASOSA_LOG"] = log;
+    env["STRATA_JASOSA_NOTES"] = "0";
+    check(!Hook::make(settings_from_env(get), h)->wants_notes(), "hook notes: STRATA_JASOSA_NOTES=0 wants no injector");
+    env.erase("STRATA_JASOSA_NOTES");
+    auto hook = Hook::make(settings_from_env(get), h);
+    const EngineGives out_only{{kOutputLayer}, false};
+    check(hook->wants_notes() && throws([&] { hook->require(out_only); }), "hook notes: a note record needs the injector");
+    check(hook->forced() == -1, "hook notes: nothing is forced before the injector");
+    hook->attach_notes(toy_note_tokens(), {NoteText{0, rec.note, {10, 11, 12}, 1}}, [](const std::string&) {});
+    check(!throws([&] { hook->require(out_only); }), "hook notes: with the injector it passes");
+    hook->set_log([](int32_t t) { return std::to_string(t); }, 0);
+    hook->seed_notes({1}, 0);
+
+    std::vector<float> logits((size_t) n_vocab, 0.f);
+    logits[20] = 1.f;
+    const auto plain = logits;
+    hook->before_pick(0, row.data(), n_embd, logits.data(), n_vocab);
+    check(logits == plain && hook->spy()->last_fires().size() == 1 && hook->notes()->pending(),
+          "hook notes: the note record fires, leaves the logits alone and the note is pending");
+    hook->on_picked(0, 3);
+    check(hook->forced() == 10, "hook notes: after the sentence end the hook forces the note");
+    int64_t pos = 1;
+    while (hook->forced() >= 0) {
+        std::vector<float> l = plain;
+        hook->before_pick(pos, row.data(), n_embd, l.data(), n_vocab);
+        check(hook->spy()->last_fires().empty() || hook->notes()->writing(), "hook notes: the spy is quiet while the note is written");
+        hook->on_picked(pos, hook->forced());
+        ++pos;
+    }
+    check(pos == 4 && hook->notes()->written() == 1, "hook notes: three forced picks");
+    std::vector<float> l = plain;
+    hook->before_pick(pos, row.data(), n_embd, l.data(), n_vocab);
+    hook->on_picked(pos, 20);
+    check(!hook->notes()->pending() && hook->forced() == -1, "hook notes: the record fires again but its note is used");
+    hook->finish();
+
+    std::ifstream in(log);
+    std::vector<std::string> lines;
+    for (std::string s; std::getline(in, s);) lines.push_back(s);
+    check(lines.size() == 5, "hook notes: one log line a step");
+    check(lines[0].find("\"note_starts\":0") != std::string::npos && lines[0].find("\"forced\"") == std::string::npos,
+          "hook notes: the sentence-end step says a note starts");
+    check(lines[1].find("\"forced\":\"note\"") != std::string::npos && lines[3].find("\"forced\":\"note\"") != std::string::npos &&
+              lines[4].find("\"forced\"") == std::string::npos,
+          "hook notes: the note's steps are marked forced");
+    check(parse_step_line(lines[2]).forced && !parse_step_line(lines[4]).forced, "hook notes: the parser reads the mark");
+    std::filesystem::remove(run);
+    std::filesystem::remove(log);
+}
 
 void test_loop() {
     // vocabulary of 20: 7 = </think>, 13 = <|im_end|>, 9 = "\n\n" and 12 = "." (sentence ends); the rest are not
@@ -1182,6 +1249,7 @@ int main() {
     test_calibrate();
     test_hook();
     test_notes();
+    test_hook_notes();
     test_loop();
     test_resume();
     test_answer_stop();

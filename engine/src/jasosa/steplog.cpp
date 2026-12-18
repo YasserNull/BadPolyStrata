@@ -66,6 +66,8 @@ std::string step_line(const LogStep& s, const std::function<std::string(int32_t)
         o += std::string(",\"guard\":{\"armed\":") + (s.guard.armed ? "true" : "false") + ",\"off\":" + (s.guard.off ? "true" : "false") +
              ",\"raises\":" + std::to_string(s.guard.raises) + ",\"lowers\":" + std::to_string(s.guard.lowers) +
              ",\"blocks\":" + std::to_string(s.guard.blocks) + "}";
+    if (s.forced) o += ",\"forced\":\"note\"";
+    if (s.note_starts >= 0) o += ",\"note_starts\":" + std::to_string(s.note_starts);
     return o + "}";
 }
 
@@ -176,6 +178,7 @@ LoggedStep parse_step_line(const std::string& line) {
         const J& g = v.o.at("guard");
         s.guard = g.o.at("off").b ? "off" : g.o.at("armed").b ? "armed" : "";
     }
+    if (v.o.count("forced")) s.forced = true;
     return s;
 }
 
@@ -197,7 +200,7 @@ std::string cell(const LoggedStep* s, bool with_text) {
     char b[160];
     const float gap = s->top.size() >= 2 ? s->top[0].logit - s->top[1].logit : 0.f;
     std::snprintf(b, sizeof b, "%-14.14s %6d %6.2f%s%s", with_text ? t.c_str() : "", s->token, s->top.empty() ? 0.f : s->top[0].logit,
-                  s->n_fires ? " SPY" : "", s->guard.empty() ? "" : (" " + s->guard).c_str());
+                  s->n_fires ? " SPY" : s->forced ? " NOTE" : "", s->guard.empty() ? "" : (" " + s->guard).c_str());
     (void) gap;
     return b;
 }

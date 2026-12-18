@@ -39,6 +39,7 @@ HookSettings settings_from_env(const std::function<const char*(const char*)>& ge
     if (const char* v = get("STRATA_JASOSA_LAYERS"); v && *v) s.trace_layers = parse_layers(v);
     s.loop = parse_loop(get("STRATA_JASOSA_LOOP"));
     if (const char* v = get("STRATA_JASOSA_LOG")) s.log_file = v;
+    s.notes = parse_notes(get("STRATA_JASOSA_NOTES"), get("STRATA_JASOSA_NOTE_PREFIX"), get("STRATA_JASOSA_NOTE_SUFFIX"));
     return s;
 }
 
@@ -46,6 +47,7 @@ std::unique_ptr<Hook> Hook::make(const HookSettings& s, const Header& model, Spy
     if (!s.on()) return nullptr;
     std::unique_ptr<Hook> h(new Hook());
     h->loop_cfg_ = s.loop;
+    h->notes_cfg_ = s.notes;
     if (!s.log_file.empty()) {
         h->log_.open(s.log_file);
         if (!h->log_) throw std::runtime_error("jasosa: cannot write " + s.log_file);
@@ -79,18 +81,25 @@ void Hook::on_route(int il, int64_t pos, const int32_t* experts, int k) {
 }
 
 void Hook::on_logits(int64_t pos, float* logits, int n_vocab) {
-    if (spy_) spy_->on_logits(pos, logits, n_vocab);
-    if (loop_) loop_->on_logits(pos, logits, n_vocab);
+    const bool writing = notes_ && notes_->writing();   // a note's token is forced: nothing acts on these logits
+    if (writing) {
+        if (spy_) spy_->on_rewind(pos);   // forget the rows seen at this position
+    } else {
+        if (spy_) spy_->on_logits(pos, logits, n_vocab);
+        if (loop_) loop_->on_logits(pos, logits, n_vocab);
+        if (notes_ && spy_) notes_->on_fires(spy_->last_fires());
+    }
     if (rec_) rec_->on_logits(pos, logits, n_vocab);
     if (log_.is_open()) {   // what the token is picked from, and what acted on it
         pending_ = LogStep{};
         pending_.pos = pos;
+        pending_.forced = writing;
         std::vector<int32_t> idx((size_t) n_vocab);
         for (int i = 0; i < n_vocab; ++i) idx[(size_t) i] = i;
         const size_t k = std::min<size_t>(8, idx.size());
         std::partial_sort(idx.begin(), idx.begin() + (long) k, idx.end(), [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
         for (size_t i = 0; i < k; ++i) pending_.top.push_back({idx[i], logits[idx[i]]});
-        if (spy_) {
+        if (spy_ && !writing) {
             pending_.scores = spy_->last_scores();
             for (const Fire& f : spy_->last_fires()) pending_.fires.push_back({f.record, f.score, f.gate});
         }
@@ -101,6 +110,11 @@ void Hook::on_picked(int64_t pos, int32_t token) {
     if (spy_) spy_->on_picked(pos, token);
     if (rec_) rec_->on_picked(pos, token);
     if (loop_) loop_->on_picked(pos, token);
+    const size_t events_before = notes_ ? notes_->events().size() : 0;
+    if (notes_) notes_->on_picked(token);
+    if (notes_)
+        for (size_t i = events_before; i < notes_->events().size(); ++i)
+            if (notes_->events()[i].kind == NoteEvent::Started) pending_.note_starts = (int64_t) notes_->events()[i].record;
     if (log_.is_open()) {
         pending_.step = log_step_++;
         pending_.token = token;
@@ -122,8 +136,27 @@ void Hook::attach_loop(LoopTokens t, LoopGuard::Log log) {
     loop_.emplace(*loop_cfg_, std::move(t), std::move(log));
 }
 
+bool Hook::wants_notes() const {
+    if (!spy_ || !notes_cfg_.on) return false;
+    for (size_t i = 0; i < spy_->records(); ++i)
+        if ((spy_->record(i).action & kActNote) != 0) return true;
+    return false;
+}
+
+void Hook::attach_notes(const Vocab& v, NoteInjector::Log log) {
+    if (!wants_notes()) throw std::logic_error("jasosa: attach_notes without note records");
+    attach_notes(note_tokens(v), note_texts(spy_->fingerprints(), notes_cfg_, v), std::move(log));
+}
+
+void Hook::attach_notes(NoteTokens t, std::vector<NoteText> notes, NoteInjector::Log log) {
+    if (!wants_notes()) throw std::logic_error("jasosa: attach_notes without note records");
+    if (!log) log = [](const std::string& s) { std::fprintf(stderr, "strata-poly: jasosa: %s\n", s.c_str()); };
+    notes_.emplace(notes_cfg_, std::move(t), std::move(notes), std::move(log));
+}
+
 void Hook::require(const EngineGives& g) const {
     if (loop_cfg_ && !loop_) throw std::runtime_error("jasosa: STRATA_JASOSA_LOOP is set and the loop guard was not given the vocabulary");
+    if (wants_notes() && !notes_) throw std::runtime_error("jasosa: the fingerprints have note records and the injector was not given the vocabulary");
     const auto given = [&](int il) { return std::find(g.layers.begin(), g.layers.end(), il) != g.layers.end(); };
     const auto name = [](int il) { return il == kOutputLayer ? std::string("out") : std::to_string(il); };
     if (spy_) {
