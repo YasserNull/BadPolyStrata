@@ -1,0 +1,218 @@
+"""serve/test_jasosa_api.py - strata_jasosa on /v1/chat/completions (serve/jasosa_api.py), against the mock engine
+(no GPU): the JASOSA line sent, what the last chunk says of it, the refusals, /props.
+
+    python -m unittest serve.test_jasosa_api -v
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import queue
+import threading
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve.frontend import ChatTemplate  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, serve  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+from serve import jasosa_api  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL = "00000000000070e1"
+
+
+def answer_lines(line, ids):
+    """As strata-poly answers a JASOSA line's GEN: a note from each run= record at step 5, the spy, the trace."""
+    out = []
+    runs = [w[4:] for w in line.split() if w.startswith("run=")]
+    for i, path in enumerate(runs):
+        out.append(f"JNOTE {5 + i} 0 {path}")
+    out.append(f"JSPY {len(runs)} 12")
+    for w in line.split():
+        if w.startswith("trace="):
+            Path(w[6:]).write_bytes(b"JSTR")
+            out.append(f"JTRACE 12 {w[6:]}")
+    return out
+
+
+class Base(unittest.TestCase):
+    jasosa = True
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {"STRATA_JASOSA_DIR": self.tmp.name})
+        self.env.start()
+        tok = ByteTokenizer()
+        self.engine = MockEngine(tok, "<think>\nhm\n</think>\n\nok")
+        self.engine.info = {"jasosa": 1, "jasosa_model": "0x" + MODEL} if self.jasosa else {}
+        self.engine.jasosa_answer = answer_lines
+        self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def lesson(self, lid, sub="lessons"):
+        d = Path(self.tmp.name) / sub / MODEL
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{lid}.jssa").write_bytes(b"JSSA")
+        return str(d / f"{lid}.jssa")
+
+    def chat(self, extra, stream=False):
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "stream": stream, **extra}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read().decode()
+                if not stream:
+                    return 200, json.loads(raw)
+                chunks = [json.loads(x[6:]) for x in raw.split("\n") if x.startswith("data: {")]
+                return 200, chunks
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def get(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=30) as r:
+            return json.loads(r.read().decode())
+
+
+class ChatField(Base):
+    def test_no_field_sends_nothing(self):
+        code, out = self.chat({})
+        self.assertEqual(code, 200)
+        self.assertNotIn("strata_jasosa", out)
+        self.assertFalse(getattr(self.engine, "jasosa_lines", []))
+
+    def test_all_lessons_and_a_candidate(self):
+        a, b = self.lesson("L1"), self.lesson("L2")
+        c = self.lesson("c9", sub="candidates")
+        code, out = self.chat({"strata_jasosa": {"lessons": "all", "candidate": "c9", "notes": "3:0"}})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.engine.jasosa_lines, [f"JASOSA run={a} run={b} run={c} notes=3:0"])
+        self.assertEqual(out["strata_jasosa"]["notes"],
+                         [{"lesson": "L1", "step": 5}, {"lesson": "L2", "step": 6}, {"candidate": "c9", "step": 7}])
+        self.assertEqual(out["strata_jasosa"]["spy"], {"acted": 3, "seen": 12})
+        self.assertIsNone(out["strata_jasosa"]["trace"])
+
+    def test_some_lessons_streamed_with_a_trace(self):
+        self.lesson("L1")
+        b = self.lesson("L2")
+        code, chunks = self.chat({"strata_jasosa": {"lessons": ["L2"], "trace": True}}, stream=True)
+        self.assertEqual(code, 200)
+        last = [c for c in chunks if c.get("strata_jasosa")]
+        self.assertEqual(len(last), 1)
+        j = last[0]["strata_jasosa"]
+        self.assertEqual(j["notes"], [{"lesson": "L2", "step": 5}])
+        self.assertEqual(j["trace"]["steps"], 12)
+        self.assertTrue((Path(self.tmp.name) / "traces" / (j["trace"]["id"] + ".jstr")).is_file())
+        self.assertTrue(self.engine.jasosa_lines[0].startswith(f"JASOSA run={b} trace="))
+
+    def test_all_with_none_saved_sends_no_line(self):
+        code, out = self.chat({"strata_jasosa": {"lessons": "all"}})
+        self.assertEqual(code, 200)
+        self.assertFalse(getattr(self.engine, "jasosa_lines", []))
+        self.assertEqual(out["strata_jasosa"], {"notes": [], "spy": None, "trace": None})
+
+    def test_greedy(self):
+        req = {"strata_jasosa": {"trace": True}, "temperature": 0.8}
+        job = jasosa_api.parse_request(self.svc, req)
+        self.assertEqual(req["temperature"], 0)
+        self.assertIn(" trace=", job["line"])
+
+    def test_refusals(self):
+        self.lesson("L1")
+        for bad, why in ((["x"], "must be an object"), ({"lessons": "some"}, "lessons"), ({"lessons": ["../x"]}, "lesson id"),
+                         ({"lessons": ["L9"]}, "no saved lesson"), ({"candidate": "c1"}, "no candidate"),
+                         ({"notes": "three"}, "MAX:WAIT"), ({"trace": "yes"}, "true or false"),
+                         ({"lesson": ["L1"]}, "unknown field")):
+            code, out = self.chat({"strata_jasosa": bad})
+            self.assertEqual(code, 400, bad)
+            self.assertIn(why, json.dumps(out), bad)
+        self.assertFalse(getattr(self.engine, "jasosa_lines", []))
+
+    def test_props_and_models(self):
+        self.assertEqual(self.get("/props")["strata_jasosa"], {"model": MODEL})
+        self.assertEqual(self.get("/v1/models")["data"][0]["strata_jasosa"], {"model": MODEL})
+
+
+class NoJasosa(Base):
+    jasosa = False
+
+    def test_refused_and_not_listed(self):
+        code, out = self.chat({"strata_jasosa": {"lessons": "all"}})
+        self.assertEqual(code, 400)
+        self.assertIn("takes no note records", json.dumps(out))
+        self.assertNotIn("strata_jasosa", self.get("/props"))
+
+
+class Engine(unittest.TestCase):
+    """StrataEngine: the JASOSA line goes before the GEN, its answer is waited for, and the J lines are kept."""
+
+    def engine(self, *lines):
+        e = StrataEngine.__new__(StrataEngine)
+        e.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+        e.lines, e.can_stop, e.max_context, e.silence_s = queue.Queue(), False, 262144, 0
+        for line in lines:
+            e.lines.put(line)
+        return e
+
+    def job(self, line="JASOSA run=/x/L1.jssa"):
+        return {"line": line, "names": {"/x/L1.jssa": ("lesson", "L1")}, "trace": None, "out": {}}
+
+    def test_line_then_gen(self):
+        e = self.engine("JASOSA ok records=1 notes=on trace=no", "T 72", "T 105", "JNOTE 1 0 /x/L1.jssa",
+                        "JSPY 1 2", "DONE 3 3 0 2 stop 0 0 0")
+        job = self.job()
+        toks = [t for t in e.generate([1], 8, {"_jasosa": job}, threading.Event()) if t is not None]
+        self.assertEqual(toks, [72, 105])
+        sent = e.proc.stdin.getvalue().splitlines()
+        self.assertEqual(sent[0], "JASOSA run=/x/L1.jssa")
+        self.assertTrue(sent[1].startswith("GEN "))
+        self.assertEqual(jasosa_api.result(job), {"notes": [{"lesson": "L1", "step": 1}],
+                                                  "spy": {"acted": 1, "seen": 2}, "trace": None})
+
+    def test_refused_line_is_the_requests_error(self):
+        e = self.engine("ERR JASOSA: jasosa: cannot open /x/L1.jssa")
+        with self.assertRaises(ValueError) as c:
+            list(e.generate([1], 8, {"_jasosa": self.job()}, threading.Event()))
+        self.assertIn("cannot open", str(c.exception))
+        self.assertNotIn("GEN", e.proc.stdin.getvalue())
+
+    def test_second_leg_sends_no_line(self):
+        e = self.engine("JASOSA ok records=1 notes=off trace=no", "T 7", "DONE 1 1 0 1 stop 0 0 0",
+                        "T 8", "DONE 1 1 0 1 stop 0 0 0")
+        job = self.job()
+        list(e.generate([1], 8, {"_jasosa": job}, threading.Event()))
+        list(e.generate([1], 8, {"_jasosa": job}, threading.Event()))
+        self.assertEqual(e.proc.stdin.getvalue().count("JASOSA"), 1)
+
+    def test_pictures_refused(self):
+        e = self.engine()
+        with self.assertRaises(ValueError):
+            list(e.generate([1], 8, {"_jasosa": self.job()}, threading.Event(), embeddings=b"x"))
+
+
+class Lines(unittest.TestCase):
+    def test_read_line(self):
+        out = {}
+        self.assertTrue(jasosa_api.read_line(out, "JNOTE 3 1 /a b.jssa"))
+        self.assertTrue(jasosa_api.read_line(out, "JSPY 1 9"))
+        self.assertFalse(jasosa_api.read_line(out, "JSPY x 9"))
+        self.assertFalse(jasosa_api.read_line(out, "T 5"))
+        self.assertEqual(out, {"notes": [(3, 1, "/a b.jssa")], "spy": (1, 9)})
+
+
+if __name__ == "__main__":
+    unittest.main()
