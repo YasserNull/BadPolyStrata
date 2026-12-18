@@ -14,6 +14,7 @@
 #include "key.hpp"
 #include "steplog.hpp"
 #include "loop.hpp"
+#include "notes.hpp"
 #include "resume.hpp"
 #include "spy.hpp"
 #include "trace.hpp"
@@ -692,6 +693,160 @@ void test_hook() {
 
 }  // namespace
 
+// A made-up vocabulary for the injector: 1 <think>, 2 </think>, 3 ".", 20 a plain word; record 0's note is
+// 10 (prefix) 11 12 13, record 1's is 10 14 15.
+NoteTokens toy_note_tokens() {
+    NoteTokens t;
+    t.think_start = 1;
+    t.think_end = 2;
+    t.boundary.assign(32, 0);
+    t.boundary[3] = 1;
+    return t;
+}
+
+std::vector<NoteText> toy_notes() {
+    return {NoteText{0, "check the units", {10, 11, 12, 13}, 1}, NoteText{1, "count again", {10, 14, 15}, 1}};
+}
+
+void test_notes() {
+    // the settings
+    {
+        const NoteConfig d = parse_notes(nullptr, nullptr, nullptr);
+        check(d.on && d.max_notes == 3 && d.wait == 64 && d.suffix == "\n" && d.prefix.rfind("\nNote to self", 0) == 0,
+              "notes: the defaults");
+        check(!parse_notes("0", nullptr, nullptr).on, "notes: 0 turns notes off");
+        const NoteConfig c = parse_notes("2:10", "\\nHint: ", "");
+        check(c.on && c.max_notes == 2 && c.wait == 10 && c.prefix == "\nHint: " && c.suffix.empty(),
+              "notes: MAX:WAIT and the frame are read, \\n becomes a newline");
+        for (const char* bad : {"3", "0:5", "a:b", "3:-1", "3:", ":4", "99:4", "3:5000"})
+            check(throws([&] { (void) parse_notes(bad, nullptr, nullptr); }), "notes: a setting it cannot read is refused");
+        check(throws([&] { (void) parse_notes(nullptr, "<|im_end|>", nullptr); }), "notes: a prefix with a special token is refused");
+        check(throws([&] { (void) parse_notes(nullptr, nullptr, "</think>"); }), "notes: a suffix that closes the thinking is refused");
+    }
+    const NoteConfig cfg = parse_notes("3:64", nullptr, nullptr);
+    const NoteTokens tok = toy_note_tokens();
+    const auto fire = [](size_t r) { return std::vector<Fire>{Fire{r, 0.95f, 0.5f}}; };
+
+    // the constructor's refusals
+    check(throws([&] { NoteInjector(cfg, tok, {NoteText{0, "x", {}, 0}}); }), "notes: a note without ids is refused");
+    check(throws([&] { NoteInjector(cfg, tok, {NoteText{0, "x", {10, 2}, 1}}); }), "notes: a note that closes the thinking is refused");
+    check(throws([&] { NoteInjector(cfg, tok, {NoteText{0, "x", {10}, 0}, NoteText{0, "y", {11}, 0}}); }),
+          "notes: two notes for one record are refused");
+    NoteConfig zero = cfg;
+    zero.max_notes = 0;
+    check(throws([&] { NoteInjector(zero, tok, toy_notes()); }), "notes: max_notes 0 is refused");
+
+    // a fire, then the next sentence end, then the note as forced picks
+    {
+        std::vector<std::string> lines;
+        NoteInjector n(cfg, tok, toy_notes(), [&](const std::string& s) { lines.push_back(s); });
+        n.seed({5, 1}, 0);
+        check(n.thinking_open() && n.forced() == -1, "notes: the prompt opened the thinking, nothing is forced");
+        n.on_fires(fire(0));
+        check(n.pending() && !n.writing(), "notes: a fire makes the note pending");
+        n.on_picked(20);
+        n.on_fires(fire(1));
+        check(n.pending() && n.forced() == -1, "notes: no sentence end yet, the note waits, a second fire is ignored");
+        n.on_picked(3);
+        check(n.writing() && n.forced() == 10 && !n.pending(), "notes: after the sentence end the note is forced");
+        n.on_fires(fire(1));
+        check(!n.pending(), "notes: no fire counts while a note is written");
+        for (int32_t t : {10, 11, 12}) n.on_picked(t);
+        check(n.forced() == 13, "notes: the note goes on token by token");
+        n.on_picked(13);
+        check(!n.writing() && n.written() == 1 && n.step() == 6, "notes: the note is written, steps count its tokens");
+        n.on_fires(fire(0));
+        check(!n.pending(), "notes: a record writes its note once in an answer");
+        n.on_fires(fire(1));
+        check(n.pending(), "notes: another record can still fire");
+        const auto& e = n.events();
+        check(e.size() == 4 && e[0].kind == NoteEvent::Fired && e[0].step == 0 && e[1].kind == NoteEvent::Started &&
+                  e[1].step == 2 && e[2].kind == NoteEvent::Written && e[2].step == 5 && e[3].record == 1,
+              "notes: fired at step 0, started at step 2, written at step 5");
+        check(!lines.empty() && lines[1].find("check the units") != std::string::npos, "notes: the log names the note");
+    }
+    // a wrong pick while a note is due is a bug in the engine
+    {
+        NoteInjector n(cfg, tok, toy_notes());
+        n.seed({1}, 0);
+        n.on_fires(fire(0));
+        n.on_picked(3);
+        check(throws([&] { n.on_picked(20); }), "notes: another token where a note token was due throws");
+    }
+    // no sentence end: the note goes in after WAIT tokens
+    {
+        NoteConfig w = cfg;
+        w.wait = 2;
+        NoteInjector n(w, tok, toy_notes());
+        n.seed({1}, 0);
+        n.on_fires(fire(0));
+        n.on_picked(20);
+        check(!n.writing(), "notes: one token of a two-token wait");
+        n.on_picked(20);
+        check(n.writing() && n.events().back().why == "no sentence end in the wait", "notes: the wait ran out, the note goes in");
+    }
+    // the thinking closes before the sentence end: the note is dropped
+    {
+        NoteInjector n(cfg, tok, toy_notes());
+        n.seed({1}, 0);
+        n.on_fires(fire(0));
+        n.on_picked(2);
+        check(!n.pending() && !n.writing() && n.events().back().kind == NoteEvent::Dropped && !n.thinking_open(),
+              "notes: </think> before a sentence end drops the note");
+        n.on_fires(fire(1));
+        check(!n.pending(), "notes: no note after the thinking closed");
+        n.on_picked(1);
+        n.on_fires(fire(0));
+        check(n.pending(), "notes: a dropped note was not used; it can fire when the thinking opens again");
+    }
+    // closed thinking, notes off, max_notes
+    {
+        NoteInjector n(cfg, tok, toy_notes());
+        n.seed({5, 1, 20, 2}, 0);
+        n.on_fires(fire(0));
+        check(!n.thinking_open() && !n.pending(), "notes: the prompt closed the thinking, no note");
+        NoteInjector m(cfg, tok, toy_notes());
+        m.seed({}, 0);
+        m.on_fires(fire(0));
+        check(!m.pending(), "notes: no <think> anywhere: the thinking counts as closed");
+        NoteConfig off = cfg;
+        off.on = false;
+        NoteInjector o(off, tok, toy_notes());
+        o.seed({1}, 0);
+        o.on_fires(fire(0));
+        check(!o.pending(), "notes: notes off, a fire does nothing");
+        NoteConfig one = cfg;
+        one.max_notes = 1;
+        NoteInjector p(one, tok, toy_notes());
+        p.seed({1}, 0);
+        p.on_fires(fire(0));
+        for (int32_t t : {3, 10, 11, 12, 13}) p.on_picked(t);
+        p.on_fires(fire(1));
+        check(p.written() == 1 && !p.pending(), "notes: max_notes caps the notes in one answer");
+    }
+    // a resumed run
+    {
+        NoteInjector n(cfg, tok, toy_notes());
+        n.seed({1, 20, 3, 10, 11, 12, 13, 20}, 5);
+        check(n.written() == 1 && n.step() == 5 && n.events()[0].kind == NoteEvent::Seeded, "notes: a whole note in the resumed ids is counted");
+        n.on_fires(fire(0));
+        check(!n.pending(), "notes: and its record does not write it again");
+        NoteInjector m(cfg, tok, toy_notes());
+        m.seed({1, 20, 3, 10, 11}, 2);
+        check(m.writing() && m.forced() == 12, "notes: resumed inside a note, the rest of it is forced");
+        m.on_picked(12);
+        m.on_picked(13);
+        check(!m.writing() && m.written() == 1, "notes: and then it is written");
+        NoteInjector k(cfg, tok, toy_notes());
+        k.seed({1, 20, 3, 10}, 2);
+        check(!k.writing() && k.written() == 0, "notes: the prefix alone is not inside a note (both notes share it)");
+        NoteInjector z(cfg, tok, {NoteText{0, "x", {11, 12, 13}, 0}});
+        z.seed({1, 11, 12}, 2);
+        check(!z.writing(), "notes: without a prefix a resumed run never continues a note");
+    }
+}
+
+
 void test_loop() {
     // vocabulary of 20: 7 = </think>, 13 = <|im_end|>, 9 = "\n\n" and 12 = "." (sentence ends); the rest are not
     LoopTokens tk;
@@ -1026,6 +1181,7 @@ int main() {
     test_spy_index();
     test_calibrate();
     test_hook();
+    test_notes();
     test_loop();
     test_resume();
     test_answer_stop();

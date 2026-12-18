@@ -9,6 +9,7 @@ set(POLY_JASOSA_SOURCES
   src/jasosa/calibrate.cpp
   src/jasosa/hook.cpp
   src/jasosa/loop.cpp
+  src/jasosa/notes.cpp
   src/jasosa/resume.cpp
   src/jasosa/answer.cpp
   src/jasosa/find.cpp
