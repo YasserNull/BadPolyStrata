@@ -292,6 +292,81 @@ class Records(Base):
         self.assertEqual(self.post("/v1/jasosa/lessons/save", {"candidate": "cNo", "id": "L1"})[0], 400)
 
 
+class Check(Base):
+    """POST /v1/jasosa/check with the mock: the candidate "fires" on prompts that mention GTK (its note changes the
+    answer there), and the answer is the prompt's own text, so each question has its own."""
+
+    def setUp(self):
+        super().setUp()
+        self.lesson("c1", sub="candidates")
+        self.lesson("L1")
+        self.runs = []
+
+        def answer(line, ids):
+            text = self.svc.tok.decode(ids)
+            out = ["JSPY 0 9"]
+            if "GTK" in text and "candidates" in line:
+                cand = next(w[4:] for w in line.split() if "candidates" in w)
+                out = [f"JNOTE 4 0 {cand}", "JSPY 1 9"]
+            return out
+        self.engine.jasosa_answer = answer
+
+        orig = self.engine.generate
+
+        def gen(ids, max_new, sampling, cancel, embeddings=None):
+            job = (sampling or {}).get("_jasosa")
+            line = job["line"] if job else ""
+            self.runs.append(("cand" if "candidates" in (line or "") else "base"))
+            text = self.svc.tok.decode(ids).rsplit("<|im_start|>user\n", 1)[-1].split("<|im_end|>")[0]
+            got = list(orig(ids, max_new, sampling, cancel, embeddings))   # the J lines
+            fired = any("candidate" in str(n) for n in (job or {}).get("out", {}).get("notes", []))
+            reply = "</think>\n\n" + ("NOTE " if fired else "") + text
+            yield from self.svc.tok.encode(reply, parse_special=True)[:max_new]
+        self.engine.generate = gen
+
+    def stream(self, body):
+        req = urllib.request.Request(self.base + "/v1/jasosa/check", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+        evs = [x[6:] for x in raw.split("\n") if x.startswith("data: ")]
+        self.assertEqual(evs[-1], "[DONE]")
+        return 200, [json.loads(x) for x in evs[:-1]]
+
+    def test_only_fired_questions_run_twice_and_baselines_are_kept(self):
+        body = {"candidate": "c1", "regress": False, "max_tokens": 64,
+                "prompts": [{"id": "a", "prompt": "Write GTK code"}, {"id": "b", "prompt": "Add 2 and 3"}]}
+        code, evs = self.stream(body)
+        self.assertEqual(code, 200, evs)
+        self.assertEqual(evs[0], {"total": 2})
+        a, b, res = evs[1], evs[2], evs[3]["result"]
+        self.assertEqual((a["id"], a["fired"], a["same"]), ("a", True, False))
+        self.assertIn("NOTE", a["after"])
+        self.assertNotIn("NOTE", a["before"])
+        self.assertEqual((b["id"], b["fired"], b["same"]), ("b", False, True))
+        self.assertEqual(res, {"same": 1, "changed": ["a"], "fired": ["a"], "total": 2})
+        self.assertEqual(self.runs, ["cand", "base", "cand"])
+        self.runs.clear()
+        self.stream(body)
+        self.assertEqual(self.runs, ["cand", "cand"])      # the baseline of "a" was kept
+
+    def test_regress_set_is_read(self):
+        qs = jasosa_api.regress_questions()
+        self.assertGreaterEqual(len(qs), 10)
+        self.assertTrue(all(q["prompt"] for q in qs))
+
+    def test_refusals(self):
+        for body, why in (({"candidate": "cX"}, "no candidate"), ({"candidate": "c1", "prompts": "x"}, "prompts"),
+                          ({"candidate": "c1", "max_tokens": 5}, "max_tokens"),
+                          ({"candidate": "c1", "regress": False}, "no question")):
+            code, out = self.stream(body)
+            self.assertEqual(code, 400, body)
+            self.assertIn(why, json.dumps(out), body)
+
+
 class NoJasosa(Base):
     jasosa = False
 

@@ -12422,6 +12422,24 @@ def make_handler(svc: Service):
                 except EngineDied as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
+            if path == "/v1/jasosa/check":
+                self.cancel = threading.Event()
+                self._watch_client(self.cancel)
+                self.held.enter_context(svc.use_model(req.get("model"), self.cancel))
+                events = jasosa_api.check(svc, req, self.cancel, openai_to_messages)
+                first = next(events)                      # a bad request is a 400 before the stream starts
+                self._sse()
+                try:
+                    self._sse_write(b"data: " + json.dumps(first).encode() + b"\n\n")
+                    self.wfile.flush()
+                    for ev in events:
+                        self._sse_write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                        self.wfile.flush()
+                except (ValueError, EngineDied) as e:
+                    self._sse_write(b"data: " + json.dumps({"error": str(e)}).encode() + b"\n\n")
+                self._sse_write(b"data: [DONE]\n\n")
+                self._sse_end()
+                return
             if path == "/v1/jasosa/record":
                 self._json(200, jasosa_api.make_record(svc, req))
                 return
