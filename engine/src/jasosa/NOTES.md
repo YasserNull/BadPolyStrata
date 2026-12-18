@@ -173,8 +173,9 @@ the machine, or in a container.
 
 ```
 jasosa_tool learn --model M.gguf --prompt TEXT (--expect REGEX | --judge CMD) --out FILE.jssa
-                  [--trace T.jstr] [--action note|both] [--threshold 0.9] [--gap 2.0] [--max-steps 40]
-                  [--check T.jstr ...] [--note TEXT] [--no-validate] [--bin strata-poly]
+                  [--trace T.jstr] [--action note|both] [--note TEXT] [--threshold 0.9] [--gap 2.0] [--max-steps 40]
+                  [--from N] [--to N] [--include-plain] [--full-answer] [--loop SPEC] [--max-new N]
+                  [--trial-max-new N] [--note-max-new 120] [--check T.jstr]... [--no-validate] [--work DIR] [--bin strata-poly]
 ```
 
 1. **Run.** Without `--trace`, run the prompt once with a trace (greedy, thinking on). Judge the answer. If it
@@ -193,6 +194,26 @@ jasosa_tool learn --model M.gguf --prompt TEXT (--expect REGEX | --judge CMD) --
    is written to `--out` only if the answer passes (`--no-validate` writes it anyway and says it was not checked).
 6. **Check other paths.** With `--check T.jstr ...`, print the record's best cosine on each trace and the steps at or
    above its threshold.
+
+How it runs (as built):
+
+- Every run's files stay in `--work` (default: a new folder under the system temp dir): `run.jstr`, `trials.txt`,
+  `trials.out`, `note_prompt.txt`, `note_reply.txt`, `candidate.jssa`, `validate.jstr`, `validate.jsonl` and each
+  run's stderr. When something looks wrong, read them.
+- Each strata-poly run gets only the `STRATA_JASOSA_*` settings learn gives it (`--loop` for the loop guard); the
+  others are cleared, so a setting left in the shell cannot change the result. `STRATA_JASOSA_NOTES`,
+  `_NOTE_PREFIX` and `_NOTE_SUFFIX` are passed on to the validation run, so it injects the way the real run will;
+  `STRATA_JASOSA_NOTES=0` is refused.
+- When a record of `--out` already fires at the step (its score is at or above its threshold), learn stops before it
+  asks the model for a note: a second record there would only write a second note at the same moment. Use another
+  `--out` to compare them.
+- The note's text is cleaned: only what follows the last `</think>`, the first line with a letter, without a leading
+  `- `, `Note:`, quotes or bold, special tokens and think tags removed, ASCII only, cut at a word under 400 bytes.
+- When to inject: by default at the next sentence end after the record fires (`STRATA_JASOSA_NOTES=3:64`). With
+  `3:0` the note goes in at once, in place of the token the record fired on, so the model reads it before it writes
+  the word that went wrong. Which works better on the real model is one of the things to try first.
+- Exit status 0 when a record was added (or the answer already passes), 1 when nothing was added, and an error when
+  the judge breaks on the run's own answer.
 
 `learn` never touches `regress/both.jssa` or the regression set. Adding a learned record to a shared file is the
 person's step, after the regression set passes with it.
@@ -224,4 +245,6 @@ so there is no step in the failed run that it can be keyed to.
 5. Later: absorb then roll back; middle-layer keys in qwen35.cpp.
 
 What cannot be checked here: anything on the real model (no GPU and no model in the build container). The CPU tests
-check the format, the injector and the judges; the strata-poly changes are checked by compiling.
+check the format, the injector and the judges. `jasosa_toy_poly` (`toy_poly.cpp`, test builds only) takes
+strata-poly's jasosa options and drives the real Hook over a tiny byte vocab with one close call, so `ctest -R
+jasosa_learn_toy` runs `learn` end to end on a CPU. The strata-poly changes themselves are checked by compiling.
