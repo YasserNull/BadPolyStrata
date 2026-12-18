@@ -12126,6 +12126,11 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path.startswith("/v1/jasosa/"):           # note records (serve/jasosa_api.py)
+                    if not self._own_page("note records can be made"):
+                        return
+                    self._jasosa_post(path, req)
+                    return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
                         return
@@ -12399,6 +12404,19 @@ def make_handler(svc: Service):
                 self._json(422, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except (SwitchFailed, GpuBusy, EngineStuck, RuntimeError, OSError) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+
+        def _jasosa_post(self, path, req):
+            """POST /v1/jasosa/...: see serve/jasosa_api.py.  Each runs on the engine in turn with the chat requests."""
+            if path == "/v1/jasosa/trace":
+                self.cancel = threading.Event()
+                self._watch_client(self.cancel)
+                self.held.enter_context(svc.use_model(req.get("model"), self.cancel))
+                try:
+                    self._json(200, jasosa_api.trace_reply(svc, req, self.cancel, openai_to_messages))
+                except EngineDied as e:
+                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                return
+            self._json(404, {"error": {"message": "not found"}})
 
         def _own_page(self, what) -> bool:
             """Only JSON (a form or a "simple" cross-site request can't send it without a CORS preflight, which this
