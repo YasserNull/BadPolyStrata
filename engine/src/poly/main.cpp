@@ -1288,7 +1288,8 @@ struct Session {
                 if (!row) throw std::logic_error("jasosa: the engine keeps no output row (keep_out_row)");
                 std::memcpy(spied.data(), engine.logits(), spied.size() * sizeof(float));
                 jasosa->before_pick(at, row, engine.n_embd(), spied.data(), engine.n_vocab());
-                const int32_t t = pick(spied.data());
+                const int32_t forced = jasosa->forced();   // a note being written (STRATA_JASOSA_NOTES): its next token
+                const int32_t t = forced >= 0 ? forced : pick(spied.data());
                 jasosa->on_picked(at, t);
                 ++spy_turns;
                 if (jasosa->spy() && !jasosa->spy()->last_fires().empty()) ++spy_fired;
@@ -1307,6 +1308,8 @@ struct Session {
                 std::fprintf(stderr, "strata-poly: jasosa: the spy acted on %lld of %lld tokens\n", spy_fired, spy_turns);
             if (const auto* rec = jasosa->recorder())
                 std::fprintf(stderr, "strata-poly: jasosa: the trace holds %zu tokens\n", rec->trace().steps.size());
+            if (const auto* notes = jasosa->notes())
+                std::fprintf(stderr, "strata-poly: jasosa: %d note(s) went into the thinking\n", notes->written());
         } else if (max_new > 0) {
             const int sam_burst_cap =
                 (omni_tree_on && most > 1 && engine.can_burst_window()) ? std::min(48, engine.max_burst_window()) : most;
@@ -6246,6 +6249,13 @@ int main(int argc, char** argv) {
                 ss.jasosa->set_log([lv](int32_t id) { return lv->decode(id); }, (int64_t) resumed.size());
             }
             ss.jasosa->seed_loop(resumed, (int64_t) resume_prompt_len);   // a resumed run: the guard knows the earlier tokens
+            if (ss.jasosa->wants_notes()) {   // note records: the injector needs the vocabulary and what came before
+                ss.jasosa->attach_notes(prompt_vocab ? *prompt_vocab : jas::Vocab::load(o.model));
+                std::vector<int32_t> before(ids.begin(), ids.begin() + (long) (resumed.empty() ? ids.size() : resume_prompt_len));
+                before.insert(before.end(), resumed.begin(), resumed.end());
+                ss.jasosa->seed_notes(before, (int64_t) resumed.size());
+                std::fprintf(stderr, "strata-poly: jasosa: notes on (at most %d an answer)\n", js.notes.max_notes);
+            }
             ss.jasosa->require(jas::EngineGives{{jas::kOutputLayer}, false});   // the output row; no routes yet
             engine.keep_out_row(true);
             std::fprintf(stderr, "strata-poly: jasosa on (model id %016llx):%s%s%s%s%s; a token at a time, no guesses\n",
