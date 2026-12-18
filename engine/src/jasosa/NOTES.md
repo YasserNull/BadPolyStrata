@@ -115,7 +115,7 @@ Settings (all off unless `STRATA_JASOSA_RUN` names a file with note records):
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `STRATA_JASOSA_NOTES=MAX:WAIT` | `3:64` | at most MAX notes per answer; inject after WAIT tokens if no sentence ends. `0` turns injection off (penalties still act) |
+| `STRATA_JASOSA_NOTES=MAX:WAIT` | `3:64` | at most MAX notes per answer; inject after WAIT tokens if no sentence ends. WAIT `0`: inject at once, in place of the token the record fired on (the model never writes that token first). `0` turns injection off (penalties still act) |
 | `STRATA_JASOSA_NOTE_PREFIX` | see above | the words before a note (ASCII) |
 | `STRATA_JASOSA_NOTE_SUFFIX` | `\n` | the words after a note (ASCII); `\n` in the value means a newline |
 
