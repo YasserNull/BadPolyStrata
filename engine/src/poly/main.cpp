@@ -6258,9 +6258,16 @@ int main(int argc, char** argv) {
             }
             ss.jasosa->require(jas::EngineGives{{jas::kOutputLayer}, false});   // the output row; no routes yet
             engine.keep_out_row(true);
+            std::string spy_files;   // each file with its records' numbers in the set, which stderr and the log use
+            for (size_t r = 0, f = 0; f < js.run_files.size(); ++f) {
+                size_t n = 0;
+                while (r + n < (ss.jasosa->spy() ? ss.jasosa->spy()->records() : 0) && ss.jasosa->source(r + n).file == js.run_files[f]) ++n;
+                spy_files += (f ? ", " : "") + js.run_files[f] + (n ? " (records " + std::to_string(r) + (n > 1 ? "-" + std::to_string(r + n - 1) : "") + ")" : " (no records)");
+                r += n;
+            }
             std::fprintf(stderr, "strata-poly: jasosa on (model id %016llx):%s%s%s%s%s; a token at a time, no guesses\n",
-                         (unsigned long long) header.model_id, js.run_file.empty() ? "" : " spy ",
-                         js.run_file.c_str(), js.trace_file.empty() ? "" : " trace ", js.trace_file.c_str(),
+                         (unsigned long long) header.model_id, js.run_files.empty() ? "" : " spy ",
+                         spy_files.c_str(), js.trace_file.empty() ? "" : " trace ", js.trace_file.c_str(),
                          js.loop ? (" loop " + std::to_string(js.loop->n) + ":" + std::to_string(js.loop->copies)).c_str() : "");
         }
         int rc = 0;

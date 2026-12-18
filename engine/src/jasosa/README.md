@@ -91,6 +91,8 @@ Nothing changes unless one of these is set:
 
 ```
 STRATA_JASOSA_RUN=FILE.jssa       runtime mode: load the fingerprints and fire the penalty neurons
+STRATA_JASOSA_RUN=A.jssa:B.jssa   several files of one model (';' on Windows): one set of records, file after file;
+                                  stderr and the step log name each record by its file and number ("B.jssa #0")
 STRATA_JASOSA_TRACE=FILE.jstr     training mode: record every token's path, written when the answer ends
 STRATA_JASOSA_LAYERS=20,30,out    the layers the trace keeps (default: out, the output row)
 STRATA_JASOSA_LOOP=24:4           the loop guard (below)

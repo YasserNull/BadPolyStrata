@@ -38,4 +38,18 @@ Fingerprints load(const std::string& path);
 /// load(), and refuse a file made for another model.
 Fingerprints load_for(const std::string& path, const Header& model);
 
+/// Where a record of a merged set came from: the file and the record's number in it.
+struct RecordFrom {
+    std::string file;
+    size_t index = 0;
+};
+
+/// Several files of one model as one set: load_for() each, then their records in the order given, file after file.
+/// `from`, when given, gets one entry per record.  Throws std::runtime_error on an empty list, a file that load_for()
+/// refuses, or one file named twice (its records would fire twice).
+Fingerprints load_many(const std::vector<std::string>& paths, const Header& model, std::vector<RecordFrom>* from = nullptr);
+
+/// "a.jssa:b.jssa" split on ':' (';' on Windows), empty parts dropped.
+std::vector<std::string> split_path_list(const std::string& s);
+
 }  // namespace strata::poly::jasosa

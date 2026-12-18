@@ -937,6 +937,71 @@ void test_hook_notes() {
     std::filesystem::remove(log);
 }
 
+// Several record files in one run: one set, file after file, each record named by its file.
+void test_hook_files() {
+    std::mt19937 rng(13);
+    const int n_embd = 64, n_vocab = 32;
+    const Header h{99, (uint32_t) n_embd, (uint32_t) n_vocab};
+    std::map<std::string, std::string> env;
+    const auto get = [&](const char* k) -> const char* {
+        auto it = env.find(k);
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+    check(split_path_list("a.jssa::b.jssa:") == std::vector<std::string>{"a.jssa", "b.jssa"}, "files: the list drops empty parts");
+    const std::string a = temp_path("files_a.jssa"), b = temp_path("files_b.jssa"), log = temp_path("files.jsonl");
+    const auto row_a = random_row(rng, n_embd), row_b = random_row(rng, n_embd);
+    Record ra;
+    ra.bad_token = 4;
+    ra.alt_token = 5;
+    ra.keys.push_back(quantize(row_a.data(), n_embd, kOutputLayer));
+    Record rb;
+    rb.action = kActNote;
+    rb.bad_token = -1;
+    rb.note = "count again";
+    rb.keys.push_back(quantize(row_b.data(), n_embd, kOutputLayer));
+    save(a, Fingerprints{h, {ra, ra}});
+    save(b, Fingerprints{h, {rb}});
+
+    std::vector<RecordFrom> from;
+    const Fingerprints all = load_many({a, b}, h, &from);
+    check(all.records.size() == 3 && from.size() == 3 && from[2].file == b && from[2].index == 0 && from[1].index == 1,
+          "files: the records of both, in order, each with its file");
+    check(throws([&] { (void) load_many({a, a}, h); }), "files: one file named twice is refused");
+    check(throws([&] { (void) load_many({}, h); }), "files: an empty list is refused");
+    Header other = h;
+    other.model_id = 1;
+    save(b, Fingerprints{other, {rb}});
+    check(throws([&] { (void) load_many({a, b}, h); }), "files: one file of another model refuses the set");
+    save(b, Fingerprints{h, {rb}});
+
+    env["STRATA_JASOSA_RUN"] = a + ":" + b;
+    env["STRATA_JASOSA_LOG"] = log;
+    auto hook = Hook::make(settings_from_env(get), h);
+    check(hook->spy()->records() == 3 && hook->wants_notes(), "files: the spy has every record, the note one too");
+    check(hook->record_name(2) == "files_b.jssa #0" || hook->record_name(2).find("files_b.jssa #0") != std::string::npos,
+          "files: a record is named by its file and its number there");
+    std::vector<std::string> said;
+    hook->attach_notes(toy_note_tokens(), {NoteText{2, rb.note, {10, 14, 15}, 1}}, [&](const std::string& s) { said.push_back(s); });
+    hook->set_log([](int32_t t) { return std::to_string(t); }, 0);
+    hook->seed_notes({1}, 0);
+    std::vector<float> logits((size_t) n_vocab, 0.f);
+    logits[20] = 1.f;
+    hook->before_pick(0, row_b.data(), n_embd, logits.data(), n_vocab);
+    hook->on_picked(0, 20);
+    check(!said.empty() && said[0].find("record 2 (") != std::string::npos && said[0].find("files_b.jssa #0") != std::string::npos,
+          "files: stderr names the record's file");
+    hook->finish();
+    std::ifstream in(log);
+    std::string line;
+    std::getline(in, line);
+    check(line.find("\"from\":\"") != std::string::npos && line.find("files_b.jssa #0") != std::string::npos,
+          "files: the step log names the record's file");
+    check(parse_step_line(line).n_fires == 1, "files: the parser still reads the line");
+    std::filesystem::remove(a);
+    std::filesystem::remove(b);
+    std::filesystem::remove(log);
+}
+
 void test_loop() {
     // vocabulary of 20: 7 = </think>, 13 = <|im_end|>, 9 = "\n\n" and 12 = "." (sentence ends); the rest are not
     LoopTokens tk;
@@ -1331,6 +1396,7 @@ int main() {
     test_hook();
     test_notes();
     test_hook_notes();
+    test_hook_files();
     test_loop();
     test_resume();
     test_answer_stop();

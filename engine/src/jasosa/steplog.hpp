@@ -1,6 +1,6 @@
 // src/jasosa/steplog.hpp - STRATA_JASOSA_LOG=FILE.jsonl: one JSON line per step of a run, and `jasosa_tool diff`.
 //
-//   {"step":N,"pos":P,"token":ID,"text":"..","top":[[ID,"text",LOGIT],...],"scores":[..],"fires":[{"record":I,"score":S,"gate":G}],
+//   {"step":N,"pos":P,"token":ID,"text":"..","top":[[ID,"text",LOGIT],...],"scores":[..],"fires":[{"record":I,"score":S,"gate":G,"from":"F #K"}],
 //    "guard":{"armed":B,"off":B,"raises":N,"lowers":N,"blocks":N}}
 //
 // "top" are the 8 likeliest tokens of the logits the token was picked from (after the spy and the loop guard); "scores"
@@ -24,6 +24,7 @@ struct LogTop {
 struct LogFire {
     size_t record = 0;
     float score = 0.f, gate = 0.f;
+    std::string from;   ///< "a.jssa #0": the record's file and its number there ("" leaves it out)
 };
 struct LogGuard {
     bool present = false, armed = false, off = false;
