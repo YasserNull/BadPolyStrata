@@ -176,3 +176,95 @@ def result(job: dict) -> dict:
     return {"notes": notes,
             "spy": {"acted": spy[0], "seen": spy[1]} if spy else None,
             "trace": {"id": job["trace"], "steps": tr[0]} if tr and job.get("trace") else None}
+
+
+# ---------------------------------------------------------------------------------------------- POST /v1/jasosa/trace
+#
+#   {"messages": [...], "reply": {"reasoning": "...", "content": "..."}, "reasoning_effort": ..., "tools": [...]}
+#     -> {"trace": "t8e2...", "exact": true|false, "think_end": N | null,
+#         "steps": [{"step": 0, "part": "think" | "answer", "offset": 0, "text": "Okay"}, ...]}
+#
+# The trace of a reply that was written before (hurairah's last answer), so a lesson can be keyed at one of its
+# steps.  The prompt is rendered from the messages as the chat request was; the reply's tokens are the ones the
+# engine wrote when "keep_reply_tokens" kept them ("exact": true), else the reply's text encoded again, with the
+# thinking closed as the template does (a token or two may then differ from what the model wrote).  The engine
+# replays them with follow= and writes the trace; step N is the reply's Nth token.  `offset`: where the step's text
+# starts in the reply as the steps spell it.
+
+MAX_REPLY_TOKENS = 32768
+THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+
+
+def _kept_reply(svc, ids: list[int]) -> list[int] | None:
+    rt = svc.reply_tokens() if hasattr(svc, "reply_tokens") else None
+    if rt is None:
+        return None
+    want = svc.tok.decode(ids)
+    with rt.lock:
+        kept = list(rt.kept)
+    for seq, n in reversed(kept):
+        if svc.tok.decode(seq[:n]) == want:
+            reply = list(seq[n:])
+            while reply and reply[-1] in getattr(svc, "stop_ids", ()):
+                reply.pop()
+            return reply or None
+    return None
+
+
+def reply_text(prompt_text: str, reasoning: str, content: str) -> str:
+    """The reply as the model wrote it after a prompt that ends as `prompt_text`."""
+    reasoning = reasoning.strip("\n")
+    if prompt_text.endswith(THINK_OPEN + "\n"):          # the template opened the thinking
+        return reasoning + "\n" + THINK_CLOSE + "\n\n" + content
+    if reasoning:
+        return THINK_OPEN + "\n" + reasoning + "\n" + THINK_CLOSE + "\n\n" + content
+    return content
+
+
+def trace_reply(svc, body: dict, cancel, to_messages) -> dict:
+    """POST /v1/jasosa/trace (see above).  `to_messages`: the server's openai_to_messages."""
+    need_model(svc)
+    reply = body.get("reply")
+    if not isinstance(reply, dict) or not isinstance(reply.get("content", ""), str) \
+            or not isinstance(reply.get("reasoning", ""), str):
+        raise ValueError('reply must be {"reasoning": "...", "content": "..."}')
+    req = {k: v for k, v in body.items() if k != "reply"}
+    messages, tools, kw = to_messages(req)
+    if not messages:
+        raise ValueError("messages: the conversation before the reply")
+    ids, thinking, _ = svc.prepare(messages, tools, kw, 1, req=req, cancel=cancel)
+    if not (reply.get("reasoning") or "").strip() and not (reply.get("content") or "").strip():
+        raise ValueError("reply: nothing to trace")
+    follow = _kept_reply(svc, ids)
+    exact = follow is not None
+    if follow is None:
+        text = reply_text(svc.tok.decode(ids), reply.get("reasoning", ""), reply.get("content", ""))
+        follow = svc.tok.encode(text, parse_special=True) if text else []
+    if not follow:
+        raise ValueError("reply: nothing to trace")
+    if len(follow) > MAX_REPLY_TOKENS:
+        raise ValueError(f"reply: {len(follow)} tokens, more than {MAX_REPLY_TOKENS}")
+    trace_id = "t" + uuid.uuid4().hex[:20]
+    d = traces_dir(svc)
+    d.mkdir(parents=True, exist_ok=True)
+    path = _plain(d / (trace_id + ".jstr"))
+    job = {"line": f"JASOSA trace={path} follow=" + ",".join(str(int(t)) for t in follow), "names": {},
+           "trace": trace_id, "out": {}}
+    for kind, _x in svc.run(ids, thinking, None, len(follow), {"temperature": 0, "_jasosa": job}, cancel):
+        pass
+    if not job.get("sent"):
+        raise ValueError("the engine was not asked for the trace")
+    got = (job["out"].get("trace") or (0, ""))[0]
+    if got != len(follow):
+        raise ValueError(f"the trace holds {got} steps, the reply {len(follow)} tokens")
+    # a step is "think" up to and with the one that ends THINK_CLOSE (one token, or several in a byte tokenizer)
+    steps, offset, so_far, think_end = [], 0, "", None
+    part = "think" if THINK_CLOSE in svc.tok.decode(follow) else "answer"
+    for i, t in enumerate(follow):
+        piece = svc.tok.decode([t])
+        steps.append({"step": i, "part": part, "offset": offset, "text": piece})
+        offset += len(piece)
+        so_far += piece
+        if part == "think" and THINK_CLOSE in so_far:
+            part, think_end = "answer", i
+    return {"trace": trace_id, "exact": exact, "think_end": think_end, "steps": steps}

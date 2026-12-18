@@ -42,6 +42,25 @@ def answer_lines(line, ids):
     return out
 
 
+class FollowEngine(MockEngine):
+    """Writes follow= ids when a JASOSA line asks for them, as strata-poly replays them."""
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        job = (sampling or {}).get("_jasosa")
+        line = job.get("line") if job and not job.get("sent") else None
+        follow = next((w[7:] for w in (line or "").split() if w.startswith("follow=")), None)
+        if follow is None:
+            yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+            return
+        job["sent"] = True
+        self.jasosa_lines = getattr(self, "jasosa_lines", []) + [line]
+        self.last_prompt = list(ids)
+        out = [int(x) for x in follow.split(",")]
+        yield from out[:max_new]
+        for l in answer_lines(line, ids):
+            jasosa_api.read_line(job["out"], l.replace("JTRACE 12", f"JTRACE {len(out)}"))
+
+
 class Base(unittest.TestCase):
     jasosa = True
 
@@ -50,7 +69,7 @@ class Base(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {"STRATA_JASOSA_DIR": self.tmp.name})
         self.env.start()
         tok = ByteTokenizer()
-        self.engine = MockEngine(tok, "<think>\nhm\n</think>\n\nok")
+        self.engine = FollowEngine(tok, "<think>\nhm\n</think>\n\nok")
         self.engine.info = {"jasosa": 1, "jasosa_model": "0x" + MODEL} if self.jasosa else {}
         self.engine.jasosa_answer = answer_lines
         self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
@@ -80,6 +99,15 @@ class Base(unittest.TestCase):
                     return 200, json.loads(raw)
                 chunks = [json.loads(x[6:]) for x in raw.split("\n") if x.startswith("data: {")]
                 return 200, chunks
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def post(self, path, body, headers=None):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read().decode())
 
@@ -145,6 +173,61 @@ class ChatField(Base):
     def test_props_and_models(self):
         self.assertEqual(self.get("/props")["strata_jasosa"], {"model": MODEL})
         self.assertEqual(self.get("/v1/models")["data"][0]["strata_jasosa"], {"model": MODEL})
+
+
+class Trace(Base):
+    MSGS = [{"role": "user", "content": "Write GTK code"}]
+
+    def test_reply_replayed_and_split_into_steps(self):
+        code, out = self.post("/v1/jasosa/trace", {"messages": self.MSGS,
+                                                   "reply": {"reasoning": "Use xx.", "content": "Call xx()."}})
+        self.assertEqual(code, 200, out)
+        self.assertFalse(out["exact"])
+        text = "".join(st["text"] for st in out["steps"])
+        self.assertEqual(text, "Use xx.\n</think>\n\nCall xx().")
+        end = out["think_end"]
+        self.assertTrue("".join(st["text"] for st in out["steps"][:end + 1]).endswith("</think>"))
+        self.assertEqual({st["part"] for st in out["steps"][:end + 1]}, {"think"})
+        self.assertEqual({st["part"] for st in out["steps"][end + 1:]}, {"answer"})
+        first = next(st for st in out["steps"] if st["text"] == "C")
+        self.assertEqual(first["offset"], len("Use xx.\n</think>\n\n"))
+        line = self.engine.jasosa_lines[-1]
+        self.assertIn(" follow=", line)
+        self.assertNotIn(" run=", line)
+        self.assertTrue((Path(self.tmp.name) / "traces" / (out["trace"] + ".jstr")).is_file())
+        prompt = self.svc.tok.decode(self.engine.last_prompt)
+        self.assertTrue(prompt.endswith("Write GTK code<|im_end|>\n<|im_start|>assistant\n<think>\n"), prompt[-60:])
+
+    def test_no_thinking(self):
+        code, out = self.post("/v1/jasosa/trace", {"messages": self.MSGS, "reasoning_effort": "none",
+                                                   "reply": {"content": "Call xx()."}})
+        self.assertEqual(code, 200, out)
+        self.assertIsNone(out["think_end"])
+        self.assertEqual({st["part"] for st in out["steps"]}, {"answer"})
+
+    def test_kept_reply_tokens_are_exact(self):
+        self.svc.keep_reply_tokens = True
+        m, t, kw = __import__("serve.server", fromlist=["x"]).openai_to_messages({"messages": self.MSGS})
+        ids, _, _ = self.svc.prepare(m, t, kw, 1, req={"messages": self.MSGS})
+        written = self.svc.tok.encode("Hm.\n</think>\n\nok", parse_special=True)
+        self.svc.reply_tokens().record(ids, written + list(self.svc.stop_ids)[:1])
+        code, out = self.post("/v1/jasosa/trace", {"messages": self.MSGS,
+                                                   "reply": {"reasoning": "other", "content": "text"}})
+        self.assertEqual(code, 200, out)
+        self.assertTrue(out["exact"])
+        self.assertEqual("".join(st["text"] for st in out["steps"]), "Hm.\n</think>\n\nok")
+
+    def test_refusals(self):
+        for body, why in (({"messages": self.MSGS}, "reply must be"), ({"messages": [], "reply": {"content": "x"}}, ""),
+                          ({"messages": self.MSGS, "reply": {"content": ""}}, "nothing to trace")):
+            code, out = self.post("/v1/jasosa/trace", body)
+            self.assertEqual(code, 400, body)
+            self.assertIn(why, json.dumps(out))
+
+    def test_foreign_origin_refused(self):
+        code, _ = self.post("/v1/jasosa/trace", {"messages": self.MSGS, "reply": {"content": "x"}},
+                            headers={"Origin": "https://evil.example"})
+        self.assertEqual(code, 403)
 
 
 class NoJasosa(Base):
