@@ -19,7 +19,8 @@ struct SpyConfig {
     bool keep_scores = false;         ///< keep every record's score at each token (last_scores(), for the step log)
 };
 
-/// One neuron that acted on a token.
+/// One neuron that acted on a token.  A record without the penalty bit fires too (it is in last_fires()), and leaves the
+/// logits as they are.
 struct Fire {
     size_t record = 0;
     float score = 0.f;   ///< the path's mean cosine with the record's keys

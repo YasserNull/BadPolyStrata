@@ -446,6 +446,24 @@ void test_spy() {
 
     const auto other = run(spy, 6, asked, n_vocab);
     check(spy.last_fires().empty() && same_bits(other, base), "the same token after another prompt: nothing changes");
+
+    // A note record fires (it is in last_fires) and leaves every logit as it is; a both record lowers as a penalty does.
+    Record note_rec = rec;
+    note_rec.action = kActNote;
+    note_rec.note = "Look again at who is asking.";
+    Spy note_spy(Fingerprints{h, {note_rec}});
+    const auto noted = run(note_spy, 5, wrong, n_vocab);
+    check(note_spy.last_fires().size() == 1 && same_bits(noted, base), "a note record fires and changes no logit");
+    Record no_tok = note_rec;
+    no_tok.bad_token = -1;
+    no_tok.alt_token = -1;
+    Spy no_tok_spy(Fingerprints{h, {no_tok}});
+    check(same_bits(run(no_tok_spy, 5, wrong, n_vocab), base) && no_tok_spy.last_fires().size() == 1,
+          "a note record with no bad token fires and changes nothing");
+    Record both_rec = note_rec;
+    both_rec.action = kActBoth;
+    Spy both_spy(Fingerprints{h, {both_rec}});
+    check(same_bits(run(both_spy, 5, wrong, n_vocab), fired), "a both record lowers and raises as the penalty record does");
     check(same_bits(run(spy, 7, random_row(rng, n_embd), n_vocab), base), "an unrelated row: nothing changes");
 
     // The gate grows from the threshold: a path a little off fires less.

@@ -186,6 +186,7 @@ void Spy::on_logits(int64_t pos, float* logits, int n_vocab) {
     if (fires_.size() > (size_t) cfg_.max_fire) fires_.resize((size_t) cfg_.max_fire);
     for (const Fire& x : fires_) {
         const Record& r = f_.records[x.record];
+        if ((r.action & kActPenalty) == 0) continue;   // a note record changes no logits: the hook writes its note
         const float d = r.strength * x.gate;
         logits[r.bad_token] -= d;
         if (r.alt_token >= 0) logits[r.alt_token] += d * cfg_.alt_gain;
