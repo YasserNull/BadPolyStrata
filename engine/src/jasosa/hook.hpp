@@ -7,11 +7,14 @@
 //   STRATA_JASOSA_LAYERS=20,30,out    the layers the trace keeps (default: out, the output row)
 //   STRATA_JASOSA_LOG=FILE.jsonl      one JSON line per step: token, top 8 logits, scores of the records, fires, guard (steplog.hpp)
 //   STRATA_JASOSA_LOOP=24:4           the loop guard (loop.hpp): after 4 copies of a 24-token span, help the model out
+//   STRATA_JASOSA_NOTES=3:64          note records (notes.hpp, NOTES.md): at most 3 notes an answer, 64 tokens' wait
+//   STRATA_JASOSA_NOTE_PREFIX / _SUFFIX  the words around a note
 //
 // Both may be set: training with the spy on is how a person checks that a new record fixes the answer.
 #pragma once
 
 #include "loop.hpp"
+#include "notes.hpp"
 #include "spy.hpp"
 #include "steplog.hpp"
 #include "trace.hpp"
@@ -30,6 +33,7 @@ struct HookSettings {
     std::vector<int> trace_layers{kOutputLayer};
     std::optional<LoopConfig> loop;
     std::string log_file;
+    NoteConfig notes;   ///< used only when the run file has note records
     bool on() const { return !run_file.empty() || !trace_file.empty() || loop.has_value() || !log_file.empty(); }
 };
 
@@ -54,7 +58,8 @@ public:
     bool wants_routes() const override;
     void on_hidden(int il, int64_t pos, const float* h, int n_embd) override;
     void on_route(int il, int64_t pos, const int32_t* experts, int k) override;
-    /// The spy acts first; the trace keeps the logits the token is then picked from.
+    /// The spy acts first; the trace keeps the logits the token is then picked from.  While a note is being written
+    /// (forced() >= 0) the spy and the loop guard do not act and no note can start; the trace still records.
     void on_logits(int64_t pos, float* logits, int n_vocab) override;
     void on_picked(int64_t pos, int32_t token) override;
     void on_rewind(int64_t pos) override;
@@ -80,6 +85,20 @@ public:
     void set_log(std::function<std::string(int32_t)> text, int64_t base) { log_text_ = std::move(text); log_step_ = base; }
     const LoopGuard* loop() const { return loop_ ? &*loop_ : nullptr; }
 
+    /// True when the spy has note records and notes are on: then call attach_notes() before require().
+    bool wants_notes() const;
+    /// The note injector needs the vocabulary (the ids of each note, <think>, </think>, sentence ends).  `log` gets its
+    /// lines (default: stderr).  Throws std::runtime_error when a note writes a special token.
+    void attach_notes(const Vocab& v, NoteInjector::Log log = nullptr);
+    /// The same with the tokens and notes made already (tests, or an engine with its own vocabulary).
+    void attach_notes(NoteTokens t, std::vector<NoteText> notes, NoteInjector::Log log = nullptr);
+    /// The prompt's ids followed by a resumed run's (see NoteInjector::seed).  Call before the first pick.
+    void seed_notes(const std::vector<int32_t>& ids, int64_t first_step) { if (notes_) notes_->seed(ids, first_step); }
+    /// The token the next pick must be (a note being written), or -1: pick as usual.  The engine still calls
+    /// before_pick() (the trace keeps the model's own logits) and on_picked() with this token.
+    int32_t forced() const { return notes_ ? notes_->forced() : -1; }
+    const NoteInjector* notes() const { return notes_ ? &*notes_ : nullptr; }
+
     const Spy* spy() const { return spy_ ? &*spy_ : nullptr; }
     const TraceRecorder* recorder() const { return rec_ ? &*rec_ : nullptr; }
 
@@ -89,6 +108,8 @@ private:
     std::optional<TraceRecorder> rec_;
     std::optional<LoopConfig> loop_cfg_;
     std::optional<LoopGuard> loop_;
+    NoteConfig notes_cfg_;
+    std::optional<NoteInjector> notes_;
     std::ofstream log_;
     std::function<std::string(int32_t)> log_text_;
     int64_t log_step_ = 0;

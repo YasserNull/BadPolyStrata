@@ -6,6 +6,7 @@
 // "top" are the 8 likeliest tokens of the logits the token was picked from (after the spy and the loop guard); "scores"
 // is every record's cosine at this step (a spy only); "guard" is the loop guard's state after the pick (a guard only).
 // "step" counts from the first generated token of the full run, so a resumed run's lines carry its offset.
+// A note's tokens carry "forced":"note"; the step after which a note goes in carries "note_starts":RECORD.
 #pragma once
 
 #include <cstdint>
@@ -34,6 +35,8 @@ struct LogStep {
     std::vector<float> scores;
     std::vector<LogFire> fires;
     LogGuard guard;
+    bool forced = false;         ///< the token was a note's, forced (no spy, no guard acted)
+    int64_t note_starts = -1;    ///< a note (this record's) goes in after this token
 };
 
 /// `s` as a JSON string body (no quotes): quotes, backslashes and control characters escaped, the bytes of a split
@@ -52,6 +55,7 @@ struct LoggedStep {
     size_t n_fires = 0;
     std::vector<float> scores;
     std::string guard;   ///< "armed", "off" or ""
+    bool forced = false;
 };
 LoggedStep parse_step_line(const std::string& line);
 std::vector<LoggedStep> read_log(const std::string& path);
