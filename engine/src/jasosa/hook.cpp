@@ -82,23 +82,27 @@ void Hook::on_route(int il, int64_t pos, const int32_t* experts, int k) {
 
 void Hook::on_logits(int64_t pos, float* logits, int n_vocab) {
     const bool writing = notes_ && notes_->writing();   // a note's token is forced: nothing acts on these logits
+    const size_t events_before = notes_ ? notes_->events().size() : 0;
     if (writing) {
         if (spy_) spy_->on_rewind(pos);   // forget the rows seen at this position
     } else {
         if (spy_) spy_->on_logits(pos, logits, n_vocab);
         if (loop_) loop_->on_logits(pos, logits, n_vocab);
-        if (notes_ && spy_) notes_->on_fires(spy_->last_fires());
+        if (notes_ && spy_) notes_->on_fires(spy_->last_fires());   // with wait 0 a note can start at this very step
     }
     if (rec_) rec_->on_logits(pos, logits, n_vocab);
     if (log_.is_open()) {   // what the token is picked from, and what acted on it
         pending_ = LogStep{};
         pending_.pos = pos;
-        pending_.forced = writing;
+        pending_.forced = notes_ && notes_->writing();
         std::vector<int32_t> idx((size_t) n_vocab);
         for (int i = 0; i < n_vocab; ++i) idx[(size_t) i] = i;
         const size_t k = std::min<size_t>(8, idx.size());
         std::partial_sort(idx.begin(), idx.begin() + (long) k, idx.end(), [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
         for (size_t i = 0; i < k; ++i) pending_.top.push_back({idx[i], logits[idx[i]]});
+        if (notes_)
+            for (size_t i = events_before; i < notes_->events().size(); ++i)
+                if (notes_->events()[i].kind == NoteEvent::Started) pending_.note_starts = (int64_t) notes_->events()[i].record;
         if (spy_ && !writing) {
             pending_.scores = spy_->last_scores();
             for (const Fire& f : spy_->last_fires()) pending_.fires.push_back({f.record, f.score, f.gate});

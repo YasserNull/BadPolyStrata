@@ -170,10 +170,15 @@ void NoteInjector::on_fires(const std::vector<Fire>& fires) {
     if (!cfg_.on || writing() || pending_ || !open_ || written_ >= cfg_.max_notes) return;
     for (const Fire& f : fires) {
         if (!notes_.count(f.record) || used_.count(f.record)) continue;
-        pending_ = Pending{f.record, step_, 0};
         events_.push_back({NoteEvent::Fired, f.record, step_, f.score, ""});
         char b[64];
         std::snprintf(b, sizeof b, "%.4f", f.score);
+        if (cfg_.wait == 0) {   // at once: the note takes this step's place, before the token the record fired on
+            say("note: record " + std::to_string(f.record) + " fired at step " + std::to_string(step_) + " (score " + b + ")");
+            start(f.record, "at once");
+            return;
+        }
+        pending_ = Pending{f.record, step_, 0};
         say("note: record " + std::to_string(f.record) + " fired at step " + std::to_string(step_) + " (score " + b +
             "); its note goes in at the next sentence end");
         return;
@@ -187,7 +192,7 @@ void NoteInjector::start(size_t record, const char* why) {
     writing_record_ = record;
     queue_.assign(n.ids.begin(), n.ids.end());
     events_.push_back({NoteEvent::Started, record, step_, 0.f, why});
-    say("note: record " + std::to_string(record) + "'s note goes in after step " + std::to_string(step_ - 1) + " (" + why +
+    say("note: record " + std::to_string(record) + "'s note goes in at step " + std::to_string(step_) + " (" + why +
         ", " + std::to_string(n.ids.size()) + " tokens): " + clip(n.text));
 }
 

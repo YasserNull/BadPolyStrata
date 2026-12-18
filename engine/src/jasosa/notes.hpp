@@ -2,8 +2,9 @@
 // note goes into the thinking at the next sentence end, as picks the engine is told to force.  Pure logic over token
 // ids, so it is tested without a model.
 //
-//   STRATA_JASOSA_NOTES=MAX:WAIT        at most MAX notes in one answer; a note goes in after WAIT tokens when no
-//                                       sentence has ended (default 3:64); 0 turns notes off (penalties still act)
+//   STRATA_JASOSA_NOTES=MAX:WAIT        at most MAX notes in one answer; a note goes in at the next sentence end, or
+//                                       after WAIT tokens when no sentence has ended (default 3:64); WAIT 0: at once,
+//                                       in place of the token the record fired on; 0 turns notes off (penalties still act)
 //   STRATA_JASOSA_NOTE_PREFIX=TEXT      the words before a note (default "\nNote to self (from an earlier mistake): ")
 //   STRATA_JASOSA_NOTE_SUFFIX=TEXT      the words after it (default "\n"); "\n" in these two values is a newline
 //
@@ -28,7 +29,7 @@ namespace strata::poly::jasosa {
 struct NoteConfig {
     bool on = true;
     int max_notes = 3;   ///< most notes in one answer
-    int wait = 64;       ///< tokens to wait for a sentence end after a fire before the note goes in anyway
+    int wait = 64;       ///< tokens to wait for a sentence end after a fire before the note goes in anyway; 0: at once
     std::string prefix = "\nNote to self (from an earlier mistake): ";
     std::string suffix = "\n";
 };
@@ -81,7 +82,7 @@ public:
     void seed(const std::vector<int32_t>& ids, int64_t first_step = 0);
     /// What the spy fired on this step's logits, strongest first.  A note record's note becomes pending when the
     /// thinking is open, nothing is pending or being written, the record has not written its note in this answer and
-    /// fewer than max_notes went in.
+    /// fewer than max_notes went in.  With wait 0 it starts at once: forced() then gives its first token for this step.
     void on_fires(const std::vector<Fire>& fires);
     /// The token the engine must pick at this step, or -1 (pick as usual).
     int32_t forced() const { return queue_.empty() ? -1 : queue_.front(); }

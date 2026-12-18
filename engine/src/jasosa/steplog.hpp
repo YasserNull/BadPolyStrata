@@ -6,7 +6,8 @@
 // "top" are the 8 likeliest tokens of the logits the token was picked from (after the spy and the loop guard); "scores"
 // is every record's cosine at this step (a spy only); "guard" is the loop guard's state after the pick (a guard only).
 // "step" counts from the first generated token of the full run, so a resumed run's lines carry its offset.
-// A note's tokens carry "forced":"note"; the step after which a note goes in carries "note_starts":RECORD.
+// A note's tokens carry "forced":"note"; the step after which a note goes in carries "note_starts":RECORD (with
+// STRATA_JASOSA_NOTES=MAX:0 the note starts at once, so that step is also the note's first, forced, token).
 #pragma once
 
 #include <cstdint>
@@ -36,7 +37,7 @@ struct LogStep {
     std::vector<LogFire> fires;
     LogGuard guard;
     bool forced = false;         ///< the token was a note's, forced (no spy, no guard acted)
-    int64_t note_starts = -1;    ///< a note (this record's) goes in after this token
+    int64_t note_starts = -1;    ///< a note (this record's) goes in after this token, or at it (wait 0)
 };
 
 /// `s` as a JSON string body (no quotes): quotes, backslashes and control characters escaped, the bytes of a split

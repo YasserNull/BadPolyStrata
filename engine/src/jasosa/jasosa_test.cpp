@@ -787,6 +787,18 @@ void test_notes() {
         n.on_picked(20);
         check(n.writing() && n.events().back().why == "no sentence end in the wait", "notes: the wait ran out, the note goes in");
     }
+    // wait 0: the note takes the place of the token the record fired on
+    {
+        NoteConfig now = cfg;
+        now.wait = 0;
+        NoteInjector n(now, tok, toy_notes());
+        n.seed({1}, 0);
+        n.on_fires(fire(0));
+        check(n.writing() && n.forced() == 10 && !n.pending() && n.events().back().why == "at once",
+              "notes: wait 0 starts the note at the step it fired");
+        for (int32_t t : {10, 11, 12, 13}) n.on_picked(t);
+        check(!n.writing() && n.step() == 4 && n.written() == 1, "notes: wait 0, the note's four tokens are steps 0 to 3");
+    }
     // the thinking closes before the sentence end: the note is dropped
     {
         NoteInjector n(cfg, tok, toy_notes());
@@ -912,6 +924,15 @@ void test_hook_notes() {
               lines[4].find("\"forced\"") == std::string::npos,
           "hook notes: the note's steps are marked forced");
     check(parse_step_line(lines[2]).forced && !parse_step_line(lines[4]).forced, "hook notes: the parser reads the mark");
+    // wait 0 through the hook: the note's first token is forced at the very step the record fires on
+    env["STRATA_JASOSA_NOTES"] = "3:0";
+    env.erase("STRATA_JASOSA_LOG");
+    auto now = Hook::make(settings_from_env(get), h);
+    now->attach_notes(toy_note_tokens(), {NoteText{0, rec.note, {10, 11, 12}, 1}}, [](const std::string&) {});
+    now->seed_notes({1}, 0);
+    std::vector<float> l0 = plain;
+    now->before_pick(0, row.data(), n_embd, l0.data(), n_vocab);
+    check(now->forced() == 10, "hook notes: wait 0 forces the note at the step it fired on");
     std::filesystem::remove(run);
     std::filesystem::remove(log);
 }
