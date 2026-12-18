@@ -2,8 +2,12 @@
 // and the lines strata-poly prints about it after the answer.  The STRATA_JASOSA_* settings at start still work with
 // one prompt only; this is how a server asks for the spy, notes and a trace per request.
 //
-//   JASOSA [run=FILE.jssa]... [notes=MAX:WAIT] [trace=FILE.jstr] [log=FILE.jsonl]
+//   JASOSA [run=FILE.jssa]... [notes=MAX:WAIT] [trace=FILE.jstr] [log=FILE.jsonl] [follow=ID,ID,...]
 //     -> JASOSA ok records=N notes=on|off trace=yes|no     (or ERR JASOSA: why)
+//
+// follow= replays an answer that was written before: its ids are taken in place of the picks, one at a time through
+// the same path, so the trace holds the model's own logits and rows at each of them.  The answer is those ids and no
+// more (GEN's max_new is set to their count).  It is for a trace or a log, so it is refused with run=.
 //
 // It holds for the next GEN only (not BGEN, not while batch slots write, temperature 0 only); a second JASOSA line
 // before it takes the first one's place.  run= may come several times: the files are one set (load_many).  A path
@@ -23,10 +27,12 @@ namespace strata::poly::jasosa {
 
 struct ServeJasosa {
     HookSettings settings;
+    std::vector<int32_t> follow;   ///< follow=: the answer's ids to replay ([] : pick as usual)
 };
 
 /// The JASOSA line read.  Throws std::invalid_argument with what is wrong: an unknown key, a value it cannot read, a
-/// path with white space, no key at all, one file named twice.
+/// path with white space, no key at all, one file named twice, follow= with run= or without trace= or log=, an id
+/// below 0.
 ServeJasosa parse_serve_line(const std::string& line);
 
 /// The reply to a JASOSA line the engine took: "JASOSA ok records=N notes=on|off trace=yes|no".

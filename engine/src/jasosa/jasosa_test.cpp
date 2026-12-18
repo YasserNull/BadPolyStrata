@@ -1017,6 +1017,11 @@ void test_serve_line() {
               r.settings.log_file == "l.jsonl" && r.settings.notes.max_notes == 2 && r.settings.notes.wait == 0,
           "serve: every key is read");
     check(parse_serve_line("JASOSA trace=t.jstr").settings.notes.wait == NoteConfig{}.wait, "serve: notes keep their default");
+    check(parse_serve_line("JASOSA trace=t.jstr follow=5,0,17").follow == std::vector<int32_t>{5, 0, 17}, "serve: follow= is read");
+    check(throws([] { (void) parse_serve_line("JASOSA trace=t.jstr follow=5,,7"); }), "serve: an empty id in follow= is refused");
+    check(throws([] { (void) parse_serve_line("JASOSA trace=t.jstr follow=-1"); }), "serve: an id below 0 is refused");
+    check(throws([] { (void) parse_serve_line("JASOSA follow=5"); }), "serve: follow= alone asks for nothing");
+    check(throws([] { (void) parse_serve_line("JASOSA run=a.jssa trace=t.jstr follow=5"); }), "serve: follow= with run= is refused");
 
     std::mt19937 rng(17);
     const int n_embd = 64, n_vocab = 32;

@@ -4259,15 +4259,17 @@ int serve(Session& ss) {
         struct JasosaEnd {
             Session& ss;
             bool on = false;
+            const std::vector<int32_t>* follow_before = nullptr;
             ~JasosaEnd() {
                 if (!on) return;
                 ss.jasosa.reset();
+                ss.follow = follow_before;
                 ss.jasosa_acted = ss.jasosa_seen = 0;
                 try { ss.engine.keep_out_row(false); } catch (const std::exception& e) {
                     std::fprintf(stderr, "strata-poly: jasosa: keep_out_row(false): %s\n", e.what());
                 }
             }
-        } jasosa_end{ss};
+        } jasosa_end{ss, false, ss.follow};
         if (jreq) {
             namespace jas = strata::poly::jasosa;
             std::string why;
@@ -4275,6 +4277,10 @@ int serve(Session& ss) {
             else if (writing()) why = "not while batch slots are writing";
             else if (req_prefill_only) why = "not with prefill=1";
             else if (s.temperature > 0.f) why = "needs temperature 0 (a run that repeats)";
+            else if (!jreq->follow.empty() && n + (long long) jreq->follow.size() > engine.max_context())
+                why = "the prompt and follow= exceed the context";
+            else if (std::any_of(jreq->follow.begin(), jreq->follow.end(), [&](int32_t t) { return t >= engine.n_vocab(); }))
+                why = "follow= has an id outside the vocabulary";
             if (why.empty()) {
                 try {
                     const jas::HookSettings& js = jreq->settings;
@@ -4293,6 +4299,10 @@ int serve(Session& ss) {
                     }
                     ss.jasosa->require(jas::EngineGives{{jas::kOutputLayer}, false});
                     engine.keep_out_row(true);
+                    if (!jreq->follow.empty()) {   // replay an answer: its ids in place of the picks, and no more
+                        ss.follow = &jreq->follow;
+                        max_new = (long long) jreq->follow.size();
+                    }
                 } catch (const std::exception& e) {
                     if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                     why = e.what();

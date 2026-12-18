@@ -2,6 +2,8 @@
 #include "serve.hpp"
 
 #include <cctype>
+#include <climits>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::poly::jasosa {
@@ -32,6 +34,18 @@ ServeJasosa parse_serve_line(const std::string& line) {
             r.settings.trace_file = value;
         } else if (key == "log") {
             r.settings.log_file = value;
+        } else if (key == "follow") {
+            size_t q = 0;
+            while (q <= value.size()) {
+                const size_t c = value.find(',', q);
+                const std::string id = value.substr(q, c == std::string::npos ? std::string::npos : c - q);
+                char* e = nullptr;
+                const long v = id.empty() ? -1 : std::strtol(id.c_str(), &e, 10);
+                if (id.empty() || *e != '\0' || v < 0 || v > INT32_MAX) throw std::invalid_argument("follow= has an id it cannot read: '" + id + "'");
+                r.follow.push_back((int32_t) v);
+                if (c == std::string::npos) break;
+                q = c + 1;
+            }
         } else if (key == "notes") {
             notes = value;
             notes_given = true;
@@ -43,6 +57,8 @@ ServeJasosa parse_serve_line(const std::string& line) {
     if (!any) throw std::invalid_argument("nothing asked: give run=, trace= or log=");
     if (notes_given) r.settings.notes = parse_notes(notes.c_str(), nullptr, nullptr);
     if (!r.settings.on()) throw std::invalid_argument("nothing asked: give run=, trace= or log=");
+    if (!r.follow.empty() && !r.settings.run_files.empty())
+        throw std::invalid_argument("follow= replays an answer for a trace: it does not go with run=");
     return r;
 }
 

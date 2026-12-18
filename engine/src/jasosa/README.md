@@ -181,6 +181,12 @@ The files are checked when the line comes (they must be of the loaded model). Th
 only; it is refused for BGEN, while batch slots write, with `prefill=1` and with a temperature above 0. That answer
 runs a token at a time as above, and the row copy stops when it ends. Paths must not hold white space.
 
+`follow=ID,ID,...` with `trace=` (or `log=`) traces an answer written before: the ids are taken in place of the
+picks, one at a time through the same path, so the trace holds the model's own logits and output rows at each of
+them, as if the run were made with `STRATA_JASOSA_TRACE` on. The answer is those ids and no more (GEN's max_new
+becomes their count). It does not go with `run=`. This is how a server finds the step of a past reply without
+having traced it when it was written.
+
 ## Build and a first test (GTX 1660 Ti, sm_75)
 
 ```
