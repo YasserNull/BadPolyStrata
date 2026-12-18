@@ -697,6 +697,21 @@ int learn_cmd(const std::vector<std::string>& a) {
     const size_t step = hit->step;
     std::printf("   the earliest fix is at step %zu: %s instead of %s\n", step, v.show(hit->alt).c_str(), v.show(hit->picked).c_str());
 
+    // a record of --out that already fires here would write its own note at the same moment; check before asking for a note
+    if (fs::exists(out)) {
+        const Fingerprints have = load(out);
+        for (size_t i = 0; i < have.records.size(); ++i) {
+            const float sc = path_score(have.records[i], t.steps[step].keys);
+            if (!std::isnan(sc) && sc >= have.records[i].threshold) {
+                std::fflush(stdout);
+                throw std::runtime_error("jasosa_tool: record " + std::to_string(i) + " of " + out + " already fires at step " +
+                                         std::to_string(step) + " (score " + std::to_string(sc).substr(0, 6) +
+                                         "); a second record there would only repeat it.  Give another --out to compare them");
+            }
+        }
+    }
+
+
     // 3. the note
     if (!has_note) {
         NotePromptParts parts;
@@ -739,17 +754,6 @@ int learn_cmd(const std::vector<std::string>& a) {
     const std::vector<NoteText> nt = note_texts(one, notes_cfg, v);   // throws when it would write a special token
     std::printf("4. record at step %zu: action %s, threshold %.3f, %zu keys; the note is %zu tokens with its frame\n", step,
                 action.c_str(), r.threshold, r.keys.size(), nt.at(0).ids.size());
-    if (fs::exists(out)) {   // a record of --out that already fires here would write its own note at the same moment
-        const Fingerprints have = load(out);
-        for (size_t i = 0; i < have.records.size(); ++i) {
-            const float sc = path_score(have.records[i], t.steps[step].keys);
-            if (!std::isnan(sc) && sc >= have.records[i].threshold)
-                throw std::runtime_error("jasosa_tool: record " + std::to_string(i) + " of " + out + " already fires at step " +
-                                         std::to_string(step) + " (score " + std::to_string(sc).substr(0, 6) +
-                                         "); a second record there would only repeat it.  Give another --out to compare them");
-        }
-    }
-
     // 5. validate
     if (validate) {
         const fs::path cand = dir / "candidate.jssa", vtrace = dir / "validate.jstr", vlog = dir / "validate.jsonl";
