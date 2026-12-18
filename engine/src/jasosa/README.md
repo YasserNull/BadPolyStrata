@@ -194,6 +194,26 @@ that changes the toy's answer for one GEN only, the JNOTE/JSPY/JTRACE lines, two
 and a `follow=` replay that gives back the same ids with one trace step each. strata-poly's own JASOSA path is
 checked only on a GPU.
 
+### From the server (terminal/serve/jasosa_api.py)
+
+The server drives these lines for a client such as hurairah's `/learn`. Every route needs the API key, and the
+POST and DELETE ones come from the server's own page or a program, not another site.
+
+| Route | What it does |
+|---|---|
+| `"strata_jasosa": {...}` on `/v1/chat/completions` | load saved lessons (`"all"` or ids), a candidate, `notes`, `trace`; the last chunk says which notes went in at which step |
+| `POST /v1/jasosa/trace` | replay a past reply (`follow=`) and give each step's text, part (think or answer) and offset |
+| `POST /v1/jasosa/record` | `jasosa_tool mark --note` at a step of that trace, into a candidate file |
+| `POST /v1/jasosa/check` | the regression set and the client's prompts, with the candidate: which answers changed (an event stream) |
+| `POST /v1/jasosa/lessons/save` | keep a candidate as a lesson |
+| `GET /v1/jasosa/lessons`, `DELETE /v1/jasosa/lessons/<id>` | list and remove the lessons of the loaded model |
+
+Files go in `$STRATA_JASOSA_DIR` (else the cache folder's `jasosa/`, else `<config>.jasosa`, else `~/.strata/jasosa`),
+per the model id of strata-poly's INFO line, so a lesson never loads on another model. `jasosa_tool` is looked for
+beside strata-poly, then `$STRATA_JASOSA_TOOL`, then PATH. A lesson reply runs greedy, a token at a time and not in a
+batch slot. `python -m unittest serve.test_jasosa_api` (from `terminal/`) checks the routes with a mock engine; the
+record routes also use `jasosa_tool` and the toy's trace from `ctest -R jasosa`.
+
 ## Build and a first test (GTX 1660 Ti, sm_75)
 
 ```

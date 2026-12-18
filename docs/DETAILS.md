@@ -780,6 +780,12 @@ key, MCP and program keys are not editable there.
   cold prompt tokens then finished with no non-finite logits and nothing to clear, where the previous build poisoned
   on about seven of eight.
 
+### Lessons (note records, experimental)
+
+With strata-poly built from the `jasosa` branch, a client can save short notes the model reads in its thinking when
+it walks the same wrong path again (hurairah's `/learn`). The routes (`strata_jasosa` on chat requests, `/v1/jasosa/*`)
+are listed in `engine/src/jasosa/README.md`, "From the server".
+
 ### Context and limits
 
 - Context is chosen in setup (8K-262K). Requests longer than that are refused, never cut silently.
