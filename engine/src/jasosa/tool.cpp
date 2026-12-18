@@ -4,6 +4,7 @@
 #include "calibrate.hpp"
 #include "find.hpp"
 #include "judge.hpp"
+#include "learn.hpp"
 #include "steplog.hpp"
 #include "fingerprint.hpp"
 #include "notes.hpp"
@@ -48,6 +49,14 @@ const char* const kUsage =
     "      (strata-poly --resume-ids, a jasosa run, STRATA_GPU_EXPERTS as in the environment), stop after the answer's\n"
     "      first paragraph (not with --full-answer) and say whether the answer matches REGEX;\n"
     "      steps whose picked or tried token is only white space or punctuation are left out unless --include-plain\n"
+    "  jasosa_tool learn --model M.gguf --prompt TEXT (--expect REGEX | --judge CMD) --out FILE.jssa\n"
+    "                    [--trace T.jstr] [--action note|both] [--note TEXT] [--threshold 0.9] [--gap 2.0] [--max-steps 40]\n"
+    "                    [--from S] [--to S] [--include-plain] [--full-answer] [--loop N:C] [--max-new 4096] [--trial-max-new 1500]\n"
+    "                    [--note-max-new 120] [--check T.jstr]... [--no-validate] [--work DIR] [--bin strata-poly]\n"
+    "      learn a note from a wrong answer (NOTES.md part 6): run the prompt with a trace (or take --trace), find the\n"
+    "      earliest step whose forced second choice passes the judge, have the model write one sentence to read there\n"
+    "      next time (thinking off; --note gives your own), mark a note record at that step, rerun with only that record\n"
+    "      and add it to FILE.jssa only if the answer now passes; every run's files are kept in --work\n"
     "  jasosa_tool score FILE.jssa RECORD TRACE.jstr...\n"
     "      how close the record comes to each trace, step by step: the best step and the steps at or above its threshold\n"
     "  jasosa_tool diff A.jsonl B.jsonl [--context 3] [--rows 20]\n"
@@ -506,6 +515,305 @@ int info(const std::string& path) {
     return 0;
 }
 
+// --- learn (NOTES.md part 6) ---
+
+// One strata-poly run.  The STRATA_JASOSA_* settings that pick what the run does are cleared and set again from `env`,
+// so the person's own environment cannot change a learn run; STRATA_GPU_EXPERTS and the note frame settings are kept.
+std::string run_poly(const std::string& bin, const std::vector<std::pair<std::string, std::string>>& env,
+                     const std::vector<std::string>& args, const std::filesystem::path& err) {
+    std::string cmd = "env -u STRATA_JASOSA_RUN -u STRATA_JASOSA_TRACE -u STRATA_JASOSA_LOG -u STRATA_JASOSA_LOOP -u STRATA_JASOSA_LAYERS";
+    for (const auto& [k, v] : env) cmd += " " + k + "=" + shell_quote(v);
+    cmd += " " + shell_quote(bin);
+    for (const std::string& a : args) cmd += " " + shell_quote(a);
+    cmd += " 2>" + shell_quote(err.string());
+    std::string out;
+    FILE* p = popen(cmd.c_str(), "r");
+    if (!p) throw std::runtime_error("jasosa_tool: cannot run " + bin);
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+    const int st = pclose(p);
+    if (st != 0)
+        throw std::runtime_error("jasosa_tool: " + bin + " failed (status " + std::to_string(st) + "); see " + err.string());
+    return out;
+}
+
+// The answer in `ids` (what follows </think>), without the end-of-turn token or any other special token at the end.
+std::string answer_text(const Vocab& v, std::vector<int32_t> ids) {
+    while (!ids.empty() && v.special(ids.back())) ids.pop_back();
+    return answer_of(v.decode(ids));
+}
+
+std::string one_line(std::string s, size_t n = 70) {
+    for (char& c : s)
+        if (c == '\n') c = ' ';
+    return s.size() > n ? s.substr(0, n) + "..." : s;
+}
+
+int learn_cmd(const std::vector<std::string>& a) {
+    namespace fs = std::filesystem;
+    std::string model, prompt, expect, judge_cmd, out, trace_path, action = "note", note, bin, loop, work;
+    float threshold = 0.9f, gap = 2.f;
+    long long max_steps = 40, from = 0, to = -1, max_new = 4096, trial_max_new = 1500, note_max_new = 120;
+    bool plain = false, early = true, validate = true, has_note = false;
+    std::vector<std::string> checks;
+    for (size_t i = 1; i < a.size(); ++i) {
+        const auto val = [&]() -> const std::string& {
+            if (i + 1 >= a.size()) usage_error(a[i] + " needs a value");
+            return a[++i];
+        };
+        if (a[i] == "--model") model = val();
+        else if (a[i] == "--prompt") prompt = val();
+        else if (a[i] == "--expect") expect = val();
+        else if (a[i] == "--judge") judge_cmd = val();
+        else if (a[i] == "--out") out = val();
+        else if (a[i] == "--trace") trace_path = val();
+        else if (a[i] == "--action") action = val();
+        else if (a[i] == "--note") { note = val(); has_note = true; }
+        else if (a[i] == "--threshold") threshold = real(val(), "--threshold");
+        else if (a[i] == "--gap") gap = real(val(), "--gap");
+        else if (a[i] == "--max-steps") max_steps = number(val(), "--max-steps");
+        else if (a[i] == "--from") from = number(val(), "--from");
+        else if (a[i] == "--to") to = number(val(), "--to");
+        else if (a[i] == "--include-plain") plain = true;
+        else if (a[i] == "--full-answer") early = false;
+        else if (a[i] == "--loop") loop = val();
+        else if (a[i] == "--max-new") max_new = number(val(), "--max-new");
+        else if (a[i] == "--trial-max-new") trial_max_new = number(val(), "--trial-max-new");
+        else if (a[i] == "--note-max-new") note_max_new = number(val(), "--note-max-new");
+        else if (a[i] == "--check") checks.push_back(val());
+        else if (a[i] == "--no-validate") validate = false;
+        else if (a[i] == "--work") work = val();
+        else if (a[i] == "--bin") bin = val();
+        else usage_error("unknown option " + a[i]);
+    }
+    if (model.empty() || prompt.empty() || out.empty() || (expect.empty() && judge_cmd.empty()))
+        usage_error("learn needs --model, --prompt, --out and --expect or --judge");
+    if (action != "note" && action != "both") usage_error("--action is note or both, not " + action);
+    if (has_note)
+        if (const std::string why = check_note(note); !why.empty()) usage_error("--note " + why);
+    const NoteConfig notes_cfg = parse_notes(std::getenv("STRATA_JASOSA_NOTES"), std::getenv("STRATA_JASOSA_NOTE_PREFIX"),
+                                             std::getenv("STRATA_JASOSA_NOTE_SUFFIX"));
+    if (!notes_cfg.on) usage_error("STRATA_JASOSA_NOTES=0 is set: a note record would never write its note");
+    if (bin.empty()) bin = (fs::read_symlink("/proc/self/exe").parent_path() / "strata-poly").string();
+    const Judge judge(expect, judge_cmd);
+    const Vocab v = Vocab::load(model);
+    const int32_t think_end = v.encode("</think>").at(0);
+    const fs::path dir = work.empty() ? fs::temp_directory_path() /
+                                            ("jasosa_learn_" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()))
+                                      : fs::path(work);
+    fs::create_directories(dir);
+    std::printf("learn: work files in %s; judge %s\n", dir.string().c_str(), judge.describe().c_str());
+    if (judge.has_command() && early)
+        std::printf("note: answers are cut after their first paragraph; code answers want --full-answer\n");
+    std::vector<std::pair<std::string, std::string>> loop_env;
+    if (!loop.empty()) loop_env.push_back({"STRATA_JASOSA_LOOP", loop});
+    std::vector<std::string> run_args{"--model", model, "--prompt", prompt, "--max-new", std::to_string(max_new)};
+    if (early) run_args.push_back("--stop-after-answer");
+    std::fflush(stdout);
+
+    // 1. the run, with a trace
+    if (trace_path.empty()) {
+        trace_path = (dir / "run.jstr").string();
+        auto env = loop_env;
+        env.push_back({"STRATA_JASOSA_TRACE", trace_path});
+        std::printf("1. running the prompt with a trace\n");
+        std::fflush(stdout);
+        (void) run_poly(bin, env, run_args, dir / "run.err");
+    }
+    const Trace t = load_trace(trace_path);
+    if (fs::exists(out)) {
+        const Fingerprints f = load(out);
+        if (f.header.model_id != t.header.model_id || f.header.n_embd != t.header.n_embd || f.header.n_vocab != t.header.n_vocab)
+            throw std::runtime_error("jasosa_tool: " + out + " was made for another model than " + trace_path);
+    }
+    std::vector<int32_t> picked;
+    for (const Step& st : t.steps) picked.push_back(st.picked);
+    const std::string original = answer_text(v, picked);
+    const Verdict own = judge(original);
+    if (own.error) throw std::runtime_error("jasosa_tool: the judge broke on the run's answer (exit " + std::to_string(own.status) + "): " + own.message);
+    std::printf("   %s: %zu steps; the answer %s: %s\n", trace_path.c_str(), t.steps.size(), own.pass ? "passes" : "fails",
+                one_line(original.empty() ? "(thinking not closed)" : original).c_str());
+    if (own.pass) {
+        std::printf("the answer already passes the judge: nothing to learn\n");
+        return 0;
+    }
+    if (!own.message.empty()) std::printf("   the judge says: %s\n", first_line(own.message, 200).c_str());
+
+    // 2. the earliest step whose forced second choice passes
+    const std::vector<FindCandidate> cands = find_candidates(
+        t, gap, think_end, (size_t) max_steps, (size_t) from, to < 0 ? (size_t) -1 : (size_t) to,
+        plain ? std::function<bool(int32_t)>() : [&v](int32_t id) { return plain_token(v.decode({id})); });
+    if (cands.empty()) {
+        std::printf("no step in the thinking has a gap of at most %.2f to its second choice: try a larger --gap\n", gap);
+        return 1;
+    }
+    size_t last = 0;
+    for (const FindCandidate& c : cands) last = std::max(last, c.step);
+    {
+        std::ofstream f(dir / "trials.txt");
+        for (size_t i = 0; i <= last; ++i) f << picked[i] << (i < last ? ',' : '\n');
+        for (const FindCandidate& c : cands) f << c.step << ' ' << c.alt << '\n';
+    }
+    std::printf("2. trying the second choice at %zu steps (one process)\n", cands.size());
+    std::fflush(stdout);
+    std::vector<std::string> trial_args{"--model", model, "--prompt", prompt, "--trials", (dir / "trials.txt").string(),
+                                        "--trial-max-new", std::to_string(trial_max_new)};
+    if (!early) trial_args.push_back("--trial-full");
+    const std::string trial_out = run_poly(bin, {}, trial_args, dir / "trials.err");
+    {
+        std::ofstream f(dir / "trials.out");
+        f << trial_out;
+    }
+    const std::map<size_t, TrialLine> trials = parse_trial_lines(trial_out);
+    std::vector<FindCandidate> by_step = cands;
+    std::sort(by_step.begin(), by_step.end(), [](const FindCandidate& x, const FindCandidate& y) { return x.step < y.step; });
+    const FindCandidate* hit = nullptr;
+    std::string fixed_answer;
+    int broke = 0;
+    for (const FindCandidate& c : by_step) {
+        const auto it = trials.find(c.step);
+        if (it == trials.end()) {
+            std::printf("   step %zu: no TRIAL line (see %s)\n", c.step, (dir / "trials.err").string().c_str());
+            continue;
+        }
+        const std::string ans = answer_text(v, it->second.ids);
+        const Verdict jv = judge(ans);
+        if (jv.error) ++broke;
+        std::printf("   step %zu  %s -> %s  gap %.2f  %s  %s\n", c.step, v.show(c.picked).c_str(), v.show(c.alt).c_str(), c.gap,
+                    jv.pass ? "passes" : jv.error ? "judge broke" : "fails", one_line(ans.empty() ? "(thinking not closed)" : ans, 50).c_str());
+        if (jv.pass) {
+            hit = &c;
+            fixed_answer = ans;
+            break;
+        }
+    }
+    if (broke) throw std::runtime_error("jasosa_tool: the judge broke on " + std::to_string(broke) + " trial(s); fix the judge first");
+    if (!hit) {
+        std::printf("no forced second choice gave a passing answer (%zu tried).  The mistake may not be one token away: try a\n"
+                    "larger --gap or --max-steps, or mark a step yourself (jasosa_tool mark --note)\n", cands.size());
+        return 1;
+    }
+    const size_t step = hit->step;
+    std::printf("   the earliest fix is at step %zu: %s instead of %s\n", step, v.show(hit->alt).c_str(), v.show(hit->picked).c_str());
+
+    // 3. the note
+    if (!has_note) {
+        NotePromptParts parts;
+        parts.task = prompt;
+        parts.thinking = v.decode(std::vector<int32_t>(picked.begin(), picked.begin() + (long) step));
+        parts.wrote = v.decode(hit->picked);
+        parts.better = v.decode(hit->alt);
+        parts.failed_answer = original;
+        parts.judge_message = judge.has_command() ? own.message : "";
+        parts.fixed_answer = fixed_answer;
+        const std::string np = note_prompt(parts);
+        {
+            std::ofstream f(dir / "note_prompt.txt");
+            f << np;
+        }
+        std::printf("3. asking the model for its note (thinking off)\n");
+        std::fflush(stdout);
+        const std::string reply_out = run_poly(bin, {}, {"--model", model, "--prompt", np, "--no-think", "--max-new", std::to_string(note_max_new)},
+                                               dir / "note.err");
+        const std::optional<std::string> reply = printed_text(reply_out);
+        {
+            std::ofstream f(dir / "note_reply.txt");
+            f << (reply ? *reply : reply_out);
+        }
+        if (!reply) throw std::runtime_error("jasosa_tool: strata-poly printed no answer text for the note; see " + (dir / "note.err").string());
+        note = clean_note(*reply);
+    } else {
+        std::printf("3. your note is used\n");
+    }
+    std::printf("   note: %s\n", note.c_str());
+
+    // 4. the record
+    MarkOptions mo;
+    mo.threshold = threshold;
+    mo.alt = hit->alt;
+    Record r = mark(t.steps[step], mo);
+    r.action = action == "both" ? kActBoth : kActNote;
+    r.note = note;
+    const Fingerprints one{t.header, {r}};
+    const std::vector<NoteText> nt = note_texts(one, notes_cfg, v);   // throws when it would write a special token
+    std::printf("4. record at step %zu: action %s, threshold %.3f, %zu keys; the note is %zu tokens with its frame\n", step,
+                action.c_str(), r.threshold, r.keys.size(), nt.at(0).ids.size());
+    if (fs::exists(out)) {   // a record of --out that already fires here would write its own note at the same moment
+        const Fingerprints have = load(out);
+        for (size_t i = 0; i < have.records.size(); ++i) {
+            const float sc = path_score(have.records[i], t.steps[step].keys);
+            if (!std::isnan(sc) && sc >= have.records[i].threshold)
+                throw std::runtime_error("jasosa_tool: record " + std::to_string(i) + " of " + out + " already fires at step " +
+                                         std::to_string(step) + " (score " + std::to_string(sc).substr(0, 6) +
+                                         "); a second record there would only repeat it.  Give another --out to compare them");
+        }
+    }
+
+    // 5. validate
+    if (validate) {
+        const fs::path cand = dir / "candidate.jssa", vtrace = dir / "validate.jstr", vlog = dir / "validate.jsonl";
+        save(cand.string(), one);
+        auto env = loop_env;
+        env.push_back({"STRATA_JASOSA_RUN", cand.string()});
+        env.push_back({"STRATA_JASOSA_TRACE", vtrace.string()});
+        env.push_back({"STRATA_JASOSA_LOG", vlog.string()});
+        std::printf("5. running the prompt again with only this record\n");
+        std::fflush(stdout);
+        const std::string vout = run_poly(bin, env, run_args, dir / "validate.err");
+        const Trace vt = load_trace(vtrace.string());
+        size_t same = 0;
+        while (same < vt.steps.size() && same < picked.size() && vt.steps[same].picked == picked[same]) ++same;
+        int notes_in = 0;
+        {
+            std::ifstream f(vlog);
+            for (std::string line; std::getline(f, line);)
+                if (line.find("\"note_starts\":") != std::string::npos) ++notes_in;
+        }
+        std::vector<int32_t> vids;
+        for (const Step& st : vt.steps) vids.push_back(st.picked);
+        const std::string vans = answer_text(v, vids);
+        const Verdict vv = judge(vans);
+        std::printf("   the rerun follows the first run for %zu steps; %d note(s) went in; the answer %s: %s\n", same, notes_in,
+                    vv.pass ? "passes" : vv.error ? "broke the judge" : "fails", one_line(vans.empty() ? "(thinking not closed)" : vans).c_str());
+        if (same < step)
+            std::printf("   warning: the rerun left the first run before step %zu, so the record could not see the same path; "
+                        "fix STRATA_GPU_EXPERTS so runs repeat\n", step);
+        if (!vv.pass) {
+            if (!vv.message.empty() && judge.has_command()) std::printf("   the judge says: %s\n", first_line(vv.message, 200).c_str());
+            std::printf("the record is not added to %s (it is in %s).  Try --action both, your own --note, or --no-validate\n",
+                        out.c_str(), cand.string().c_str());
+            (void) vout;
+            return 1;
+        }
+    } else {
+        std::printf("5. not validated (--no-validate)\n");
+    }
+
+    // 6. add it, and say how close it comes to other paths
+    Fingerprints f;
+    if (fs::exists(out)) f = load(out);
+    else f.header = t.header;
+    f.records.push_back(r);
+    save(out, f);
+    std::printf("6. record %zu added to %s%s\n", f.records.size() - 1, out.c_str(), validate ? "" : " (not validated)");
+    for (const std::string& c : checks) {
+        const Trace ct = load_trace(c);
+        float best = -2.f;
+        size_t best_step = 0, over = 0;
+        for (size_t n = 0; n < ct.steps.size(); ++n) {
+            const float sc = path_score(r, ct.steps[n].keys);
+            if (std::isnan(sc)) continue;
+            if (sc > best) { best = sc; best_step = n; }
+            if (sc >= r.threshold) ++over;
+        }
+        std::printf("   --check %s: best %.4f at step %zu; %zu steps at or above %.2f%s\n", c.c_str(), best, best_step, over,
+                    r.threshold, over ? " (it would fire there)" : "");
+    }
+    std::printf("learn does not touch regress/both.jssa: run the regression set with this file before sharing the record\n");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -521,6 +829,7 @@ int main(int argc, char** argv) {
         if (a[0] == "calibrate") return calibrate_cmd(a);
         if (a[0] == "score") return score_cmd(a);
         if (a[0] == "find") return find_cmd(a);
+        if (a[0] == "learn") return learn_cmd(a);
         if (a[0] == "diff") return diff_cmd(a);
         if (a[0] == "info" && a.size() == 2) return info(a[1]);
         usage_error("unknown command or wrong arguments");
