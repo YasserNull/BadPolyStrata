@@ -143,22 +143,31 @@ for that. It is not built yet; it comes after the basic notes are measured on th
 
 ## 5. Judges for `find` and `learn`
 
-`find --expect REGEX` checks the answer's text. A judge generalizes it:
+`find --expect REGEX` checks the answer's text. A judge (`judge.hpp`) generalizes it:
 
-- `--expect REGEX`: as now.
+- `--expect REGEX`: as before.
 - `--judge CMD`: a shell command. It gets the answer (the text after `</think>`) on stdin and in the file named by
-  `JASOSA_ANSWER`, and passes when it exits with 0. Its stdout and stderr are kept (the first 2000 bytes) as the
-  judge's message, for example a compiler error.
+  `JASOSA_ANSWER`. Exit 0 passes. Exit 1 fails, and what it printed (stdout and stderr, the first 4000 bytes) is kept
+  as the judge's message, for example a compiler error. Any other exit status (127 for a missing program, a crash, a
+  timeout of your own) is a broken judge: `find` reports it and counts the trial as not fixed, `learn` stops.
 - Both given: both must pass.
+- An empty answer (the thinking never closed) fails without running the command.
 
-`judges/code.py` is a ready judge for code tasks: it takes the first fenced code block of the answer, writes it to a
-temporary folder, and runs a build or test command given on its command line with `{file}` replaced by the file's path,
-for example
+Code answers are long, so give `find` `--full-answer` with a code judge; otherwise the answer is cut after its first
+paragraph.
 
-    --judge "python3 -I engine/src/jasosa/judges/code.py --ext cpp -- g++ -std=c++20 -o {dir}/a {file} && {dir}/a"
+`judges/code.py` is a ready judge for code tasks. It takes the first fenced code block of the answer (the one tagged
+for the language, else the first untagged one), writes it to a temporary folder, builds and runs it with a timeout,
+and with `--expect-output TEXT` compares what it prints:
+
+    --judge "python3 -I engine/src/jasosa/judges/code.py --lang cpp --expect-output 55"
+    --judge "python3 -I engine/src/jasosa/judges/code.py --ext rs -- rustc -o {dir}/a {file} && {dir}/a"
+
+Its options go before `--`; after it comes any build or test command, with `{file}` and `{dir}` filled in.
 
 A judge runs commands on the user's machine: it is given by the person who runs the tool, never taken from a model's
-answer.
+answer. `code.py` runs code the model wrote, with only a timeout around it, so use it on tasks whose code cannot harm
+the machine, or in a container.
 
 ## 6. `jasosa_tool learn`
 
