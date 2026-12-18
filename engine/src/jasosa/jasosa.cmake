@@ -14,6 +14,7 @@ set(POLY_JASOSA_SOURCES
   src/jasosa/answer.cpp
   src/jasosa/find.cpp
   src/jasosa/judge.cpp
+  src/jasosa/learn.cpp
   src/jasosa/trials.cpp
   src/jasosa/steplog.cpp
   src/jasosa/text.cpp)

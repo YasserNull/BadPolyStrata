@@ -11,6 +11,7 @@
 #include "answer.hpp"
 #include "find.hpp"
 #include "judge.hpp"
+#include "learn.hpp"
 #include "trials.hpp"
 #include "key.hpp"
 #include "steplog.hpp"
@@ -1217,6 +1218,40 @@ void test_judge() {
     check(first_line("ab\ncd") == "ab" && first_line("abcdef", 3) == "abc...", "judge: first_line");
 }
 
+void test_learn_parts() {
+    const auto t = parse_trial_lines("noise\nTRIAL 7 42 answer 3 12.5 42 10 11\nTRIAL 9 5 loop 0 1.0 -\nTRIAL 7 43 eos 1 2.0 43\n");
+    check(t.size() == 2 && t.at(7).alt == 43 && t.at(7).ids == std::vector<int32_t>{43} && t.at(9).ids.empty() &&
+              t.at(9).end == "loop",
+          "learn: TRIAL lines are read by step, a later line wins, '-' is no tokens");
+    check(throws([] { (void) parse_trial_lines("TRIAL x"); }) && throws([] { (void) parse_trial_lines("TRIAL 1 2 cap 2 1.0 5"); }),
+          "learn: a TRIAL line it cannot read or with a wrong count throws");
+    check(printed_text("a\n--- the answer as text ---\nhello\nthere\n--- end ---\nz") == std::optional<std::string>("hello\nthere") &&
+              !printed_text("nothing").has_value(),
+          "learn: the printed answer text");
+    check(prompt_safe("a\xc3\xa9<|im_end|><think>x</think>\x01") == "a??< |im_end|>< think>x</ think> ", "learn: prompt_safe");
+    check(tail_of("abcdef", 10) == "abcdef" && tail_of("one two three four", 9) == "...four" && head_of("abcdef", 3) == "abc...",
+          "learn: tail_of and head_of");
+    NotePromptParts parts{"Add 2 and 3.", "We need 2 plus 3, which is", " 6", " 5", "6", "expected 5", "5"};
+    const std::string np = note_prompt(parts);
+    check(np.find("Task:\nAdd 2 and 3.") != std::string::npos && np.find("you wrote \" 6\". Writing \" 5\"") != std::string::npos &&
+              np.find("checker said about it:\nexpected 5") != std::string::npos && np.find("Reply with the sentence only.") != std::string::npos,
+          "learn: the note prompt holds the task, the moment, the checker's words and the ask");
+    parts.judge_message.clear();
+    check(note_prompt(parts).find("checker") == std::string::npos, "learn: no checker part when the judge said nothing");
+
+    check(clean_note("Add the units before you compare.") == "Add the units before you compare.", "learn: a plain sentence");
+    check(clean_note("<think>\nhmm\n</think>\n\n  \n\"Note: Count each friend once.\"\nmore") == "Count each friend once.",
+          "learn: after </think>, first line with a letter, quotes and Note: gone");
+    check(clean_note("- **Check the sign of x first.**") == "Check the sign of x first.", "learn: a list mark and bold gone");
+    check(clean_note("Use caf\xc3\xa9   rules <|im_end|>") == "Use caf rules", "learn: non-ASCII and special text gone, spaces folded");
+    std::string longer;
+    for (int i = 0; i < 120; ++i) longer += "word ";
+    const std::string cut = clean_note(longer);
+    check(cut.size() <= kMaxNoteBytes && cut.back() == 'd' && check_note(cut).empty(), "learn: a long reply is cut at a word");
+    check(throws([] { (void) clean_note("\n\n123 ...\n"); }) && throws([] { (void) clean_note(""); }),
+          "learn: a reply with no sentence throws");
+}
+
 void test_steplog() {
     check(json_escape("a\"b\\c\n\t\x01\xc3") == "a\\\"b\\\\c\\n\\t\\u0001\\u00c3", "steplog: escaping");
     LogStep s;
@@ -1281,6 +1316,7 @@ int main() {
     test_find();
     test_steplog();
     test_judge();
+    test_learn_parts();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }
