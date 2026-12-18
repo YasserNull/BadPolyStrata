@@ -3,6 +3,7 @@
 // Tokens are ids; with --model M.gguf show and mark also print their text, from that file's vocabulary (text.hpp).
 #include "calibrate.hpp"
 #include "find.hpp"
+#include "judge.hpp"
 #include "steplog.hpp"
 #include "fingerprint.hpp"
 #include "notes.hpp"
@@ -40,7 +41,7 @@ const char* const kUsage =
     "      penalizing the token (--action both: it does both); TEXT is printable ASCII, at most 400 bytes\n"
     "  jasosa_tool calibrate FILE.jssa RECORD [--fire TRACE.jstr:STEP]... [--quiet TRACE.jstr:STEP]...\n"
     "      set the record's threshold between the paths it must fire on and those it must stay quiet on\n"
-    "  jasosa_tool find --trace T.jstr --model M.gguf --prompt TEXT --expect REGEX [--gap 2.0] [--max-steps 40]\n"
+    "  jasosa_tool find --trace T.jstr --model M.gguf --prompt TEXT (--expect REGEX | --judge CMD) [--gap 2.0] [--max-steps 40]\n"
     "                   [--run F.jssa] [--loop N:C] [--max-new 4096] [--from S] [--to S] [--full-answer] [--no-think] [--include-plain] [--dry-run] [--separate] [--trial-max-new 1500]\n"
     "                   [--bin strata-poly]\n"
     "      for each step of the thinking whose top-2 gap is small: resume from there with the second choice forced\n"
@@ -274,7 +275,7 @@ int calibrate_cmd(const std::vector<std::string>& a) {
 // find: for the steps of a trace that were close calls, resume from the step with the second choice forced and see
 // whether the answer comes out right.  It runs strata-poly (next to this tool, or --bin) once per step.
 int find_cmd(const std::vector<std::string>& a) {
-    std::string trace_path, model, prompt, expect, bin, run_file, loop;
+    std::string trace_path, model, prompt, expect, judge_cmd, bin, run_file, loop;
     float gap = 2.f;
     long long max_steps = 40, max_new = 4096, from = 0, to = -1;
     bool plain = false, dry_run = false, separate = false;
@@ -289,6 +290,7 @@ int find_cmd(const std::vector<std::string>& a) {
         else if (a[i] == "--model") model = val();
         else if (a[i] == "--prompt") prompt = val();
         else if (a[i] == "--expect") expect = val();
+        else if (a[i] == "--judge") judge_cmd = val();
         else if (a[i] == "--gap") gap = real(val(), "--gap");
         else if (a[i] == "--max-steps") max_steps = number(val(), "--max-steps");
         else if (a[i] == "--max-new") max_new = number(val(), "--max-new");
@@ -305,18 +307,33 @@ int find_cmd(const std::vector<std::string>& a) {
         else if (a[i] == "--trial-max-new") trial_max_new = number(val(), "--trial-max-new");
         else usage_error("unknown option " + a[i]);
     }
-    if (trace_path.empty() || model.empty() || prompt.empty() || expect.empty())
-        usage_error("find needs --trace, --model, --prompt and --expect");
+    if (trace_path.empty() || model.empty() || prompt.empty() || (expect.empty() && judge_cmd.empty()))
+        usage_error("find needs --trace, --model, --prompt and --expect or --judge");
     if (bin.empty()) bin = (std::filesystem::read_symlink("/proc/self/exe").parent_path() / "strata-poly").string();
-    const std::regex re(expect, std::regex::ECMAScript);
+    const Judge judge(expect, judge_cmd);
+    if (judge.has_command() && early)
+        std::printf("note: with --judge the answer is cut after its first paragraph unless --full-answer is given\n");
+    int judge_errors = 0;
+    // a row's verdict; a broken judge is said once per row and counted
+    const auto judged = [&](const std::string& ans) {
+        const Verdict jv = judge(ans);
+        if (jv.error) {
+            ++judge_errors;
+            std::printf("        the judge broke (exit %d): %s\n", jv.status, first_line(jv.message).c_str());
+        }
+        return jv;
+    };
     const Vocab v = Vocab::load(model);
     const int32_t think_end = v.encode("</think>").at(0);
     const Trace t = load_trace(trace_path);
     std::vector<int32_t> picked;
     for (const Step& s : t.steps) picked.push_back(s.picked);
     const std::string original = answer_of(v.decode(picked));
-    std::printf("trace %s: %zu steps; its own answer %s /%s/\n", trace_path.c_str(), t.steps.size(),
-                !original.empty() && std::regex_search(original, re) ? "matches" : "does not match", expect.c_str());
+    const Verdict own = judge(original);
+    if (own.error) throw std::runtime_error("jasosa_tool: the judge broke on the trace's own answer (exit " + std::to_string(own.status) + "): " + own.message);
+    std::printf("trace %s: %zu steps; its own answer %s %s\n", trace_path.c_str(), t.steps.size(),
+                own.pass ? "passes" : "fails", judge.describe().c_str());
+    if (!own.pass && judge.has_command()) std::printf("  the judge says: %s\n", first_line(own.message, 200).c_str());
     const std::vector<FindCandidate> cands = find_candidates(
         t, gap, think_end, (size_t) max_steps, (size_t) from, to < 0 ? (size_t) -1 : (size_t) to,
         plain ? std::function<bool(int32_t)>() : [&v](int32_t id) { return plain_token(v.decode({id})); });
@@ -394,7 +411,8 @@ int find_cmd(const std::vector<std::string>& a) {
                 while (row >> w) ids.push_back((int32_t) std::stol(w));
             }
             const std::string ans = answer_of(v.decode(ids));
-            const bool fixed = !ans.empty() && std::regex_search(ans, re);
+            const Verdict jv = judged(ans);
+            const bool fixed = jv.pass;
             fixed_n += fixed;
             std::string shown = ans.empty() ? "(thinking not closed)" : ans;
             for (char& ch : shown) if (ch == '\n') ch = ' ';
@@ -402,9 +420,11 @@ int find_cmd(const std::vector<std::string>& a) {
             std::printf("%6zu  %-16s %-16s %6.2f  %-5s  [%s, %zu tok, %.1f s] %s\n", c.step, v.show(c.picked).c_str(), v.show(c.alt).c_str(),
                         c.gap, fixed ? "yes" : "no", end_reason.c_str(), ntok, ms / 1000.0, shown.c_str());
             if (fixed) std::printf("        whole answer of step %zu: %s\n", c.step, ans.c_str());
+            else if (judge.has_command() && !jv.error && !ans.empty()) std::printf("        judge: %s\n", first_line(jv.message).c_str());
         }
         std::printf("%zu steps tried, %d fixed, %.0f s in all (one process; %.1f s a step)\n", cands.size(), fixed_n, total,
                     total / (double) cands.size());
+        if (judge_errors) std::printf("warning: the judge broke on %d of them; those count as not fixed\n", judge_errors);
         return 0;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -437,7 +457,8 @@ int find_cmd(const std::vector<std::string>& a) {
         std::string text = at == std::string::npos ? "" : out.substr(at + 27);
         if (const size_t e = text.rfind("\n--- end ---"); e != std::string::npos) text.resize(e);
         const std::string ans = answer_of(text);
-        const bool fixed = !ans.empty() && std::regex_search(ans, re);
+        const Verdict jv = judged(ans);
+        const bool fixed = jv.pass;
         fixed_n += fixed;
         std::string shown = at == std::string::npos ? "(strata-poly gave no answer text: see " + (tmp / "err").string() + ")"
                             : ans.empty()           ? "(thinking not closed)" : ans;
@@ -445,11 +466,13 @@ int find_cmd(const std::vector<std::string>& a) {
         if (shown.size() > 70) shown = shown.substr(0, 70) + "...";
         std::printf("%6zu  %-16s %-16s %6.2f  %-5s  %s\n", c.step, v.show(c.picked).c_str(), v.show(c.alt).c_str(), c.gap,
                     fixed ? "yes" : "no", shown.c_str());
+        if (!fixed && judge.has_command() && !jv.error && !ans.empty()) std::printf("        judge: %s\n", first_line(jv.message).c_str());
         std::fflush(stdout);
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%zu steps tried, %d fixed, %.0f s in all (%.1f s a step)\n", cands.size(), fixed_n, secs,
                 cands.empty() ? 0.0 : secs / (double) cands.size());
+    if (judge_errors) std::printf("warning: the judge broke on %d of them; those count as not fixed\n", judge_errors);
     std::filesystem::remove_all(tmp);
     return 0;
 }
