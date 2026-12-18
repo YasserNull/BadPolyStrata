@@ -2,7 +2,8 @@
 // that feeds the spy (runtime mode) and the trace recorder (training mode) together.  With neither set there is no
 // Hook at all, and the engine does what it did without one.
 //
-//   STRATA_JASOSA_RUN=FILE.jssa       runtime mode: load the fingerprints, fire the penalty neurons
+//   STRATA_JASOSA_RUN=FILE.jssa       runtime mode: load the fingerprints, fire the penalty neurons; several files of one
+//                                     model are a path list (a.jssa:b.jssa, ';' on Windows), their records one set
 //   STRATA_JASOSA_TRACE=FILE.jstr     training mode: record every token's path, written by finish()
 //   STRATA_JASOSA_LAYERS=20,30,out    the layers the trace keeps (default: out, the output row)
 //   STRATA_JASOSA_LOG=FILE.jsonl      one JSON line per step: token, top 8 logits, scores of the records, fires, guard (steplog.hpp)
@@ -28,13 +29,13 @@
 namespace strata::poly::jasosa {
 
 struct HookSettings {
-    std::string run_file;
+    std::vector<std::string> run_files;   ///< one set of records, file after file (load_many)
     std::string trace_file;
     std::vector<int> trace_layers{kOutputLayer};
     std::optional<LoopConfig> loop;
     std::string log_file;
     NoteConfig notes;   ///< used only when the run file has note records
-    bool on() const { return !run_file.empty() || !trace_file.empty() || loop.has_value() || !log_file.empty(); }
+    bool on() const { return !run_files.empty() || !trace_file.empty() || loop.has_value() || !log_file.empty(); }
 };
 
 /// The settings from the environment; `get` stands for std::getenv (tests pass their own).  Throws
@@ -100,11 +101,16 @@ public:
     const NoteInjector* notes() const { return notes_ ? &*notes_ : nullptr; }
 
     const Spy* spy() const { return spy_ ? &*spy_ : nullptr; }
+    /// Where the spy's record came from (its file and its number there).  Throws std::out_of_range without one.
+    const RecordFrom& source(size_t record) const { return from_.at(record); }
+    /// "a.jssa #0" for the record: how stderr and the step log name it.
+    std::string record_name(size_t record) const;
     const TraceRecorder* recorder() const { return rec_ ? &*rec_ : nullptr; }
 
 private:
     Hook() = default;
     std::optional<Spy> spy_;
+    std::vector<RecordFrom> from_;
     std::optional<TraceRecorder> rec_;
     std::optional<LoopConfig> loop_cfg_;
     std::optional<LoopGuard> loop_;

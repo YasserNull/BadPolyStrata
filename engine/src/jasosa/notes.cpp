@@ -137,7 +137,7 @@ void NoteInjector::seed(const std::vector<int32_t>& ids, int64_t first_step) {
             used_.insert(rec);
             ++written_;
             events_.push_back({NoteEvent::Seeded, rec, step_, 0.f, ""});
-            say("note: record " + std::to_string(rec) + "'s note is already in the resumed ids");
+            say("note: " + rname(rec) + "'s note is already in the resumed ids");
         }
     }
     // Ends inside a note: past its prefix, and only one note fits.
@@ -174,12 +174,12 @@ void NoteInjector::on_fires(const std::vector<Fire>& fires) {
         char b[64];
         std::snprintf(b, sizeof b, "%.4f", f.score);
         if (cfg_.wait == 0) {   // at once: the note takes this step's place, before the token the record fired on
-            say("note: record " + std::to_string(f.record) + " fired at step " + std::to_string(step_) + " (score " + b + ")");
+            say("note: " + rname(f.record) + " fired at step " + std::to_string(step_) + " (score " + b + ")");
             start(f.record, "at once");
             return;
         }
         pending_ = Pending{f.record, step_, 0};
-        say("note: record " + std::to_string(f.record) + " fired at step " + std::to_string(step_) + " (score " + b +
+        say("note: " + rname(f.record) + " fired at step " + std::to_string(step_) + " (score " + b +
             "); its note goes in at the next sentence end");
         return;
     }
@@ -192,7 +192,7 @@ void NoteInjector::start(size_t record, const char* why) {
     writing_record_ = record;
     queue_.assign(n.ids.begin(), n.ids.end());
     events_.push_back({NoteEvent::Started, record, step_, 0.f, why});
-    say("note: record " + std::to_string(record) + "'s note goes in at step " + std::to_string(step_) + " (" + why +
+    say("note: " + rname(record) + "'s note goes in at step " + std::to_string(step_) + " (" + why +
         ", " + std::to_string(n.ids.size()) + " tokens): " + clip(n.text));
 }
 
@@ -204,7 +204,7 @@ void NoteInjector::on_picked(int32_t token) {
         ++step_;
         if (queue_.empty()) {
             events_.push_back({NoteEvent::Written, writing_record_, step_ - 1, 0.f, ""});
-            say("note: record " + std::to_string(writing_record_) + "'s note is written (step " + std::to_string(step_ - 1) + ")");
+            say("note: " + rname(writing_record_) + "'s note is written (step " + std::to_string(step_ - 1) + ")");
         }
         return;
     }
@@ -214,7 +214,7 @@ void NoteInjector::on_picked(int32_t token) {
     if (!pending_) return;
     if (!open_) {
         events_.push_back({NoteEvent::Dropped, pending_->record, step_ - 1, 0.f, "the thinking closed first"});
-        say("note: record " + std::to_string(pending_->record) + "'s note is dropped: the thinking closed before a sentence end");
+        say("note: " + rname(pending_->record) + "'s note is dropped: the thinking closed before a sentence end");
         pending_.reset();
         return;
     }

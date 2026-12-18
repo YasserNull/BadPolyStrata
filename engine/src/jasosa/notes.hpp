@@ -96,8 +96,11 @@ public:
     int64_t step() const { return step_; }
     const std::vector<NoteEvent>& events() const { return events_; }
     const NoteText* note_of(size_t record) const;
+    /// How stderr names a record ("a.jssa #0"): with several files a record's number alone does not say which one.
+    void name_records(std::function<std::string(size_t)> f) { name_ = std::move(f); }
 
 private:
+    std::string rname(size_t r) const { return "record " + std::to_string(r) + (name_ ? " (" + name_(r) + ")" : std::string()); }
     struct Pending {
         size_t record = 0;
         int64_t fired = 0;
@@ -110,6 +113,7 @@ private:
     NoteTokens tok_;
     std::map<size_t, NoteText> notes_;
     Log log_;
+    std::function<std::string(size_t)> name_;
     bool open_ = false;
     int written_ = 0;
     int64_t step_ = 0;

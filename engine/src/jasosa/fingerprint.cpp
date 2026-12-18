@@ -168,4 +168,40 @@ Fingerprints load_for(const std::string& path, const Header& model) {
     return f;
 }
 
+Fingerprints load_many(const std::vector<std::string>& paths, const Header& model, std::vector<RecordFrom>* from) {
+    if (paths.empty()) throw std::runtime_error("jasosa: no fingerprint file given");
+    Fingerprints all;
+    all.header = model;
+    if (from) from->clear();
+    for (size_t i = 0; i < paths.size(); ++i) {
+        for (size_t j = 0; j < i; ++j)
+            if (paths[j] == paths[i]) throw std::runtime_error("jasosa: " + paths[i] + " is named twice");
+        Fingerprints f = load_for(paths[i], model);
+        if (i == 0) all.header = f.header;
+        for (size_t k = 0; k < f.records.size(); ++k) {
+            all.records.push_back(std::move(f.records[k]));
+            if (from) from->push_back({paths[i], k});
+        }
+    }
+    return all;
+}
+
+std::vector<std::string> split_path_list(const std::string& s) {
+#ifdef _WIN32
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    std::vector<std::string> out;
+    size_t at = 0;
+    while (at <= s.size()) {
+        const size_t end = s.find(sep, at);
+        const std::string part = s.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        if (!part.empty()) out.push_back(part);
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    return out;
+}
+
 }  // namespace strata::poly::jasosa

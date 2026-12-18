@@ -60,7 +60,8 @@ std::string step_line(const LogStep& s, const std::function<std::string(int32_t)
     o += ",\"fires\":[";
     for (size_t i = 0; i < s.fires.size(); ++i)
         o += (i ? "," : "") + std::string("{\"record\":") + std::to_string(s.fires[i].record) + ",\"score\":" + num(s.fires[i].score) +
-             ",\"gate\":" + num(s.fires[i].gate) + "}";
+             ",\"gate\":" + num(s.fires[i].gate) +
+             (s.fires[i].from.empty() ? std::string() : ",\"from\":\"" + json_escape(s.fires[i].from) + "\"") + "}";
     o += "]";
     if (s.guard.present)
         o += std::string(",\"guard\":{\"armed\":") + (s.guard.armed ? "true" : "false") + ",\"off\":" + (s.guard.off ? "true" : "false") +

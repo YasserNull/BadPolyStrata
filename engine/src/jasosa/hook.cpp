@@ -34,7 +34,7 @@ std::vector<int> parse_layers(const std::string& s) {
 
 HookSettings settings_from_env(const std::function<const char*(const char*)>& get) {
     HookSettings s;
-    if (const char* v = get("STRATA_JASOSA_RUN")) s.run_file = v;
+    if (const char* v = get("STRATA_JASOSA_RUN")) s.run_files = split_path_list(v);
     if (const char* v = get("STRATA_JASOSA_TRACE")) s.trace_file = v;
     if (const char* v = get("STRATA_JASOSA_LAYERS"); v && *v) s.trace_layers = parse_layers(v);
     s.loop = parse_loop(get("STRATA_JASOSA_LOOP"));
@@ -53,7 +53,7 @@ std::unique_ptr<Hook> Hook::make(const HookSettings& s, const Header& model, Spy
         if (!h->log_) throw std::runtime_error("jasosa: cannot write " + s.log_file);
         cfg.keep_scores = true;
     }
-    if (!s.run_file.empty()) h->spy_.emplace(load_for(s.run_file, model), cfg);
+    if (!s.run_files.empty()) h->spy_.emplace(load_many(s.run_files, model, &h->from_), cfg);
     if (!s.trace_file.empty()) {
         TraceConfig tc;
         tc.layers = s.trace_layers;
@@ -105,7 +105,7 @@ void Hook::on_logits(int64_t pos, float* logits, int n_vocab) {
                 if (notes_->events()[i].kind == NoteEvent::Started) pending_.note_starts = (int64_t) notes_->events()[i].record;
         if (spy_ && !writing) {
             pending_.scores = spy_->last_scores();
-            for (const Fire& f : spy_->last_fires()) pending_.fires.push_back({f.record, f.score, f.gate});
+            for (const Fire& f : spy_->last_fires()) pending_.fires.push_back({f.record, f.score, f.gate, record_name(f.record)});
         }
     }
 }
@@ -156,6 +156,14 @@ void Hook::attach_notes(NoteTokens t, std::vector<NoteText> notes, NoteInjector:
     if (!wants_notes()) throw std::logic_error("jasosa: attach_notes without note records");
     if (!log) log = [](const std::string& s) { std::fprintf(stderr, "strata-poly: jasosa: %s\n", s.c_str()); };
     notes_.emplace(notes_cfg_, std::move(t), std::move(notes), std::move(log));
+    if (!from_.empty()) notes_->name_records([this](size_t r) { return record_name(r); });
+}
+
+std::string Hook::record_name(size_t record) const {
+    if (record >= from_.size()) return "#" + std::to_string(record);
+    const std::string& f = from_[record].file;
+    const size_t slash = f.find_last_of("/\\");
+    return (slash == std::string::npos ? f : f.substr(slash + 1)) + " #" + std::to_string(from_[record].index);
 }
 
 void Hook::require(const EngineGives& g) const {
