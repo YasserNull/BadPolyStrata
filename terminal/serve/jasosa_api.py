@@ -415,3 +415,116 @@ def remove_lesson(svc, lid: str) -> dict:
     p.unlink()
     p.with_suffix(".json").unlink(missing_ok=True)
     return {"removed": lid}
+
+
+# ---------------------------------------------------------------------------------------------- POST /v1/jasosa/check
+#
+#   {"candidate": "c41a...", "prompts": [{"id": "L2", "prompt": "..."}], "regress": true, "max_tokens": 1500,
+#    "reasoning_effort": ...}
+#     -> an event stream: {"total": N}, then one event per question as it ends:
+#        {"id": "q5", "fired": false, "same": true}  (with "before"/"after", the answers, when they differ)
+#        and last {"result": {"same": 9, "changed": ["q1"], "fired": ["q1"], "total": 10}}, then [DONE]
+#
+# Does a candidate change answers it should leave alone?  Each question (the jasosa regression set, regress/
+# questions.tsv, and the client's own, e.g. the prompts of saved lessons) runs greedy with every saved lesson and the
+# candidate.  Where the candidate's record did not fire, the answer is the one the saved lessons alone give (a greedy
+# jasosa run repeats with a fixed STRATA_GPU_EXPERTS), so only those where it fired run again without it; those
+# answers are kept for the next check while the saved lessons stay the same.
+
+CHECK_MAX_TOKENS = 1500
+MAX_PROMPTS = 40
+
+
+def regress_questions() -> list[dict]:
+    env = os.environ.get("STRATA_JASOSA_REGRESS", "").strip()
+    path = Path(env) if env else Path(__file__).resolve().parents[2] / "engine/src/jasosa/regress/questions.tsv"
+    rows = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        if line.startswith("#") or not line.strip():
+            continue
+        f = line.split("\t")
+        if len(f) >= 7:
+            rows.append({"id": f[0], "prompt": f[6]})
+    return rows
+
+
+def _answer(svc, prompt: str, effort, max_tokens: int, spec: dict, cancel, to_messages) -> tuple[str, dict]:
+    req = {"messages": [{"role": "user", "content": prompt}], "strata_jasosa": spec}
+    if effort is not None:
+        req["reasoning_effort"] = effort
+    job = parse_request(svc, req)
+    messages, tools, kw = to_messages(req)
+    ids, thinking, max_new = svc.prepare(messages, tools, kw, max_tokens, req=req, cancel=cancel)
+    parts = []
+    sampling = {"temperature": 0}
+    if job and job["line"]:
+        sampling["_jasosa"] = job
+    for kind, x in svc.run(ids, thinking, None, max_new, sampling, cancel):
+        if kind == "event" and getattr(x, "kind", None) in ("reasoning", "content"):
+            parts.append(x.text or "")
+    return "".join(parts), (result(job) if job else {"notes": []})
+
+
+def check(svc, body: dict, cancel, to_messages):
+    """POST /v1/jasosa/check (see above): yields the events."""
+    import hashlib
+    mid = need_model(svc)
+    cid = check_id(body.get("candidate"), "candidate")
+    if not (candidates_dir(svc, mid) / (cid + ".jssa")).is_file():
+        raise ValueError(f"no candidate {cid!r} for the loaded model")
+    prompts = body.get("prompts", [])
+    if not isinstance(prompts, list) or len(prompts) > MAX_PROMPTS or any(
+            not isinstance(p, dict) or not isinstance(p.get("prompt"), str) or not p["prompt"].strip()
+            or len(p["prompt"]) > 8000 for p in prompts):
+        raise ValueError(f'prompts: at most {MAX_PROMPTS} of {{"id": "...", "prompt": "..."}} (8000 characters each)')
+    qs = [{"id": check_id(p.get("id"), "a prompt id"), "prompt": p["prompt"]} for p in prompts]
+    if body.get("regress", True) is not False:
+        qs = regress_questions() + qs
+    if not qs:
+        raise ValueError("no question to check (the regression set was not found and no prompts were given)")
+    max_tokens = body.get("max_tokens", CHECK_MAX_TOKENS)
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 16 <= max_tokens <= 8192:
+        raise ValueError("max_tokens: 16 .. 8192")
+    effort = body.get("reasoning_effort")
+    saved = saved_lessons(svc, mid)
+    stamp = [(lid, (lessons_dir(svc, mid) / (lid + ".jssa")).stat().st_mtime_ns) for lid in saved]
+    cache = svc.__dict__.setdefault("_jasosa_base", {})
+    yield {"total": len(qs)}
+    same, changed, fired = 0, [], []
+    for q in qs:
+        if cancel is not None and cancel.is_set():
+            return
+        key = hashlib.sha256(json_key(mid, stamp, q["prompt"], max_tokens, effort).encode()).hexdigest()
+        after, r = _answer(svc, q["prompt"], effort, max_tokens, {"lessons": saved, "candidate": cid}, cancel,
+                           to_messages)
+        hit = any("candidate" in n for n in r.get("notes", []))
+        acted = bool((r.get("spy") or {}).get("acted"))      # a record acted (a penalty shows no note)
+        ev = {"id": q["id"], "fired": hit}
+        if hit:
+            fired.append(q["id"])
+        if not hit and not acted:
+            cache[key] = after                                # nothing acted: what the saved lessons alone give
+            ev["same"] = True
+        else:
+            before = cache.get(key)
+            if before is None:
+                before, _ = _answer(svc, q["prompt"], effort, max_tokens, {"lessons": saved}, cancel, to_messages)
+                cache[key] = before
+            ev["same"] = before == after
+            if not ev["same"]:
+                ev["before"], ev["after"] = before[-2000:], after[-2000:]
+        if ev["same"]:
+            same += 1
+        else:
+            changed.append(q["id"])
+        yield ev
+    yield {"result": {"same": same, "changed": changed, "fired": fired, "total": len(qs)}}
+
+
+def json_key(*parts) -> str:
+    import json
+    return json.dumps(parts, sort_keys=True)
