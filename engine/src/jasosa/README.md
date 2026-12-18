@@ -75,7 +75,14 @@ Size: one key of 2048 values is about 2 KB in int8. 100,000 records with one key
 | `spy.hpp`, `spy.cpp` | Runtime mode: `Spy`, the index, and the penalty neurons. |
 | `calibrate.hpp`, `calibrate.cpp` | Sets a record's threshold from paths that must and must not fire. |
 | `hook.hpp`, `hook.cpp` | What the engine holds: settings from the environment, one `Tap` for both modes. |
-| `tool.cpp` | `jasosa_tool`: show a trace, mark a step, calibrate, list a file. |
+| `loop.hpp`, `loop.cpp` | The loop guard. |
+| `notes.hpp`, `notes.cpp` | Notes: the injector that writes a record's note into the thinking. |
+| `judge.hpp`, `judge.cpp` | The judge: `--expect REGEX` and `--judge CMD`. |
+| `learn.hpp`, `learn.cpp` | The pure parts of `jasosa_tool learn` (trial lines, the note prompt, cleaning the note). |
+| `judges/code.py` | A judge for code answers: runs the answer's code block (python, c, cpp or any command). |
+| `tool.cpp` | `jasosa_tool`: show, mark (`--note`), calibrate, info, find (`--judge`), score, diff, learn. |
+| `toy_poly.cpp` | Test builds only: a CPU stand-in for strata-poly that drives the real Hook, for `ctest -R jasosa_learn_toy`. |
+| `NOTES.md` | The design of notes and `learn`. |
 | `jasosa_test.cpp` | Tests. No GPU and no model needed. |
 
 ## Turning it on
@@ -86,6 +93,11 @@ Nothing changes unless one of these is set:
 STRATA_JASOSA_RUN=FILE.jssa       runtime mode: load the fingerprints and fire the penalty neurons
 STRATA_JASOSA_TRACE=FILE.jstr     training mode: record every token's path, written when the answer ends
 STRATA_JASOSA_LAYERS=20,30,out    the layers the trace keeps (default: out, the output row)
+STRATA_JASOSA_LOOP=24:4           the loop guard (below)
+STRATA_JASOSA_LOG=FILE.jsonl      one line per token: the pick, the spy's acts, forced note tokens
+STRATA_JASOSA_NOTES=3:64          notes: at most 3 an answer, written at the next sentence end (or after 64 tokens);
+                                  3:0 writes the note at once; 0 turns notes off (default 3:64 when a note record loads)
+STRATA_JASOSA_NOTE_PREFIX / _SUFFIX   the frame around a note (default "\nNote to self (from an earlier mistake): " and "\n")
 ```
 
 Both can be set together, to check with the spy on whether a new record fixes the answer.
@@ -98,17 +110,38 @@ The regression set in `regress/` runs ten questions with and without `both.jssa`
 
 `STRATA_JASOSA_LOOP=24:4` (span of N tokens : copies) arms the guard when the last 24 tokens of the thinking equal 3 earlier non-overlapping copies. Armed, it raises `</think>` to 1.0 above the top token at a sentence end where `</think>` is among the 8 likeliest tokens, keeps `<|im_end|>` below `</think>` so the turn cannot end inside the thinking, and only as a fallback (no such sentence end within 2 loop periods) lowers the token that continued the earlier copy, at most 3 times. Each trigger and act is printed to stderr. On the mini model at `STRATA_GPU_EXPERTS=1600`, q4 and the Omar 4 brothers / 3 sisters question, which loop to 4096 tokens without it, finish through `</think>` at 1318 and 1132 tokens with answers 2 and 3. It does not help a loop that starts from wrong reasoning (Tom, Sara at 1500).
 
-## The `.jssa` file (version 1)
+## Notes: self-learning without training (off by default)
+
+A record can carry a short note instead of, or beside, its penalty (action `note` or `both`). When it fires while the
+thinking is open, the engine writes the note into the thinking as forced tokens through the normal decode path, so
+the model reads it like its own text: "careful, there is something here". Each record writes at most once an answer;
+the spy and the loop guard pause while a note is written. Weights never change. Nothing happens unless a loaded
+record has a note.
+
+- `jasosa_tool mark TRACE STEP --out F.jssa --note "TEXT" [--action note|both]`: a person's own note.
+- `jasosa_tool find ... --judge CMD`: find's trials judged by a command (exit 0 pass, 1 fail with a message,
+  anything else a broken judge), for example `python3 engine/src/jasosa/judges/code.py --lang python`.
+- `jasosa_tool learn --model M --prompt TEXT (--expect RE | --judge CMD) --out F.jssa`: run, judge, find the earliest
+  step whose second choice passes, ask the model for its own one-line note, mark it, rerun with only that record,
+  and add it only if the answer now passes. Every run's files stay in `--work`.
+
+The design, the limits and what is left are in [NOTES.md](NOTES.md).
+
+## The `.jssa` file (versions 1 and 2)
 
 Little-endian. A header, the records, and a CRC-32 of everything before it.
 
 ```
-header:  "JSSA" | u16 version = 1 | u16 flags = 0 | u64 model_id | u32 n_embd | u32 n_vocab | u32 n_records
+header:  "JSSA" | u16 version (1 or 2) | u16 flags = 0 | u64 model_id | u32 n_embd | u32 n_vocab | u32 n_records
 record:  i32 bad_token | i32 alt_token (-1: none) | f32 threshold | f32 strength | u16 n_keys | u16 n_route
   key:   u16 layer (0xFFFF: the output row) | u16 0 | f32 scale | i8[n_embd]
   route: u16 layer | u16 0 | i32 expert
+  v2:    u8 action (1 penalty, 2 note, 3 both) | u8 0 | u16 note_bytes | char[note_bytes]   (after the routes)
 trailer: u32 crc32
 ```
+
+Version 2 adds the action and the note. A file whose records are all plain penalties is still written as version 1,
+byte for byte as before (`regress/both.jssa` does not change); version 1 files load as penalties.
 
 A file made for another model (another `model_id` or `n_embd`) is refused when it loads.
 
