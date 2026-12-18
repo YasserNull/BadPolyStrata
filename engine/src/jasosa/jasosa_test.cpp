@@ -10,6 +10,7 @@
 #include "hook.hpp"
 #include "answer.hpp"
 #include "find.hpp"
+#include "judge.hpp"
 #include "trials.hpp"
 #include "key.hpp"
 #include "steplog.hpp"
@@ -1192,6 +1193,30 @@ void test_find() {
     check(shell_quote("it's a \"test\" $x") == "'it'\\''s a \"test\" $x'", "find: shell quoting");
 }
 
+void test_judge() {
+    check(throws([] { Judge("", ""); }), "judge: nothing to judge with is refused");
+    check(throws([] { Judge("(", ""); }), "judge: a broken regular expression is refused");
+    const Judge re("\\b42\\b", "");
+    check(re("The answer is 42.").pass && !re("It is 421.").pass && !re("").pass, "judge: a regular expression");
+    check(re.describe() == "/\\b42\\b/", "judge: describe the regex");
+    check(!re("").pass && re("").message.find("did not close") != std::string::npos, "judge: no answer fails without running");
+    const Judge cmd("", "grep -q 42");
+    check(cmd("x 42 y").pass && !cmd("x 41 y").pass && !cmd("x 41 y").error, "judge: a command reads the answer on stdin");
+    const Judge says("", "echo \"wrong: $(cat)\"; exit 1");
+    const Verdict v = says("seven");
+    check(!v.pass && !v.error && v.status == 1 && v.message == "wrong: seven", "judge: what a failing command prints is the reason");
+    const Judge file("", "test \"$(cat \"$JASOSA_ANSWER\")\" = 'a b'");
+    check(file("a b").pass && !file("a c").pass, "judge: the answer is also in $JASOSA_ANSWER");
+    const Judge broken("", "exit 3");
+    check(broken("x").error && !broken("x").pass && broken("x").status == 3, "judge: another exit status is a broken judge");
+    const Judge missing("", "no_such_program_jasosa_x");
+    check(missing("x").error && missing("x").status == 127, "judge: a missing program is a broken judge, not a fail");
+    const Judge both("\\d", "grep -q 7");
+    check(both("7").pass && !both("8").pass && !both("seven").pass, "judge: both must pass");
+    check(both.describe() == "/\\d/ and `grep -q 7`", "judge: describe both");
+    check(first_line("ab\ncd") == "ab" && first_line("abcdef", 3) == "abc...", "judge: first_line");
+}
+
 void test_steplog() {
     check(json_escape("a\"b\\c\n\t\x01\xc3") == "a\\\"b\\\\c\\n\\t\\u0001\\u00c3", "steplog: escaping");
     LogStep s;
@@ -1255,6 +1280,7 @@ int main() {
     test_answer_stop();
     test_find();
     test_steplog();
+    test_judge();
     std::printf("jasosa_test: %d checks passed\n", checks);
     return 0;
 }
