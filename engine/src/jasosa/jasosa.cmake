@@ -28,4 +28,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_jasosa_test src/jasosa/jasosa_test.cpp)
   target_link_libraries(poly_jasosa_test PRIVATE poly_jasosa)
   add_test(NAME poly_jasosa_test COMMAND poly_jasosa_test)
+  add_executable(jasosa_toy_poly src/jasosa/toy_poly.cpp)   # a stand-in for strata-poly: learn and find end to end on a CPU
+  target_link_libraries(jasosa_toy_poly PRIVATE poly_jasosa)
+  add_test(NAME jasosa_learn_toy
+           COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/src/jasosa/tests/learn_toy.sh
+                   $<TARGET_FILE:jasosa_tool> $<TARGET_FILE:jasosa_toy_poly>
+                   ${CMAKE_CURRENT_BINARY_DIR}/jasosa_learn_toy)
 endif()
