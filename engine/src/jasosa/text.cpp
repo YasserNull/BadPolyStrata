@@ -117,7 +117,7 @@ size_t match_at(const std::string& s, size_t i) {
 
 }  // namespace
 
-Vocab Vocab::load(const std::string& path) {
+Vocab Vocab::load(const std::string& path, bool decode_only) {
     // the header: read more of the file until the cursor reaches the end of the metadata
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("jasosa: cannot open " + path);
@@ -168,7 +168,7 @@ Vocab Vocab::load(const std::string& path) {
         }
     }
     if (model != "gpt2") throw std::runtime_error("jasosa: " + path + ": vocabulary '" + model + "', not gpt2");
-    if (v.pre_ != "qwen35" && v.pre_ != "qwen2")
+    if (!decode_only && v.pre_ != "qwen35" && v.pre_ != "qwen2")
         throw std::runtime_error("jasosa: " + path + ": pre-tokenizer '" + v.pre_ + "' (qwen35 or qwen2 only)");
     if (v.tokens_.empty() || v.types_.size() != v.tokens_.size())
         throw std::runtime_error("jasosa: " + path + ": tokens and token types do not match");

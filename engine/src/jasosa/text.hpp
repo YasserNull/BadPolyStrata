@@ -23,8 +23,9 @@ namespace strata::poly::jasosa {
 class Vocab {
 public:
     /// The vocabulary of the GGUF at `path`.  Throws when the file has no "gpt2" vocabulary or a pre-tokenizer
-    /// other than "qwen35" or "qwen2".
-    static Vocab load(const std::string& path);
+    /// other than "qwen35" or "qwen2".  decode_only: any pre-tokenizer (decode() is right for every one; encode() then
+    /// may split text otherwise than the model's own tokenizer).
+    static Vocab load(const std::string& path, bool decode_only = false);
 
     /// The ids of `text`.  Throws on a byte of 0x80 or more outside a special token (ASCII only, see above).
     std::vector<int32_t> encode(const std::string& text) const;

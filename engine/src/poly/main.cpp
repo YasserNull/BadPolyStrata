@@ -6521,7 +6521,7 @@ int main(int argc, char** argv) {
             }
             if (ss.loop_cfg.on) {
                 try {   // the code and table exemptions read the tokens' text
-                    const auto v = strata::poly::jasosa::Vocab::load(o.model);
+                    const auto v = strata::poly::jasosa::Vocab::load(o.model, /*decode_only=*/true);
                     ss.loop_cls = strata::poly::loop_guard::classify(v.n_vocab(), [&](int32_t id) { return v.decode(id); });
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "strata-poly: loop guard: the vocabulary is not readable (%s): no code or table "
