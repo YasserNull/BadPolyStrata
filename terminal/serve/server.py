@@ -383,7 +383,7 @@ def _freeze_val(v):
     except TypeError:
         return (type(v), repr(v))
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
-from serve.repeat_guard import IDEA_NOTE, IdeaGuard, Released, RepeatGuard, rep_tail  # noqa: E402
+from serve.repeat_guard import IDEA_NOTE, IdeaGuard, Released, RepeatGuard, rep_tail, repeat_event  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import models as registry  # noqa: E402
@@ -9904,6 +9904,8 @@ class Service:
                 and getattr(self.engine, "hy4_engine", False) is not True):
             rep = RepeatGuard()
         ban_next, rewind_now = -1, False                # the token the next pass bans once; this pass went back
+        repeat_events: list[dict] = []                  # what the repeat guards did: the reply's strata_repeat
+        rewind_kind = ""                                # where the repeat was: "thinking", "answer" or "tool call"
         last_unread = 0
         was_post_call_lookahead = False
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
@@ -10391,6 +10393,8 @@ class Service:
                                 if rep is not None and rep.rewound:
                                     rewind_now = True   # a repeat: what is held is dropped, the pass ends here
                                     stop_gen = True
+                                    rewind_kind = ("thinking" if parser.state in ("reasoning", "rcall") else
+                                                   "answer" if parser.state == "content" else "tool call")
                                 if (not stop_gen and idea is not None and parser.state == "reasoning" and idea.due()
                                         and parser.clean and not parser.buf and not parser.pending
                                         and not detok.pending() and (rep is None or not rep.held)):
@@ -10462,6 +10466,10 @@ class Service:
                             # was already sent: the client sees the line after it)
                             note = self.tok.encode(IDEA_NOTE, parse_special=False)
                             dropped = len(seg) - idea_cut
+                            repeat_events.append(repeat_event(
+                                self.tok, "idea", "thinking", n, seg[idea_cut:],
+                                f"took the thinking back {dropped} tokens, to where that round began, and went on with "
+                                f"a line to try another way ({idea.cuts} of {idea.most})"))
                             prompt = list(prompt) + list(seg[:idea_cut]) + list(note)
                             if dropped > 0:
                                 del raw_ids[len(raw_ids) - dropped:]
@@ -10479,6 +10487,12 @@ class Service:
                             # never sent), with the token that began it banned for that one pick
                             prompt = list(prompt) + list(seg)
                             ban_next = rep.ban
+                            repeat_events.append(repeat_event(
+                                self.tok, "exact", rewind_kind, n, rep.last_unit,
+                                f"went back to where the repeat began ({rep.last_held} tokens not sent) and changed its "
+                                f"first token (rewind {rep.rewinds} of {rep.max_rewinds}"
+                                + ("; the rest of this reply passes as it comes)" if rep.off else ")"),
+                                period=rep.last_period, ban=ban_next))
                             with self.status_lock:
                                 st["repeat_rewinds"] = rep.rewinds
                             if trace is not None:
@@ -10837,6 +10851,8 @@ class Service:
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
+        if repeat_events:
+            done["repeat_guard"] = repeat_events
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
             if finish == "length":
@@ -11112,6 +11128,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 last["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796: only when a call was refused as undeclared
             if x.get("unread_tool_markup"):
                 last["strata_unread_tool_markup"] = x["unread_tool_markup"]
+            if x.get("repeat_guard"):
+                last["strata_repeat"] = x["repeat_guard"]     # what the repeat guards caught and did (repeat_guard.py)
             yield last
     if not answered_done and not cancel.is_set():
         # Every admitted request ends with a "done" event that carries its finish reason. A run that simply stopped (a 200 with one chunk and no

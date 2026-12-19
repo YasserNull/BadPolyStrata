@@ -114,6 +114,9 @@ class RepeatGuard:
     def _rewind(self) -> str:
         at = self.hold_at
         self.ban = self.ids[at]
+        # what was caught, for the client's report (strata_repeat): one copy of the repeated stretch, the tokens held
+        self.last_unit = self.ids[max(0, at - self.probe - self.period):at - self.probe]
+        self.last_period, self.last_held = self.period, len(self.held)
         self.ids = self.ids[:at]
         self._last = {}
         for i in range(self.probe, len(self.ids) + 1):
@@ -290,3 +293,28 @@ class IdeaGuard:
         keep = off + k
         self.toks, self.at = self.toks[:keep], self.at[:keep]
         return cut
+
+
+REPORT_CHARS = 600      # how much of the repeated text a report carries
+
+
+def repeat_event(tok, guard: str, kind: str, at: int, ids, action: str, **more) -> dict:
+    """One entry of a reply's strata_repeat: which guard ("exact": the same tokens again, "idea": the same passages
+    again in the thinking), where ("thinking", "answer", "tool call"), at which output token, the repeated text (one
+    copy, cut to REPORT_CHARS), what the guard did, and the period and banned token for an exact repeat."""
+    try:
+        text = tok.decode(list(ids))
+    except Exception:  # noqa: BLE001
+        text = ""
+    ev = {"guard": guard, "kind": kind, "at": int(at), "repeated": text[:REPORT_CHARS], "action": action}
+    if len(text) > REPORT_CHARS:
+        ev["repeated_chars"] = len(text)
+    if "period" in more:
+        ev["period"] = int(more["period"])
+    if "ban" in more:
+        ev["banned"] = int(more["ban"])
+        try:
+            ev["banned_text"] = tok.decode([int(more["ban"])])
+        except Exception:  # noqa: BLE001
+            pass
+    return ev

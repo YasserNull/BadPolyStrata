@@ -211,6 +211,8 @@ def openai_collect(chunks) -> dict:
         out["strata_pin"] = last["strata_pin"]
     if last.get("strata_jasosa"):
         out["strata_jasosa"] = last["strata_jasosa"]
+    if last.get("strata_repeat"):
+        out["strata_repeat"] = last["strata_repeat"]
     return out
 
 

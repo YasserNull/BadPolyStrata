@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import urllib.request
 import sys
 import threading
 import unittest
@@ -15,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.repeat_guard import HOLD, IDEA_NOTE, PASS, REWIND, IdeaGuard, Released, RepeatGuard  # noqa: E402
-from serve.server import IM_END, ByteTokenizer, Service  # noqa: E402
+from serve.server import IM_END, ByteTokenizer, Service, serve  # noqa: E402
 from serve.server_parts.base import BAN_ONCE_KEY  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -153,6 +155,12 @@ class Service_(unittest.TestCase):
         self.assertEqual(ban, ord(UNIT[16]))
         self.assertIsNone(e.calls[0][1])
         self.assertIn("an exact repeat in the reply", log)
+        ev = done["repeat_guard"]
+        self.assertEqual(len(ev), 1)
+        self.assertEqual((ev[0]["guard"], ev[0]["kind"], ev[0]["period"]), ("exact", "answer", len(UNIT)))
+        self.assertEqual(ev[0]["repeated"], UNIT)
+        self.assertEqual(ev[0]["banned_text"], UNIT[16])
+        self.assertIn("rewind 1 of 3", ev[0]["action"])
 
     def test_off_or_without_the_engine_key_the_reply_is_as_before(self):
         e = LoopEngine(ByteTokenizer())
@@ -251,7 +259,13 @@ class IdeaService(unittest.TestCase):
                     thinking.append(x.text)
                 if kind == "event" and x.kind == "content":
                     content.append(x.text)
+                if kind == "done":
+                    done = x
         self.assertEqual("".join(content).strip(), "The key was wrong.")
+        ev = done["repeat_guard"]
+        self.assertEqual((ev[0]["guard"], ev[0]["kind"]), ("idea", "thinking"))
+        self.assertIn("the cache is stale", ev[0]["repeated"])         # the thinking that was taken back
+        self.assertIn("took the thinking back", ev[0]["action"])
         self.assertIn(IDEA_NOTE, "".join(thinking))
         self.assertEqual(len(e.calls), 2)
         # kept: the thinking up to the round's second copy; the cut is right after the sentence's full stop
@@ -270,3 +284,27 @@ class IdeaService(unittest.TestCase):
                               if kind == "event" and x.kind == "content")
         self.assertEqual(content.strip(), "stuck")
         self.assertEqual(len(e.calls), 1)
+
+
+class Report(unittest.TestCase):
+    """strata_repeat on the reply: what the guards caught, for the client to show and log."""
+
+    def test_the_reply_says_what_was_repeated_and_what_was_done(self):
+        tok = ByteTokenizer()
+        svc = Service(LoopEngine(tok), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        try:
+            body = {"model": svc.model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2000,
+                    "reasoning_effort": "none"}
+            req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                         data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            with contextlib.redirect_stdout(io.StringIO()), urllib.request.urlopen(req, timeout=30) as r:
+                b = json.loads(r.read())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        rep = b["strata_repeat"]
+        self.assertEqual(len(rep), 1)
+        self.assertEqual((rep[0]["guard"], rep[0]["kind"]), ("exact", "answer"))
+        self.assertEqual(rep[0]["repeated"], UNIT)
+        self.assertNotIn(UNIT + UNIT, b["choices"][0]["message"]["content"])
