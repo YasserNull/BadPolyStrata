@@ -94,6 +94,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     ENGINE_SILENCE_S,
     FIT_MIN_ROOM,
     HIGH_EFFORT,
+    BAN_ONCE_KEY,
     HOLD_KEY,
     IMAGE_PAD,
     IM_END,
@@ -382,6 +383,7 @@ def _freeze_val(v):
     except TypeError:
         return (type(v), repr(v))
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
+from serve.repeat_guard import Released, RepeatGuard, rep_tail  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import models as registry  # noqa: E402
@@ -392,7 +394,7 @@ from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
 from serve import reply_tokens  # noqa: E402
 from serve import hy4_kind  # noqa: E402
-from serve import jasosa_api  # noqa: E402
+from serve import jasosa_api
 from serve import hy4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -2346,6 +2348,10 @@ class StrataEngine:
         if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
                 and hold[0] > 0 and hold[1] >= 0):
             keys += f" hold={hold[0]}:{hold[1]}"
+        # the repeat guard's one-step ban (BAN_ONCE_KEY): set by the server for an engine that says ban_once=1
+        ban = sampling.get(BAN_ONCE_KEY)
+        if isinstance(ban, int) and not isinstance(ban, bool) and ban >= 0:
+            keys += f" ban_once={ban}"
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
@@ -6793,6 +6799,10 @@ class Service:
         # Conservative circuit breaker for 3-bit malformed tool-call / orphan structural-tag loops during answering and
         # tool-call phases (default on; STRATA_DEGENERATE_LOOP_GUARD=0 or "degenerate_loop_guard": false turns it off)
         self.degenerate_loop_guard = os.environ.get("STRATA_DEGENERATE_LOOP_GUARD", "1").strip().lower() not in ("0", "off", "false", "no")
+        # The repeat guard (serve/repeat_guard.py): an exact repeat inside a reply is held back, never sent, and the
+        # reply goes on from where it began with the token that began it banned once.  Default on for an engine whose
+        # INFO says ban_once=1; STRATA_REPEAT_GUARD=0 or "repeat_guard": false turns it off.
+        self.repeat_guard = os.environ.get("STRATA_REPEAT_GUARD", "1").strip().lower() not in ("0", "off", "false", "no")
         # opt-in "warm_start": the first turn of the last long prompt with tools (an agent's system prompt), kept
         # next to the config and read when the server starts; a request stops that read and goes first
         self.warm_start = False
@@ -9866,6 +9876,13 @@ class Service:
         loop_wrap, hesitation_score = False, 0.0
         loop_guard = DegenerateLoopGuard(self.tok) if self.degenerate_loop_guard else None
         degenerate_loop: str | None = None
+        rep = None                                      # the repeat guard: one-at-a-time engines that take ban_once
+        if (self.repeat_guard and not getattr(self.engine, "batch", 0)
+                and (getattr(self.engine, "info", None) or {}).get("ban_once") == 1
+                and getattr(self.engine, "split_engine", False) is not True
+                and getattr(self.engine, "hy4_engine", False) is not True):
+            rep = RepeatGuard()
+        ban_next, rewind_now = -1, False                # the token the next pass bans once; this pass went back
         last_unread = 0
         was_post_call_lookahead = False
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
@@ -10035,6 +10052,9 @@ class Service:
                                 else:
                                     merged_bias = sb
                                 pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
+                        if ban_next >= 0:               # this pass goes on from a repeat's start (the repeat guard)
+                            pass_sampling = {**(pass_sampling or {}), BAN_ONCE_KEY: int(ban_next)}
+                            ban_next = -1
                         sse_fast = getattr(cancel, "_strata_sse_fast", None)
                         if sse_fast is not None:
                             cancel._strata_yield_batches = True
@@ -10042,7 +10062,10 @@ class Service:
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel) if keeping is None \
                             else self._generate_keeping(keeping, prompt, max_new - n, pass_sampling, cancel)
+                        if rep is not None:             # what is held when the pass ends goes out after all
+                            gen = rep_tail(gen, rep)
                         recover_prompt = None
+                        rewind_now = False
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         script_unlocked = False                 # auto script_filter unlocked a script mid-reply (#1967)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -10071,6 +10094,7 @@ class Service:
                                     if (
                                         sse_fast is not None
                                         and sse_fast["opened"]
+                                        and not isinstance(raw_item, Released)
                                         and not force
                                         and not script_guard.on
                                         and detok.fast_path_ok()
@@ -10096,6 +10120,8 @@ class Service:
                                                 and not recovery_count
                                             ):
                                                 cap_n = min(cap_n, max(0, next_loop_check - n - 1))
+                                            if rep is not None:     # from where a hold would start, one by one
+                                                cap_n = min(cap_n, rep.free_run(rem_toks))
                                             for tid in rem_toks:
                                                 if len(cand) >= cap_n or tid in self.stop_ids:
                                                     break
@@ -10128,6 +10154,8 @@ class Service:
                                                             trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                                     raw_ids.extend(used)
                                                     seg.extend(used)
+                                                    if rep is not None:
+                                                        rep.passed(used)
                                                     for tid in used:
                                                         run_len = run_len + 1 if tid == run_tok else 1
                                                         run_tok = tid
@@ -10162,7 +10190,7 @@ class Service:
                                 else:
                                     rem_toks = (raw_item,)
                                 stop_gen = False
-                                for t in rem_toks:
+                                for t in (rem_toks if rep is None else rep.through(rem_toks)):
                                     if n >= max_new:
                                         stop_gen = True
                                         break
@@ -10326,6 +10354,9 @@ class Service:
                                     if cancel.is_set():
                                         stop_gen = True
                                         break
+                                if rep is not None and rep.rewound:
+                                    rewind_now = True   # a repeat: what is held is dropped, the pass ends here
+                                    stop_gen = True
                                 if stop_gen:
                                     break
                         except EngineNonFinite:
@@ -10385,6 +10416,19 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if rewind_now and not cancel.is_set() and n < max_new:
+                            # the repeat guard: the reply goes on from where the repeat began (the held tokens were
+                            # never sent), with the token that began it banned for that one pick
+                            prompt = list(prompt) + list(seg)
+                            ban_next = rep.ban
+                            with self.status_lock:
+                                st["repeat_rewinds"] = rep.rewinds
+                            if trace is not None:
+                                trace["repeat_rewinds"] = rep.rewinds
+                            print(f"[strata] an exact repeat in the reply at {n} tokens: going back to where it began, "
+                                  f"token {ban_next} banned once (repeat guard, {rep.rewinds} of {rep.max_rewinds})",
+                                  flush=True)
+                            continue
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
@@ -14384,6 +14428,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if not isinstance(dlg, bool):
         raise SystemExit(f"[strata] config \"degenerate_loop_guard\" must be true or false, not {dlg!r}")
     svc.degenerate_loop_guard = svc.degenerate_loop_guard and dlg
+    rg = cfg.get("repeat_guard", True)                 # serve/repeat_guard.py (default on where the engine says ban_once=1)
+    if not isinstance(rg, bool):
+        raise SystemExit(f"[strata] config \"repeat_guard\" must be true or false, not {rg!r}")
+    svc.repeat_guard = svc.repeat_guard and rg
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")

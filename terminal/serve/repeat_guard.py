@@ -1,0 +1,192 @@
+"""The repeat guard: exact repeats inside one reply, caught before they reach the client, and undone.
+
+Greedy picks give the same token for the same context, so a model that starts copying a stretch of its own reply
+word for word tends to go on copying it.  The guard watches the reply's token ids before they reach the parser:
+
+  - while nothing repeats, every token passes at once;
+  - when the last PROBE tokens are the same as the PROBE tokens one period earlier (a period of at most MAX_PERIOD),
+    it holds the tokens back: they are not parsed, not sent and not counted;
+  - a held token that breaks the period releases them all, in order, as if they had never waited;
+  - when the periodic stretch reaches max(3 periods, 3 * MIN_SPAN) tokens (three copies back to back, the first one
+    included) it says rewind: the held tokens are dropped, the reply goes on from where the hold began, and the token
+    that began the copy there is banned for that one pick (the engine's GEN ban_once).  So the client never sees the
+    repeat, and the model writes something else from the same point.
+
+After MAX_REWINDS rewinds in one reply the guard lets everything pass for the rest of it (a repeat the model comes
+back to every time may be one it means), which is how the reply went before the guard.
+
+The first PROBE tokens of the second copy pass before the hold starts: that is where the reply goes on from.
+Nothing here knows any text: it compares token ids only.
+"""
+from __future__ import annotations
+
+PASS, HOLD, REWIND = "pass", "hold", "rewind"
+
+PROBE = 16          # tokens that must equal those one period earlier before the guard holds anything
+MIN_SPAN = 48       # with short periods, the periodic stretch must still be 3 * MIN_SPAN tokens
+MAX_PERIOD = 512    # longest repeated stretch looked for, in tokens
+MAX_REWINDS = 3     # rewinds in one reply; after that the guard lets everything pass
+
+
+class Released(tuple):
+    """Tokens the guard has released at the end of a pass: they were fed to it already, so they go straight to the
+    parser (and not through the batched fast path, which would feed them again)."""
+
+
+class RepeatGuard:
+    def __init__(self, probe: int = PROBE, min_span: int = MIN_SPAN, max_period: int = MAX_PERIOD,
+                 max_rewinds: int = MAX_REWINDS):
+        if probe < 2 or min_span < 1 or max_period < 1 or max_rewinds < 0:
+            raise ValueError("repeat guard: bad settings")
+        self.probe, self.min_span, self.max_period, self.max_rewinds = probe, min_span, max_period, max_rewinds
+        self.ids: list[int] = []        # every token of the reply the guard has seen, held ones included
+        self._last: dict[tuple, int] = {}   # a PROBE-gram -> the index of its last token, the latest time seen
+        self.held: list[int] = []
+        self.hold_at = -1               # index in ids of the first held token (-1: not holding)
+        self.period = 0
+        self.rewinds = 0
+        self.ban = -1                   # after REWIND: the token to ban for the next pick
+        self.off = False
+
+    # ---- looking ----
+
+    def _period_ending_here(self) -> int:
+        """The period whose PROBE-gram ends at the last token, or 0 (also records the gram)."""
+        n = len(self.ids)
+        if n < self.probe:
+            return 0
+        g = tuple(self.ids[n - self.probe:])
+        prev = self._last.get(g)
+        self._last[g] = n - 1
+        if prev is None:
+            return 0
+        p = (n - 1) - prev
+        return p if 1 <= p <= self.max_period else 0
+
+    def _needed(self, p: int) -> int:
+        return max(3 * p, 3 * self.min_span)
+
+    def _stretch(self) -> int:
+        """The length of the periodic run ending at the last token, for the period being held."""
+        p = self.period
+        n = len(self.ids)
+        # the run began PROBE + p tokens before the hold (the PROBE matched tokens and the copy they matched)
+        return n - (self.hold_at - self.probe - p)
+
+    # ---- the tokens ----
+
+    def feed(self, t: int) -> str:
+        """One token of the reply.  PASS: send it (and any released before it: take_released()); HOLD: keep it back;
+        REWIND: drop what is held, go on from rewind_at() with self.ban banned once."""
+        if self.off:
+            return PASS
+        if self.hold_at >= 0:
+            p = self.period
+            if t == self.ids[len(self.ids) - p]:
+                self.ids.append(t)
+                self.held.append(t)
+                self._period_ending_here()
+                if self._stretch() >= self._needed(p):
+                    return self._rewind()
+                return HOLD
+            # the period broke: everything held goes out, then this token as any other
+            self._release()
+        self.ids.append(t)
+        p = self._period_ending_here()
+        if p:
+            # this token completed PROBE tokens equal to those p back: from the next token on, hold
+            self.hold_at = len(self.ids)
+            self.period = p
+        return PASS
+
+    def _release(self):
+        self._released = list(self.held)
+        self.held = []
+        self.hold_at = -1
+        self.period = 0
+
+    def take_released(self) -> list[int]:
+        """The tokens released by the last feed() (to send before the token it was given), once."""
+        out = getattr(self, "_released", [])
+        self._released = []
+        return out
+
+    def _rewind(self) -> str:
+        at = self.hold_at
+        self.ban = self.ids[at]
+        self.ids = self.ids[:at]
+        self._last = {}
+        for i in range(self.probe, len(self.ids) + 1):
+            self._last[tuple(self.ids[i - self.probe:i])] = i - 1
+        self.held = []
+        self.hold_at = -1
+        self.period = 0
+        self.rewinds += 1
+        if self.rewinds >= self.max_rewinds:
+            self.off = True             # this was the last one: what comes after passes as it would without the guard
+        return REWIND
+
+    def end(self) -> list[int]:
+        """The pass ended (the engine stopped) with tokens held: they go out after all."""
+        held = list(self.held)
+        self.held = []
+        self.hold_at = -1
+        self.period = 0
+        return held
+
+    def free_run(self, toks) -> int:
+        """How many of `toks`, from the first, would pass without the guard starting to hold or holding (the batched
+        fast path sends that many without the guard seeing them one by one; record them with passed()).  Changes
+        nothing."""
+        if self.off:
+            return len(toks)
+        if self.hold_at >= 0:
+            return 0
+        n = len(self.ids)
+        tail = self.ids[max(0, n - self.probe + 1):]
+        seen: dict[tuple, int] = {}     # grams first seen inside this run
+        for k, t in enumerate(toks):
+            tail = (tail + [t])[-self.probe:]
+            if len(tail) == self.probe:
+                g = tuple(tail)
+                prev = seen.get(g, self._last.get(g))
+                if prev is not None and 1 <= (n + k) - prev <= self.max_period:
+                    return k        # this token would start a hold: it and the rest go one by one
+                seen[g] = n + k
+        return len(toks)
+
+    def passed(self, toks):
+        """Tokens that went out without feed() (the fast path): kept in the history."""
+        for t in toks:
+            self.ids.append(t)
+            self._period_ending_here()
+
+    def through(self, toks):
+        """The tokens to parse and send, in order, for the tokens `toks` the engine gave: held ones are kept back,
+        released ones come before the token that released them.  On a rewind it stops (self.rewound is True)."""
+        self.rewound = False
+        if isinstance(toks, Released):
+            yield from toks
+            return
+        for t in toks:
+            act = self.feed(t)
+            if act == REWIND:
+                self.rewound = True
+                return
+            if act == HOLD:
+                continue
+            yield from self.take_released()
+            yield t
+
+
+def rep_tail(gen, guard: RepeatGuard):
+    """The engine's items for one pass, then the tokens the guard still holds when it ends (as Released).  Closing it
+    closes the engine's generator (its STOP and drain), whose errors come through."""
+    try:
+        for item in gen:
+            yield item
+        tail = guard.end()
+        if tail:
+            yield Released(tail)
+    finally:
+        gen.close()
