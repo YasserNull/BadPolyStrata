@@ -2264,6 +2264,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     s.logit_bias.clear();
     s.loop_guard.clear();
     s.ban_once = -1;
+    s.side = false;
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
@@ -2308,6 +2309,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             s.loop_guard = v;   // loop_guard.hpp parse(): on, off or key=value;key=value (no spaces)
         } else if (key == "ban_once") {
             if (!strata::poly::parse_ban_once(v, s.ban_once)) return false;
+        } else if (key == "side") {
+            s.side = std::atoi(v) != 0;
         }
         // other keys belong to the other engine and are skipped
     }
@@ -4590,7 +4593,12 @@ int serve(Session& ss) {
                            pictures.at.empty();
         int64_t resumed_yielded_unread = 0;
         size_t yielded_slot = slots.size();
+        // GEN side=1 (the server's "strata_side": true): a question beside the chat, such as a coding agent's advisor.
+        // The chat in the engine is held in RAM for it and comes back for the chat's next turn, not read again; the
+        // side request's own sequence goes when it ends.  Not for a batch slot's admission nor a prefill=1 request.
+        const bool side = s.side && admit < 0 && !req_prefill_only;
         try {
+            if (side) ss.kept.hold_for_side();
             if (ahead) {
                 r.resume = n;
                 std::printf("RESUME %lld\n", n);
@@ -4781,6 +4789,7 @@ int serve(Session& ss) {
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
         std::fflush(stdout);
+        if (side) ss.kept.end_side();
         engine.trim();
         ss.kept.release();
         if (admit >= 0) {
