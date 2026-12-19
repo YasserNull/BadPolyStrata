@@ -557,6 +557,8 @@ public:
         e_.load_state(s.marks.back().state->data(), at);
         return at;
     }
+    /// Checkpoints kept per conversation (--prompt-cache); 0: none.
+    int checkpoints() const { return o_.checkpoints; }
     /// The loop guard (loop_guard.hpp): the last checkpoint of the conversation at or before `at` (-1: none), with
     /// its state in `state` (null: none).  Nothing changes.
     int64_t last_checkpoint(int64_t at, const uint8_t** state = nullptr) const {

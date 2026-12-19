@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "sampler.hpp"
+#include "loop_guard.hpp"   // Repetition Protection: find a loop, go back, bar the token that began it
 #include "win_cands.hpp"
 #include "guesses.hpp"
 #include "suffix_tree.hpp"
@@ -686,6 +687,18 @@ struct Session {
     // Null without them, and generate() runs as it always did.
     std::unique_ptr<strata::poly::jasosa::Hook> jasosa;
     long long jasosa_acted = 0, jasosa_seen = 0;   // the last answer's: tokens the spy acted on, and saw
+    // The loop guard (loop_guard.hpp): its settings for every request (--loop-guard; a request's loop_guard= on top),
+    // the classes of the tokens' text (empty when the vocabulary cannot be read: no code or table exemptions), and
+    // its snapshots of the state during an answer, kept for the next answers' (their buffers are reused).
+    strata::poly::loop_guard::Config loop_cfg;
+    std::vector<uint8_t> loop_cls;
+    struct LoopSnap {
+        int64_t pos = -1;
+        std::vector<uint8_t> state;
+    };
+    std::vector<LoopSnap> loop_snaps;
+    bool loop_snap_said = false;
+    strata::poly::loop_guard::Counts loop_counts;   // the last answer's
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     // --partial-window: the window tokens the block's guesses may fill, from 2 up while they are right (wide_cap.hpp).
     // One for the Session, so for every request and room of --serve: each answer starts at 2, and what it learned of
@@ -1171,9 +1184,42 @@ struct Session {
         if (omni_tree_on && most > 1) sam.feed(history.data(), (int) history.size());
         const size_t cjd_from = history.size();   // the request's own tokens start here (--cjd-store learns them)
         cjd_offers = cjd_used = cjd_guessed = cjd_right = 0;   // the log line is this request's
+        // The loop guard (loop_guard.hpp): on unless --loop-guard off or the request's loop_guard=0.  Not for a run
+        // that follows given tokens, replays a saved one, runs trials or the jasosa spy (they keep their own paths),
+        // and not without a point to come back from (no prompt checkpoints and no snapshots).
+        namespace lgd = strata::poly::loop_guard;
+        lgd::Config lcfg = loop_cfg;
+        if (!s.loop_guard.empty() && !lgd::parse(s.loop_guard, lcfg))
+            std::fprintf(stderr, "strata-poly: loop_guard=%s not understood: the server's settings are used\n",
+                         s.loop_guard.c_str());
+        const bool guard_on = lcfg.on && max_new > 0 && !follow && !trials && !jasosa && !replay &&
+                              (kept.checkpoints() > 0 || (lcfg.snapshot_every > 0 && lcfg.snapshots > 0));
+        std::optional<lgd::Guard> guard;
+        if (guard_on) {
+            guard.emplace(lcfg, loop_cls);
+            guard->begin(history);
+        }
+        loop_counts = lgd::Counts{};
+        for (LoopSnap& sn : loop_snaps) sn.pos = -1;   // the last answer's snapshots are not this one's
+        lgd::Holdback hold(guard_on && !reads_logits ? lcfg.holdback : 0);
+        lgd::Action loop_pending;
+        float pick_gap = std::nanf("");   // the top-1 minus top-2 logit of the last host pick (NaN: the card picked)
+        std::vector<float> barred_row;
+        const bool loop_rows = guard_on && lcfg.semantic && !engine.out_row();
+        if (loop_rows) engine.keep_out_row(true);   // the output-row finder reads the rows; given back at the end
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
+            if (guard) {
+                const int64_t at = (int64_t) history.size();
+                pick_gap = lgd::top_gap(logits, engine.n_vocab());
+                if (guard->barred_at(at, history)) {   // a black dot holds here: its token is not picked
+                    barred_row.assign(logits, logits + engine.n_vocab());
+                    guard->shape(at, history, barred_row.data(), engine.n_vocab());
+                    return (int32_t) sampler.pick(barred_row.data(), engine.n_vocab(), guard->sampling(at, s), history, rng);
+                }
+                if (guard->careful(at)) return (int32_t) sampler.pick(logits, engine.n_vocab(), guard->sampling(at, s), history, rng);
+            }
             return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
         };
         const auto flush_tokens = [&]() {
@@ -1181,19 +1227,137 @@ struct Session {
         };
         // Shows a token.  False when the answer ends with it.  The tokens a verify step accepts pass flush=false
         // and are flushed once right after that step's last one, before anything else can end the answer.
+        // With the loop guard the stream holds the last tokens back (lcfg.holdback), and a loop it finds ends the
+        // decode here: generate() goes back (loop_back()) and decodes on from there.
         const auto show = [&](int32_t t, bool flush = true) {
-            on_token(t);
+            if (hold.size() > 0) hold.push(t, [&](int32_t x) { on_token(x); });
+            else on_token(t);
             if (flush) flush_tokens();
             ++r.produced;
             flush_decode_window(false);
+            const int64_t at = (int64_t) history.size();
             history.push_back(t);
             if (look) repeats.append(t);
             if (omni_tree_on && most > 1) sam.push(t);
             if (is_eos(t)) r.finish = "stop";
             else if (stop_after_answer && stop_after_answer->feed(t)) r.finish = "stop";
             else if (stop.load()) r.finish = "cancel";
-            else return r.produced < max_new;
+            else {
+                if (guard) {
+                    if (loop_rows) guard->on_row(at, engine.out_row(), engine.n_embd());
+                    const lgd::Action a = guard->on_token(at, t, std::exchange(pick_gap, std::nanf("")),
+                                                          at + 1 - (int64_t) hold.held());
+                    if (a.kind != lgd::Action::kNone) {
+                        loop_pending = a;
+                        return false;
+                    }
+                }
+                return r.produced < max_new;
+            }
             return false;
+        };
+        // A snapshot of the state for the loop guard, the engine holding exactly history's first pos() tokens.
+        const auto loop_snapshot = [&]() {
+            if (!guard || !guard->snapshot_due(engine.pos())) return;
+            engine.clear_fused_draft();
+            LoopSnap* slot = nullptr;
+            if ((int) loop_snaps.size() < lcfg.snapshots) slot = &loop_snaps.emplace_back();
+            else
+                for (LoopSnap& sn : loop_snaps)
+                    if (!slot || sn.pos < slot->pos) slot = &sn;
+            if (!slot) return;
+            const Clock::time_point c0 = Clock::now();
+            slot->state.resize(engine.state_bytes());
+            engine.save_state(slot->state.data());
+            slot->pos = engine.pos();
+            guard->snapshot_taken(engine.pos());
+            if (!loop_snap_said) {
+                loop_snap_said = true;
+                std::fprintf(stderr, "strata-poly: loop guard: a snapshot every %d tokens of an answer, %d kept, %.1f MiB "
+                                     "each (the first took %.2f ms)\n", lcfg.snapshot_every, lcfg.snapshots,
+                             (double) slot->state.size() / 1048576.0, ms_since(c0));
+            }
+        };
+        // The loop guard found a loop, or bars a token where it is: the engine and the conversation go back to the
+        // anchor, from the last snapshot or checkpoint before it, the tokens up to it read again, and the stream drops
+        // what it held after it.  Then the tokens from the anchor are picked one at a time from the host logits, with
+        // the black dots and the freer sampling, until the guard is done with them.  True: the decode goes on.
+        const auto loop_back = [&]() -> bool {
+            for (;;) {
+                const lgd::Action a = std::exchange(loop_pending, lgd::Action{});
+                if (a.kind == lgd::Action::kNone) return true;
+                if (a.kind == lgd::Action::kStop) {
+                    r.finish = "loop";
+                    std::fprintf(stderr, "strata-poly: loop guard: the loop held through the budget; the answer ends\n");
+                    return false;
+                }
+                const int64_t q = a.anchor;
+                int64_t from = -1;
+                const uint8_t* st = nullptr;
+                for (const LoopSnap& sn : loop_snaps)
+                    if (sn.pos >= 0 && sn.pos < q && sn.pos > from) from = sn.pos, st = sn.state.data();
+                const uint8_t* cst = nullptr;
+                const int64_t cp = kept.last_checkpoint(q - 1, &cst);
+                if (cp > from && cst) from = cp, st = cst;
+                if (from < 0 || !st || (pictures_any && from < n)) {
+                    r.finish = "loop";
+                    std::fprintf(stderr, "strata-poly: loop guard: a loop at %lld and no point to come back from; the "
+                                         "answer ends\n", (long long) q);
+                    return false;
+                }
+                const Clock::time_point b0 = Clock::now();
+                engine.clear_fused_draft();
+                // a long way back on a cut cache reads through the slow cold path: map the whole cache first, as a prompt does
+                const bool promoted = engine.kv_demoted() && q - from > 256;
+                if (promoted) engine.promote_kv();
+                engine.load_state(st, from);
+                kept.truncate(from);
+                for (int64_t i = from; i < q;) {   // the tokens up to the anchor again, the last one with its logits
+                    const int64_t m = std::min<int64_t>(q - i, engine.max_rows());
+                    engine.eval(history.data() + i, (int) m, i + m == q);
+                    kept.read(history.data() + i, m);
+                    i += m;
+                }
+                if (promoted) engine.demote_kv();
+                for (LoopSnap& sn : loop_snaps)
+                    if (sn.pos > q) sn.pos = -1;
+                guard->snapshots_dropped_after(q);
+                const std::vector<int32_t> old = history;
+                const size_t dropped = old.size() - (size_t) q;
+                hold.drop(dropped);
+                history.resize((size_t) q);
+                r.produced -= (int64_t) dropped;
+                if (a.kind == lgd::Action::kRewind) guard->rewound(old, history, q, a.period);
+                else guard->penalized(history, q, a.period);
+                loop_counts = guard->counts();
+                std::fprintf(stderr, "strata-poly: loop guard: %s loop, period %d, %d tokens; %s at %lld (%zu tokens back, "
+                                     "read again from %lld in %.1f ms)\n", a.semantic ? "an output-row" : "a",
+                             a.period, a.span, a.kind == lgd::Action::kRewind ? "went back" : "barred the next token",
+                             (long long) q, dropped, (long long) from, ms_since(b0));
+                if (look) {
+                    repeats.reset();
+                    repeats.append(history.data(), history.size());
+                }
+                if (omni_tree_on && most > 1) {
+                    sam.reset();
+                    sam.feed(history.data(), (int) history.size());
+                }
+                bool more = true;
+                for (;;) {
+                    const int64_t at = (int64_t) history.size();
+                    if (!guard->careful(at) && !guard->barred_at(at, history)) break;
+                    const int32_t t = pick(engine.logits());
+                    if (!show(t)) {
+                        more = false;
+                        break;
+                    }
+                    engine.eval(&t, 1, true);
+                    kept.read(&t, 1);
+                    loop_snapshot();
+                }
+                if (loop_pending.kind != lgd::Action::kNone) continue;   // the loop came back among the careful picks
+                return more;
+            }
         };
         // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
@@ -1325,6 +1489,10 @@ struct Session {
             jasosa_acted = spy_fired;
             jasosa_seen = spy_turns;
         } else if (max_new > 0) {
+          // the loop guard may send the decode back: loop_back() brings the engine to the anchor, and the decode
+          // starts again from there (the body below is the decode as it always was)
+          for (bool decode_again = true; decode_again;) {
+            decode_again = false;
             const int sam_burst_cap =
                 (omni_tree_on && most > 1 && engine.can_burst_window()) ? std::min(48, engine.max_burst_window()) : most;
             const int aimd_cap =
@@ -1396,6 +1564,11 @@ struct Session {
                     prefetched_draft = false;
                     engine.clear_fused_draft();
                     kept.reply_mark(engine.pos());
+                }
+                // the loop guard's snapshot, the same way (t is shown and not read yet)
+                if (guard && engine.pos() == (int64_t) history.size() - 1 && guard->snapshot_due(engine.pos())) {
+                    prefetched_draft = false;
+                    loop_snapshot();
                 }
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
@@ -2022,7 +2195,22 @@ struct Session {
                     prefetched_pos = engine.pos();
                 }
             }
+            if (loop_pending.kind != lgd::Action::kNone) decode_again = loop_back();
+          }
         }
+        // the tokens the stream still holds, and the guard's state, go now
+        hold.flush([&](int32_t x) { on_token(x); });
+        flush_tokens();
+        if (guard) {
+            loop_counts = guard->counts();
+            if (loop_counts.loops > 0)
+                std::fprintf(stderr, "strata-poly: loop guard: %d loop(s) found (%d by the output rows), %d rewind(s), %d "
+                                     "token(s) taken back, %d token(s) barred%s\n", loop_counts.loops, loop_counts.semantic,
+                             loop_counts.rewinds, loop_counts.rewound, loop_counts.barred,
+                             std::strcmp(r.finish, "loop") == 0 ? "; the answer ended on the loop" : "");
+            guard->end();
+        }
+        if (loop_rows) engine.keep_out_row(false);
         flush_decode_window(true);
         r.decode_ms = ms_since(t0);
         if (cjd) {
@@ -2071,6 +2259,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     prefill_only = false;
     img_keys.clear();
     s.logit_bias.clear();
+    s.loop_guard.clear();
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
@@ -2111,6 +2300,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
         } else if (key == "logit_bias") {
             if (!parse_logit_bias(v, s.logit_bias)) return false;
+        } else if (key == "loop_guard") {
+            s.loop_guard = v;   // loop_guard.hpp parse(): on, off or key=value;key=value (no spaces)
         }
         // other keys belong to the other engine and are skipped
     }
@@ -5185,6 +5376,9 @@ void usage() {
                  "  --image-pad ID         the token whose runs in --tokens are the pictures' places, a token a row\n"
                  "  --dump-layers          print a checksum of every layer's stages to stderr\n"
                  "  --top-probs N          with --tokens: print the N most likely ids of every step to stderr\n"
+                 "  --loop-guard SPEC      Repetition Protection (on by default): on, off, or key=value;... such as\n"
+                 "                         min_span=32;min_repeats=3;holdback=32;semantic=1 (src/poly/loop_guard.hpp);\n"
+                 "                         a request's loop_guard= goes on top of it\n"
                  "  --follow ID,ID,...     with --tokens: write these tokens in place of the ones picked, for\n"
                  "                         --top-probs of the same answer under other settings (--tokens, --follow\n"
                  "                         and --eos-ids also take @FILE: the list in that file)\n"
@@ -5416,6 +5610,7 @@ int main(int argc, char** argv) {
     int cjd_min_match = 5;
     bool cjd_readonly = false;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
+    std::string loop_guard_spec;   // --loop-guard: on, off or key=value;... (loop_guard.hpp); STRATA_LOOP_GUARD too
     bool stagger = false;   // --check-stagger
     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
     bool want_draft_screen = env_flag_truthy("STRATA_POLY_DRAFT_SCREEN");
@@ -5973,6 +6168,7 @@ int main(int argc, char** argv) {
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
+        else if (a == "--loop-guard") loop_guard_spec = val();
         else if (a == "--max-new") max_new = std::atoll(val());
         else if (a == "--prompt") prompt_text = val();
         else if (a == "--no-think") prompt_think = false;
@@ -6315,6 +6511,27 @@ int main(int argc, char** argv) {
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
         Session ss(engine, eos, cache, lookup);
+        {   // the loop guard: on by default; --loop-guard (or STRATA_LOOP_GUARD) sets it for every request
+            const char* env = std::getenv("STRATA_LOOP_GUARD");
+            const std::string spec = !loop_guard_spec.empty() ? loop_guard_spec : env ? env : "";
+            if (!strata::poly::loop_guard::parse(spec, ss.loop_cfg)) {
+                std::fprintf(stderr, "strata-poly: --loop-guard %s: expected on, off or key=value;key=value (see "
+                                     "src/poly/loop_guard.hpp)\n", spec.c_str());
+                return 2;
+            }
+            if (ss.loop_cfg.on) {
+                try {   // the code and table exemptions read the tokens' text
+                    const auto v = strata::poly::jasosa::Vocab::load(o.model);
+                    ss.loop_cls = strata::poly::loop_guard::classify(v.n_vocab(), [&](int32_t id) { return v.decode(id); });
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "strata-poly: loop guard: the vocabulary is not readable (%s): no code or table "
+                                         "exemptions\n", e.what());
+                }
+                std::fprintf(stderr, "strata-poly: loop guard on (a loop: %d tokens, %d copies; %d rewinds; the stream "
+                                     "holds %d tokens back; --loop-guard off turns it off)\n", ss.loop_cfg.min_span,
+                             ss.loop_cfg.min_repeats, ss.loop_cfg.max_rewinds, ss.loop_cfg.holdback);
+            }
+        }
         ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
                           want_lookup_aimd, batch_mtp_cap);
         if (!cjd_path.empty()) {

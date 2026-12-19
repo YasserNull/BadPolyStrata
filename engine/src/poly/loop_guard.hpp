@@ -240,10 +240,11 @@ public:
             if (d.key == h) return true;
         return false;
     }
-    /// The positions after a rewind and around black dots, where the caller should pick token by token from the
-    /// host logits (no guesses, no card picks): [from, until).
+    /// The positions just after a rewind, where the caller should pick token by token from the host logits (no
+    /// guesses, no card picks), through shape() and sampling().  Elsewhere a black dot holds where the caller picks
+    /// from the host logits; where the card picks, a loop that comes back is found again.
     bool careful(int64_t pos) const {
-        return cfg_.on && ((perturb_from_ >= 0 && pos < perturb_from_ + std::max(cfg_.perturb, 1)) || !dots_.empty());
+        return cfg_.on && perturb_from_ >= 0 && pos >= perturb_from_ && pos < perturb_from_ + std::max(cfg_.perturb, 1);
     }
 
     /// The sampling at `pos`: the request's own, or freer just after a rewind.
