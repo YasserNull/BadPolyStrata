@@ -2350,6 +2350,14 @@ class StrataEngine:
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
             keys += " ckpt=0"
+        # "strata_loop_guard": the engine's Repetition Protection for this request (on by default in strata-poly):
+        # false / true, or settings such as "min_span=48;holdback=16" (engine/src/poly/loop_guard.hpp).  An engine
+        # without it skips the key.  Anything else is not sent.
+        lg = sampling.get("strata_loop_guard")
+        if isinstance(lg, bool):
+            keys += " loop_guard=" + ("on" if lg else "off")
+        elif isinstance(lg, str) and 0 < len(lg) <= 256 and all(c.isascii() and (c.isalnum() or c in "_=.;,") for c in lg):
+            keys += " loop_guard=" + lg
         # Hy4-Flash (serve/hy4_kind.py): its pictures are files the engine reads and encodes itself, one `image=<path>` key each, in prompt order (spaces and % in a path as %20 and %25)
         for p in sampling.get("strata_hy4_images") or []:
             keys += " image=" + hy4_kind.encode_path(p)
