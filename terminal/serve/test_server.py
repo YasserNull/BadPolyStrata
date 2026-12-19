@@ -5459,6 +5459,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(len(self.engine.prompts), 2)              # the wrap-up continuation
 
     def test_the_answer_room_has_its_limits(self):
+        self.svc.repeat_guard = False   # the looping thought is the test's filler: the repeat guard would take it back
         self.engine.THOUGHT = "Let me think step by step about two plus two. " * 40
         code, b = self.post("/v1/chat/completions", {"model": "m", "max_tokens": 300,        # below the floor: as before
                                                      "messages": [{"role": "user", "content": "2+2?"}]})

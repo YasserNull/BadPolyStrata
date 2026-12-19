@@ -129,6 +129,11 @@ HOLD_KEY = "_strata_hold"
 # and `shared_prefix_mib > 0` in INFO.  The server's own key in `sampling`, never a client's.
 PREFIX_AT_KEY = "_strata_prefix_at"
 
+# The repeat guard's one-step ban (serve/repeat_guard.py; `GEN ban_once=ID` for an engine whose INFO says ban_once=1):
+# the token that began a repeat is not the first token of the pass that goes on from the repeat's start.  The
+# server's own key in `sampling`, never a client's.
+BAN_ONCE_KEY = "_strata_ban_once"
+
 
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the

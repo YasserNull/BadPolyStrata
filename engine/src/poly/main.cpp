@@ -32,6 +32,7 @@
 #include "../jasosa/text.hpp"   // --prompt: text to ids and the answer back to text, from the GGUF's vocabulary
 #include "../jasosa/trials.hpp"   // --trials FILE: many trials of one run in one process
 #include "../jasosa/serve.hpp"   // --serve: the JASOSA line, the spy and notes for one request
+#include "ban_once.hpp"   // GEN ban_once=ID: the repeat guard's one-step ban
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -1207,7 +1208,9 @@ struct Session {
         std::vector<float> barred_row;
         const bool loop_rows = guard_on && lcfg.semantic && !engine.out_row();
         if (loop_rows) engine.keep_out_row(true);   // the output-row finder reads the rows; given back at the end
+        std::vector<float> ban_buf;   // ban_once: the first pick's logits with the banned token out
         const auto pick = [&](const float* logits) {
+            if (r.produced == 0) logits = strata::poly::ban_once_logits(logits, engine.n_vocab(), s.ban_once, ban_buf);
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
             if (guard) {
@@ -2260,6 +2263,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     img_keys.clear();
     s.logit_bias.clear();
     s.loop_guard.clear();
+    s.ban_once = -1;
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
@@ -2302,6 +2306,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (!parse_logit_bias(v, s.logit_bias)) return false;
         } else if (key == "loop_guard") {
             s.loop_guard = v;   // loop_guard.hpp parse(): on, off or key=value;key=value (no spaces)
+        } else if (key == "ban_once") {
+            if (!strata::poly::parse_ban_once(v, s.ban_once)) return false;
         }
         // other keys belong to the other engine and are skipped
     }
@@ -3255,7 +3261,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 ban_once=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "jasosa=1 jasosa_model=0x%016llx engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,

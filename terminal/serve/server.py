@@ -94,6 +94,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     ENGINE_SILENCE_S,
     FIT_MIN_ROOM,
     HIGH_EFFORT,
+    BAN_ONCE_KEY,
     HOLD_KEY,
     IMAGE_PAD,
     IM_END,
@@ -382,6 +383,7 @@ def _freeze_val(v):
     except TypeError:
         return (type(v), repr(v))
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
+from serve.repeat_guard import IDEA_NOTE, IdeaGuard, Released, RepeatGuard, rep_tail  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import models as registry  # noqa: E402
@@ -2346,6 +2348,10 @@ class StrataEngine:
         if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
                 and hold[0] > 0 and hold[1] >= 0):
             keys += f" hold={hold[0]}:{hold[1]}"
+        # the repeat guard's one-step ban (BAN_ONCE_KEY): set by the server for an engine that says ban_once=1
+        ban = sampling.get(BAN_ONCE_KEY)
+        if isinstance(ban, int) and not isinstance(ban, bool) and ban >= 0:
+            keys += f" ban_once={ban}"
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
@@ -6801,6 +6807,10 @@ class Service:
         # Conservative circuit breaker for 3-bit malformed tool-call / orphan structural-tag loops during answering and
         # tool-call phases (default on; STRATA_DEGENERATE_LOOP_GUARD=0 or "degenerate_loop_guard": false turns it off)
         self.degenerate_loop_guard = os.environ.get("STRATA_DEGENERATE_LOOP_GUARD", "1").strip().lower() not in ("0", "off", "false", "no")
+        # The repeat guard (serve/repeat_guard.py): an exact repeat inside a reply is held back, never sent, and the
+        # reply goes on from where it began with the token that began it banned once.  Default on for an engine whose
+        # INFO says ban_once=1; STRATA_REPEAT_GUARD=0 or "repeat_guard": false turns it off.
+        self.repeat_guard = os.environ.get("STRATA_REPEAT_GUARD", "1").strip().lower() not in ("0", "off", "false", "no")
         # opt-in "warm_start": the first turn of the last long prompt with tools (an agent's system prompt), kept
         # next to the config and read when the server starts; a request stops that read and goes first
         self.warm_start = False
@@ -9709,6 +9719,14 @@ class Service:
             rt = self._reply_tokens = reply_tokens.ReplyTokens(self.tok)
         return rt
 
+    def _ends_line(self, t: int) -> bool:
+        """The token's text holds a newline or ends a sentence (where the repeat guard may take thinking back to)."""
+        try:
+            text = self.tok.decode([t])
+        except Exception:  # noqa: BLE001
+            return False
+        return "\n" in text or text.rstrip().endswith((".", "!", "?"))
+
     def _generate_keeping(self, rt, prompt, max_new, sampling, cancel):
         """engine.generate() with the prompt in the tokens the engine already holds where they spell the same text,
         and the tokens it writes kept for the next prompt.  Nothing here may fail a request: on an error the prompt
@@ -9874,11 +9892,23 @@ class Service:
         loop_wrap, hesitation_score = False, 0.0
         loop_guard = DegenerateLoopGuard(self.tok) if self.degenerate_loop_guard else None
         degenerate_loop: str | None = None
+        rep = None                                      # the repeat guard: one-at-a-time engines that take ban_once
+        if (self.repeat_guard and not getattr(self.engine, "batch", 0)
+                and (getattr(self.engine, "info", None) or {}).get("ban_once") == 1
+                and getattr(self.engine, "split_engine", False) is not True
+                and getattr(self.engine, "hy4_engine", False) is not True):
+            rep = RepeatGuard()
+        ban_next, rewind_now = -1, False                # the token the next pass bans once; this pass went back
         last_unread = 0
         was_post_call_lookahead = False
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+        # the same passages again in the thinking (serve/repeat_guard.py IdeaGuard): taken back with IDEA_NOTE
+        # (not with reasoning_loop_recovery, a config's own choice of what to do with a thinking loop)
+        idea = IdeaGuard() if (self.repeat_guard and thinking and not self.reasoning_loop_recovery
+                               and not getattr(self.engine, "batch", 0) and not emb) else None
+        idea_cut = None
         # strata-poly finds the images' rows by their token; the split engine knows its own (its parser refuses the key: tests/split/test_split_gen_keys.py)
         if emb and getattr(self.engine, "split_engine", False) is not True:
             sampling = {**(sampling or {}), "image_pad": self.embeddings.pad}
@@ -10043,6 +10073,9 @@ class Service:
                                 else:
                                     merged_bias = sb
                                 pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
+                        if ban_next >= 0:               # this pass goes on from a repeat's start (the repeat guard)
+                            pass_sampling = {**(pass_sampling or {}), BAN_ONCE_KEY: int(ban_next)}
+                            ban_next = -1
                         sse_fast = getattr(cancel, "_strata_sse_fast", None)
                         if sse_fast is not None:
                             cancel._strata_yield_batches = True
@@ -10050,7 +10083,12 @@ class Service:
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel) if keeping is None \
                             else self._generate_keeping(keeping, prompt, max_new - n, pass_sampling, cancel)
+                        if rep is not None:             # what is held when the pass ends goes out after all
+                            gen = rep_tail(gen, rep)
                         recover_prompt = None
+                        rewind_now, idea_cut = False, None
+                        if idea is not None:
+                            idea.new_pass()
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         script_unlocked = False                 # auto script_filter unlocked a script mid-reply (#1967)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -10079,6 +10117,7 @@ class Service:
                                     if (
                                         sse_fast is not None
                                         and sse_fast["opened"]
+                                        and not isinstance(raw_item, Released)
                                         and not force
                                         and not script_guard.on
                                         and detok.fast_path_ok()
@@ -10104,6 +10143,8 @@ class Service:
                                                 and not recovery_count
                                             ):
                                                 cap_n = min(cap_n, max(0, next_loop_check - n - 1))
+                                            if rep is not None:     # from where a hold would start, one by one
+                                                cap_n = min(cap_n, rep.free_run(rem_toks))
                                             for tid in rem_toks:
                                                 if len(cand) >= cap_n or tid in self.stop_ids:
                                                     break
@@ -10136,6 +10177,12 @@ class Service:
                                                             trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                                     raw_ids.extend(used)
                                                     seg.extend(used)
+                                                    if rep is not None:
+                                                        rep.passed(used)
+                                                    if idea is not None and field == "reasoning_content":
+                                                        base = len(seg) - len(used)
+                                                        for k_i, tid in enumerate(used):
+                                                            idea.add(tid, base + k_i)
                                                     for tid in used:
                                                         run_len = run_len + 1 if tid == run_tok else 1
                                                         run_tok = tid
@@ -10170,7 +10217,7 @@ class Service:
                                 else:
                                     rem_toks = (raw_item,)
                                 stop_gen = False
-                                for t in rem_toks:
+                                for t in (rem_toks if rep is None else rep.through(rem_toks)):
                                     if n >= max_new:
                                         stop_gen = True
                                         break
@@ -10197,6 +10244,8 @@ class Service:
                                     raw_ids.append(t)
                                     seg.append(t)
                                     thinking_n += parser.state in ("reasoning", "rcall")
+                                    if idea is not None and parser.state == "reasoning":
+                                        idea.add(t, len(seg) - 1)
                                     run_len = run_len + 1 if t == run_tok else 1
                                     run_tok = t
                                     if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
@@ -10334,6 +10383,15 @@ class Service:
                                     if cancel.is_set():
                                         stop_gen = True
                                         break
+                                if rep is not None and rep.rewound:
+                                    rewind_now = True   # a repeat: what is held is dropped, the pass ends here
+                                    stop_gen = True
+                                if (not stop_gen and idea is not None and parser.state == "reasoning" and idea.due()
+                                        and parser.clean and not parser.buf and not parser.pending
+                                        and not detok.pending() and (rep is None or not rep.held)):
+                                    idea_cut = idea.check(self._ends_line)
+                                    if idea_cut is not None:
+                                        stop_gen = True     # the thinking goes round: taken back below
                                 if stop_gen:
                                     break
                         except EngineNonFinite:
@@ -10393,6 +10451,37 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if idea_cut is not None and not cancel.is_set() and n < max_new:
+                            # the thinking went over the same passages again: it is taken back to where the latest
+                            # round began, and goes on with a line that says this ground was covered (the text cut out
+                            # was already sent: the client sees the line after it)
+                            note = self.tok.encode(IDEA_NOTE, parse_special=False)
+                            dropped = len(seg) - idea_cut
+                            prompt = list(prompt) + list(seg[:idea_cut]) + list(note)
+                            if dropped > 0:
+                                del raw_ids[len(raw_ids) - dropped:]
+                            raw_ids.extend(note)
+                            with self.status_lock:
+                                st["thinking_takebacks"] = idea.cuts
+                            if trace is not None:
+                                trace["thinking_takebacks"] = idea.cuts
+                            print(f"[strata] the thinking went over the same passages again: taken back {dropped} "
+                                  f"tokens to where that began (repeat guard, {idea.cuts} of {idea.most})", flush=True)
+                            yield "event", Event("reasoning", IDEA_NOTE)
+                            continue
+                        if rewind_now and not cancel.is_set() and n < max_new:
+                            # the repeat guard: the reply goes on from where the repeat began (the held tokens were
+                            # never sent), with the token that began it banned for that one pick
+                            prompt = list(prompt) + list(seg)
+                            ban_next = rep.ban
+                            with self.status_lock:
+                                st["repeat_rewinds"] = rep.rewinds
+                            if trace is not None:
+                                trace["repeat_rewinds"] = rep.rewinds
+                            print(f"[strata] an exact repeat in the reply at {n} tokens: going back to where it began, "
+                                  f"token {ban_next} banned once (repeat guard, {rep.rewinds} of {rep.max_rewinds})",
+                                  flush=True)
+                            continue
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
@@ -14392,6 +14481,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if not isinstance(dlg, bool):
         raise SystemExit(f"[strata] config \"degenerate_loop_guard\" must be true or false, not {dlg!r}")
     svc.degenerate_loop_guard = svc.degenerate_loop_guard and dlg
+    rg = cfg.get("repeat_guard", True)                 # serve/repeat_guard.py (default on where the engine says ban_once=1)
+    if not isinstance(rg, bool):
+        raise SystemExit(f"[strata] config \"repeat_guard\" must be true or false, not {rg!r}")
+    svc.repeat_guard = svc.repeat_guard and rg
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")
