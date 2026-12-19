@@ -673,6 +673,29 @@ public:
         after_.clear();
     }
 
+    /// FORGET (a client starting a new chat asked for no reuse): the conversation in the engine, every parked one and
+    /// the RAM auto prefixes go.  Named pins stay (the operator set them), and so do the disk tiers' files
+    /// (--conversation-cache-dir, --shared-prefix-dir: their disk-backed prefixes are only dehydrated).  The caller
+    /// resets the engine.  -> the tokens and the host bytes let go.
+    struct Forgot {
+        int64_t tokens = 0;
+        size_t bytes = 0;
+    };
+    Forgot forget_all() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        Forgot f;
+        f.bytes = held(slots_.size()).bytes + auto_prefix_bytes_locked();
+        for (const Slot& s : slots_) f.tokens += len(s);
+        for (const PinnedEntry& p : auto_prefixes_)
+            if (p.disk_path.empty()) f.tokens += len(p.slot);
+        for (auto& s : slots_) s = Slot{};
+        due_.clear();
+        after_.clear();
+        side_ = false;
+        clear_auto_prefixes();
+        return f;
+    }
+
 
     /// The engine's sequence is about to hold another conversation, read elsewhere (a batch slot's copy): the one
     /// it holds is parked, as resume() parks it, or forgotten.  adopt() then says what it holds.

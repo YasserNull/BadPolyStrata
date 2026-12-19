@@ -475,6 +475,40 @@ void pinned_prompt() {
     check(d.ask(q) == 0, "and the prompt is read from its start");
 }
 
+// FORGET (a client's new chat): the conversation in the engine and the parked ones go, a named pin stays.
+void forget_all() {
+    const std::vector<int32_t> sys = text(1, 3000);
+    Chat maker(options(0));
+    std::vector<int32_t> ids = sys;
+    maker.ask(ids, 0);
+    const std::vector<uint8_t> f = saved(maker);
+
+    Chat c(options(64));
+    check(pinned(c, f) == Restored::ok, "forget: a file is pinned");
+    std::vector<int32_t> a = text(2, 9000), b = text(3, 3000);
+    c.ask(a);
+    c.ask(b);
+    check(c.kept.parked() == 1, "forget: one conversation parked, one in the engine");
+    const auto gone = c.kept.forget_all();
+    c.e.reset();
+    check(gone.tokens > (int64_t) (b.size() + 8000) && gone.tokens <= (int64_t) (a.size() + b.size()),
+          "forget: both conversations' tokens are counted (a parked one holds up to its last checkpoint)");
+    check(gone.bytes > 0, "forget: the parked one's bytes are counted");
+    check(c.kept.parked() == 0 && c.kept.parked_bytes() == 0 && c.kept.seq().empty(), "forget: nothing is held");
+    check(c.kept.pinned_tokens() == 3000, "forget: the named pin stays");
+    b = b + text(4, 50);
+    check(c.ask(b) == 0, "forget: the conversation in the engine is read again from its start");
+    a = a + text(5, 50);
+    check(c.ask(a) == 0, "forget: so is the parked one");
+    std::vector<int32_t> q = sys + text(6, 20);
+    check(c.ask(q) == 3000, "forget: a chat that starts like the pin still starts from it");
+    const auto again = c.kept.forget_all();
+    c.e.reset();
+    check(again.tokens > 0, "forget: twice in a row is fine");
+    const auto empty = c.kept.forget_all();
+    check(empty.tokens == 0 && empty.bytes == 0, "forget: an empty cache forgets nothing");
+}
+
 void multi_slot_host_ram_pins() {
     const std::vector<int32_t> common = text(100, 1200);
     const std::vector<int32_t> meta = common + text(200, 1800);        // 3000 tokens
@@ -3829,6 +3863,7 @@ int main() {
     far = 0;
     session_files();
     pinned_prompt();
+    forget_all();
     multi_slot_host_ram_pins();
     resident_pin_skips_spill_and_respects_budget();
     evict_to_ram_budget_cases();

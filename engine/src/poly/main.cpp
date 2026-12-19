@@ -3276,7 +3276,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 ban_once=1 pinned_tokens=%lld pinned_slots=%zu "
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 forget=1 vision_shm=1 bin_tok=1 logit_bias=1 ban_once=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "jasosa=1 jasosa_model=0x%016llx engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -4454,6 +4454,27 @@ int serve(Session& ss) {
                 }
             }
             std::printf("UNPINNED %lld %zu\n", (long long) ss.kept.pinned_tokens(), ss.kept.pinned_bytes());
+            std::fflush(stdout);
+            continue;
+        }
+        // FORGET: a client's new chat (llama-server's POST /slots/0?action=erase): the conversation in the engine,
+        // the parked ones, the batch slots' caches and the RAM auto prefixes go, so the next prompt is read from token 0.
+        // Named pins and the disk tiers stay.  FORGOT <tokens> <bytes>, or SERR as a session file's
+        if (line == "FORGET") {
+            if (writing()) {
+                std::fprintf(stderr, "strata-poly: forget: refused, --batch slots are writing\n");
+                std::printf("SERR invalid 0 FORGET requires all --batch slots to be idle\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const auto f = ss.kept.forget_all();
+            for (auto& bslot : slots) bslot = Slot{};
+            const int bound_before = engine.bound();
+            for (int b = 0; b < engine.sequences(); ++b) { engine.bind(b); engine.reset(); }
+            engine.bind(bound_before);
+            std::fprintf(stderr, "strata-poly: forget: dropped %lld cached tokens (%zu MiB); the next prompt is read "
+                                 "from token 0\n", (long long) f.tokens, f.bytes >> 20);
+            std::printf("FORGOT %lld %zu\n", (long long) f.tokens, f.bytes);
             std::fflush(stdout);
             continue;
         }
