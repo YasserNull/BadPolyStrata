@@ -62,6 +62,11 @@ class FakeProc:
                 self.engine.lines.put("SERR invalid 0 session file: saved with another model (model fingerprint differs)\n")
             else:
                 self.engine.lines.put("RESTORED 62993 1234 560.2\n")
+        elif cmd == "FORGET":
+            if self.engine.fail:
+                self.engine.lines.put("SERR invalid 0 FORGET requires all --batch slots to be idle\n")
+            else:
+                self.engine.lines.put("FORGOT 12002 52428800\n")
         elif cmd == "DIE":
             self.engine.lines.put(None)
 
@@ -171,6 +176,52 @@ class Slots(unittest.TestCase):
         finally:
             self.engine.spawn = spawn
             del self.engine.info["sessions"]
+
+    def test_erase_without_forget_is_never_sent_but_empties_the_servers_caches(self):
+        # an engine that has no FORGET answers it with a refusal that ends it (issue 114), so it is never sent
+        self.svc._exact_prompt_cache["k"] = ([1, 2], 2)
+        self.svc.slot_save_path = None
+        s, b = self.post("/slots/0?action=erase", {})
+        self.assertEqual(s, 501, b)
+        self.assertEqual(self.engine.proc.sent, [])
+        self.assertFalse(self.engine.ended)
+        self.assertEqual(len(self.svc._exact_prompt_cache), 0)
+
+    def test_erase_answers_like_llama_server_without_a_save_path(self):
+        self.engine.info["forget"] = 1
+        self.svc.slot_save_path = None                  # llama-server's erase needs no --slot-save-path
+        self.svc._render_inc_cache["k"] = "x"
+        try:
+            s, b = self.post("/slots/0?action=erase", {})
+            self.assertEqual((s, b.get("id_slot"), b.get("n_erased")), (200, 0, 12002), b)
+            self.assertEqual(self.engine.proc.sent, ["FORGET\n"])
+            self.assertEqual(len(self.svc._render_inc_cache), 0)
+            self.assertFalse(self.svc.status["busy"])
+            s, b = self.post("/slots/1?action=erase", {})
+            self.assertEqual(s, 400, b)
+        finally:
+            del self.engine.info["forget"]
+
+    def test_erase_refused_by_the_engine_is_an_error_and_the_engine_stays(self):
+        self.engine.info["forget"] = 1
+        self.engine.fail = True
+        try:
+            s, b = self.post("/slots/0?action=erase", {})
+            self.assertEqual(s, 400, b)
+            self.assertIn("batch", b["error"]["message"])
+            self.assertFalse(self.engine.ended)
+        finally:
+            del self.engine.info["forget"]
+
+    def test_a_forgot_line_out_of_step_ends_the_engine(self):
+        self.engine.info["forget"] = 1
+        self.engine.script = ["FORGOT 12 x\n"]
+        try:
+            s, b = self.post("/slots/0?action=erase", {})
+            self.assertEqual(s, 500, b)
+            self.assertTrue(self.engine.ended)
+        finally:
+            del self.engine.info["forget"]
 
     def test_save_writes_into_the_slot_save_path(self):
         s, b = self.post("/slots/0?action=save", {"filename": "a.bin"})

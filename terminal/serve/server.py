@@ -4533,12 +4533,24 @@ class StrataEngine:
         arg = "" if not name else (f"{name} unlink=1" if unlink else name)
         return self.session_file("unpin", arg)
 
+    @property
+    def forgets(self) -> bool:
+        """FORGET (drop every cached conversation): strata-poly says so in its INFO line (forget=1).  Other engines
+        answer it with a refusal that ends them, so they are never sent it."""
+        return bool((self.info or {}).get("forget"))
+
+    def forget(self) -> dict:
+        """FORGET between requests: the conversations the engine keeps go (named pins stay).  -> tokens, bytes."""
+        return self.session_file("forget", "")
+
     def _session_file(self, action: str, path: str) -> dict:
         """Disk sessions and named host-RAM pins (`SAVE`, `RESTORE`, `PIN`, `PIN_CUR`, `PIN_LOAD`, `UNPIN`)."""
         send, want = {"save": ("SAVE", "SAVED"), "restore": ("RESTORE", "RESTORED"),
                       "pin": ("PIN", "PINNED"), "pin_cur": ("PIN_CUR", "PINNED"),
-                      "pin_load": ("PIN_LOAD", "PINNED"), "unpin": ("UNPIN", "UNPINNED")}.get(action, ("", ""))
-        if not send or any(c in path for c in "\r\n\0") or (action != "unpin" and not path):
+                      "pin_load": ("PIN_LOAD", "PINNED"), "unpin": ("UNPIN", "UNPINNED"),
+                      "forget": ("FORGET", "FORGOT")}.get(action, ("", ""))
+        if not send or any(c in path for c in "\r\n\0") or (action not in ("unpin", "forget") and not path) \
+                or (action == "forget" and path):
             raise ValueError("invalid session command")
         wlock = getattr(self, "wlock", None)
         try:
@@ -4615,7 +4627,7 @@ class StrataEngine:
                 raise SessionRefused(parts[1], parts[3].strip(), parts[2] == "1")
             if head == want:
                 try:
-                    if want == "UNPINNED":
+                    if want in ("UNPINNED", "FORGOT"):
                         if len(f) != 3:
                             raise ValueError
                         tokens, size, ms = count(f[1]), count(f[2]), 0.0
@@ -7712,6 +7724,10 @@ class Service:
         def error(code, message):
             return code, {"error": {"code": code, "message": message,
                                     "type": "invalid_request_error" if code < 500 else "server_error"}}
+        if action == "erase":                               # llama-server's: needs no --slot-save-path
+            if slot != "0":
+                return error(400, "this server has one slot: 0")
+            return self.erase_slot(error)
         if not self.slot_save_path or not hasattr(self.engine, "session_file"):
             return error(501, "slot save/restore is disabled (start the server with --slot-save-path DIR)")
         if getattr(self.engine, "batch", 0):
@@ -7779,6 +7795,55 @@ class Service:
                          "timings": {"save_ms": r["ms"]}}
         return 200, {"id_slot": 0, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
                      "timings": {"restore_ms": r["ms"]}}
+
+    def forget_prompts(self) -> None:
+        """The server's own prompt caches (rendered templates, token ids of recent prompts): a client's new chat."""
+        with self._prompt_cache_lock:
+            self._exact_prompt_cache.clear()
+            self._render_inc_cache.clear()
+        if self.prompts is not None:
+            with self.prompts.lock:
+                self.prompts.entries = []
+
+    def erase_slot(self, error) -> tuple[int, dict]:
+        """llama-server's POST /slots/0?action=erase: a client starting a new chat asks that nothing of the earlier
+        ones be reused.  The engine's cached conversations go (FORGET; named pins stay), and so do the server's own
+        prompt caches.  An engine without FORGET: 501, and the server's caches are still emptied."""
+        self.forget_prompts()
+        if not getattr(self.engine, "forgets", False):
+            return error(501, "erase is not available with this engine; strata-poly says forget=1 when it has it")
+        self.last_request_at = time.time()
+        with self.status_lock:
+            self.status["queued"] += 1
+        waiting = True
+        try:
+            with self.fifo:
+                with self.status_lock:
+                    self.status["queued"] -= 1
+                waiting = False
+                if not self.loaded():
+                    return 200, {"id_slot": 0, "n_erased": 0}   # nothing is held: the next start is empty
+                with self.status_lock:
+                    self.status.update(busy=True, phase="forgetting the cached conversations", started=time.time(),
+                                       first_token=None, prompt_tokens=None, generated=None, max_tokens=None)
+                try:
+                    r = self.engine.forget()
+                except SessionRefused as e:
+                    body = error(e.status, str(e))
+                    body[1]["error"]["kind"] = e.kind
+                    return body
+                except ValueError as e:                     # a batch request holds the control lines
+                    return error(409, str(e))
+                finally:
+                    with self.status_lock:
+                        self.status["busy"] = False
+                        self.status["prompt_tokens"] = None
+                    self.last_request_at = time.time()
+        finally:
+            if waiting:
+                with self.status_lock:
+                    self.status["queued"] -= 1
+        return 200, {"id_slot": 0, "n_erased": r["tokens"], "n_bytes": r["bytes"]}
 
     def apply_settings(self, settings: dict) -> None:
         """#37: a model's own settings (model_settings()), at the start and at every switch to it."""
