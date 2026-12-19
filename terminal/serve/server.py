@@ -2356,6 +2356,11 @@ class StrataEngine:
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
             keys += " ckpt=0"
+        # "strata_side": true - a question beside the chat (a coding agent's advisor): strata-poly holds the chat in the
+        # engine for it and lets the side request's own sequence go when it ends, so the chat's next turn is not read
+        # again.  An engine without it skips the key.  Absent = as before.
+        if sampling.get("strata_side") is True:
+            keys += " side=1"
         # "strata_loop_guard": the engine's Repetition Protection for this request (on by default in strata-poly):
         # false / true, or settings such as "min_span=48;holdback=16" (engine/src/poly/loop_guard.hpp).  An engine
         # without it skips the key.  Anything else is not sent.

@@ -1851,6 +1851,11 @@ class SamplingKeys(unittest.TestCase):
         for absent in ({}, {"strata_checkpoint": True}, {"strata_checkpoint": 0}, {"cache_prompt": False}):
             self.assertNotIn("ckpt=0", self.keys(**absent), absent)
 
+    def test_side_key(self):
+        self.assertIn("side=1", self.keys(temperature=0, strata_side=True))
+        for absent in ({}, {"strata_side": False}, {"strata_side": 1}, {"strata_side": "true"}):
+            self.assertNotIn("side=1", self.keys(**absent), absent)
+
     def test_a_clients_turn_at_is_not_sent(self):
         self.assertFalse([k for k in self.keys(turn_at=120) if k.startswith("turn_at=")])   # StrataEngine.turn_key
 
