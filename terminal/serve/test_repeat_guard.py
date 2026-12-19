@@ -308,3 +308,44 @@ class Report(unittest.TestCase):
         self.assertEqual((rep[0]["guard"], rep[0]["kind"]), ("exact", "answer"))
         self.assertEqual(rep[0]["repeated"], UNIT)
         self.assertNotIn(UNIT + UNIT, b["choices"][0]["message"]["content"])
+
+
+class EngineGuard(unittest.TestCase):
+    """The engine's own loop guard: its LOOP lines become strata_repeat entries with guard "engine"."""
+
+    def test_the_line_reads(self):
+        from serve.repeat_guard import parse_loop_line
+        self.assertEqual(parse_loop_line("LOOP 40 rewind 3 12 9 0 5,6,7\n"),
+                         {"at": 40, "act": "rewind", "period": 3, "span": 12, "back": 9, "semantic": False, "ids": [5, 6, 7]})
+        self.assertEqual(parse_loop_line("LOOP 0 end 3 12 0 1 -")["ids"], [])
+        for bad in ("LOOP 1 jump 3 12 0 0 1", "LOOP x rewind 3 12 0 0 1", "LOOP 1 rewind 3 12 0 0", "LOOPS 1 bar 1 1 1 0 1",
+                    "LOOP 1 bar 1 1 1 0 1,x"):
+            self.assertIsNone(parse_loop_line(bad), bad)
+
+    def test_what_the_engine_caught_goes_to_the_reply(self):
+        tok = ByteTokenizer()
+
+        class GuardedEngine:
+            """Writes an answer; halfway, its loop guard says it went back (as StrataEngine does on a LOOP line)."""
+            max_context, info = CTX, {}
+
+            def __init__(self):
+                self.tok, self.loop_events = tok, []
+                self.end = tok.encode(IM_END, parse_special=True)
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                self.loop_events = []
+                for i, t in enumerate(ids_of("A plain answer that goes on.") + self.end):
+                    if i == 10:
+                        self.loop_events.append({"at": 10, "act": "rewind", "period": 4, "span": 16, "back": 7,
+                                                 "semantic": False, "ids": ids_of("again")})
+                    yield t
+
+        svc = Service(GuardedEngine(), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            done = [x for kind, x in svc.run(tok.encode("hi"), False, None, 500, {}, threading.Event()) if kind == "done"][0]
+        ev = done["repeat_guard"]
+        self.assertEqual(len(ev), 1)
+        self.assertEqual((ev[0]["guard"], ev[0]["kind"], ev[0]["repeated"], ev[0]["period"], ev[0]["semantic"]),
+                         ("engine", "answer", "again", 4, False))
+        self.assertIn("went back 7 tokens", ev[0]["action"])

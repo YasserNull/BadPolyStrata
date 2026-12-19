@@ -383,7 +383,8 @@ def _freeze_val(v):
     except TypeError:
         return (type(v), repr(v))
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
-from serve.repeat_guard import IDEA_NOTE, IdeaGuard, Released, RepeatGuard, rep_tail, repeat_event  # noqa: E402
+from serve.repeat_guard import (IDEA_NOTE, IdeaGuard, Released, RepeatGuard, engine_event, parse_loop_line,  # noqa: E402
+                                rep_tail, repeat_event)
 from serve import appendlog  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import models as registry  # noqa: E402
@@ -4161,6 +4162,7 @@ class StrataEngine:
         # lp_lines.  Not asked for = the deque stays empty and nothing on this path changes.
         want_lp = top_logprobs(sampling or {}) is not None
         self.lp_lines = LPLines(cancel)
+        self.loop_events = []            # the engine's loop guard: its LOOP lines for this pass (repeat_guard.py)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         hy4 = getattr(self, 'hy4_engine', False)
@@ -4299,6 +4301,10 @@ class StrataEngine:
                     yield None
                 elif job is not None and line.startswith("J") and jasosa_api.read_line(job["out"], line):
                     pass                                  # JNOTE / JSPY / JTRACE, before DONE (jasosa/serve.hpp)
+                elif line.startswith("LOOP "):            # the engine's loop guard did something (loop_guard.hpp)
+                    ev = parse_loop_line(line)
+                    if ev is not None:
+                        self.loop_events.append(ev)
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
                         read_to = self.reused = int(line.split()[1])
@@ -10094,6 +10100,7 @@ class Service:
                             gen = rep_tail(gen, rep)
                         recover_prompt = None
                         rewind_now, idea_cut = False, None
+                        engine_loops_seen = 0           # the engine's LOOP events of this pass already reported
                         if idea is not None:
                             idea.new_pass()
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
@@ -10110,6 +10117,10 @@ class Service:
                             last_print_pc = last_out
                             pending_note_evs = []
                             for raw_item in gen:
+                                eng_loops = getattr(self.engine, "loop_events", None)
+                                while isinstance(eng_loops, list) and engine_loops_seen < len(eng_loops):
+                                    repeat_events.append(engine_event(self.tok, eng_loops[engine_loops_seen], parser.state))
+                                    engine_loops_seen += 1
                                 if raw_item is None:               # heartbeat while the engine is quiet
                                     if pending_note_evs or n > 0:
                                         self._note(n, pending_note_evs, st, rate)
@@ -10460,6 +10471,10 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        eng_loops = getattr(self.engine, "loop_events", None)   # the last ones came with the pass's end
+                        while isinstance(eng_loops, list) and engine_loops_seen < len(eng_loops):
+                            repeat_events.append(engine_event(self.tok, eng_loops[engine_loops_seen], parser.state))
+                            engine_loops_seen += 1
                         if idea_cut is not None and not cancel.is_set() and n < max_new:
                             # the thinking went over the same passages again: it is taken back to where the latest
                             # round began, and goes on with a line that says this ground was covered (the text cut out

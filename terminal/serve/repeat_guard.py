@@ -318,3 +318,36 @@ def repeat_event(tok, guard: str, kind: str, at: int, ids, action: str, **more) 
         except Exception:  # noqa: BLE001
             pass
     return ev
+
+
+# ---- the engine's own loop guard (engine/src/poly/loop_guard.hpp) ----
+
+def parse_loop_line(line: str) -> dict | None:
+    """`LOOP <at> <rewind|bar|end> <period> <span> <tokens back> <semantic 0|1> <ids,...|->` -> a dict, or None for a line
+    that does not read."""
+    f = line.split()
+    if len(f) != 8 or f[0] != "LOOP" or f[2] not in ("rewind", "bar", "end"):
+        return None
+    try:
+        at, period, span, back, sem = int(f[1]), int(f[3]), int(f[4]), int(f[5]), f[6] == "1"
+        ids = [] if f[7] == "-" else [int(x) for x in f[7].split(",")]
+    except ValueError:
+        return None
+    return {"at": at, "act": f[2], "period": period, "span": span, "back": back, "semantic": sem, "ids": ids}
+
+
+ENGINE_ACTIONS = {
+    "rewind": "went back {back} tokens, to before the loop, and barred the token that began it there",
+    "bar": "barred the token that would go on with the loop, where it was",
+    "end": "the loop held through the guard's budget: the answer ended",
+}
+
+
+def engine_event(tok, ev: dict, parser_state: str) -> dict:
+    """A strata_repeat entry (guard "engine") for one LOOP line; `parser_state` says where the reply was when it came."""
+    kind = ("thinking" if parser_state in ("reasoning", "rcall") else
+            "answer" if parser_state == "content" else "tool call")
+    out = repeat_event(tok, "engine", kind, ev["at"], ev["ids"], ENGINE_ACTIONS[ev["act"]].format(back=ev["back"]),
+                       period=ev["period"])
+    out["semantic"] = bool(ev["semantic"])     # found by the output rows (the same thing said in other words)
+    return out
