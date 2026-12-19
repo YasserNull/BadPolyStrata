@@ -3742,6 +3742,74 @@ void auto_prefix_skipped_when_rows_cannot_be_saved() {
     check(c.kept.pin_auto_prefix(512) == Restored::ok, "auto-prefix skip: with room again, the capture works");
 }
 
+// GEN side=1 (an advisor's question beside the chat): the chat is held for it, whatever the parking budget, and the
+// next turn goes on from its checkpoint; the side request's own sequence goes when it ends.
+void side_requests() {
+    for (const int64_t budget : {0, 64}) {
+        // without it, and without parking, a question between two turns costs the whole chat
+        if (budget == 0) {
+            Chat c(options(0));
+            std::vector<int32_t> a = text(1, 5000);
+            c.ask(a);
+            std::vector<int32_t> q = text(9, 400);
+            c.ask(q);
+            a = a + text(2, 50);
+            check(c.ask(a) == 0, "a plain request between two turns pushes the chat out without parking");
+        }
+        Chat c(options(budget));
+        check(!c.kept.hold_for_side(), "an empty engine holds nothing");
+        c.kept.end_side();
+        std::vector<int32_t> a = text(1, 5000);
+        check(c.ask(a) == 0, "the chat's first turn is read whole");
+        check(c.kept.hold_for_side(), "the chat is held for a side request");
+        std::vector<int32_t> q = text(9, 400);
+        check(c.ask(q) == 0, "the side request reads in its own slot");
+        c.kept.end_side();
+        check(c.kept.seq().empty() && c.e.at == 0, "and its sequence goes when it ends");
+        check(c.kept.hold_for_side(), "a second side request leaves the held chat as it is");
+        std::vector<int32_t> r = text(10, 700);
+        c.ask(r);
+        c.kept.end_side();
+        a = a + text(2, 50);
+        const int64_t before = c.e.read;
+        check(c.ask(a) == 4999, "the next turn goes on from the chat's last checkpoint");
+        check(c.e.read - before == 3 + 50 + 1 + 3, "and only the reply and the new turn are read");
+        if (budget == 0) check(c.kept.parked() == 0 && c.kept.parked_bytes() == 0, "the held rows' RAM is given back");
+
+        // a side request that starts like the held chat does not take it up
+        check(c.kept.hold_for_side(), "held again");
+        std::vector<int32_t> look(a.begin(), a.begin() + 3000);
+        look = look + text(11, 100);
+        c.ask(look);
+        c.kept.end_side();
+        a = a + text(3, 20);
+        check(c.ask(a) > 5000, "the chat is still there after a side request that shares its start");
+
+        // a new chat held lets the one before go
+        std::vector<int32_t> b = text(4, 3000);
+        c.ask(b);
+        check(c.kept.hold_for_side(), "the new chat is held");
+        c.ask(q);
+        c.kept.end_side();
+        b = b + text(5, 10);
+        check(c.ask(b) == 2999, "the new chat comes back");
+        if (budget == 0) {
+            a = a + text(6, 10);
+            check(c.ask(a) == 0, "the chat held before is gone without parking");
+        }
+
+        // an engine error during a side request: the held chat stays
+        b = b + text(8, 10);
+        c.ask(b);
+        check(c.kept.hold_for_side(), "held for a request that fails");
+        c.kept.resume(q);
+        c.kept.drop();
+        c.e.reset();
+        b = b + text(7, 10);
+        check(c.ask(b) > 2999, "after a failed side request the held chat comes back");
+    }
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -3787,6 +3855,7 @@ int main() {
     disk_env_vars_and_prefault();
 #endif
     park_skipped_when_rows_cannot_be_saved();
+    side_requests();
     auto_prefix_skipped_when_rows_cannot_be_saved();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;

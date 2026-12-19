@@ -228,6 +228,8 @@ public:
             size_t best = cur_;
             int64_t at = 0, same = 0;
             for (size_t i = 0; i < slots_.size(); ++i) {
+                // a side request does not take up the conversation held for it: it would end in its slot
+                if (side_ && slots_[i].side_held) continue;
                 const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n);
                 if (r > at || (r == at && i == cur_)) best = i, at = r, same = c;
             }
@@ -383,11 +385,21 @@ public:
                 slots_[cur_] = Slot{};
                 e_.reset();
             } else if (best != cur_ || at < len(cur())) {
+                const bool was_held = slots_[best].side_held;
+                slots_[best].side_held = false;
                 if (best != cur_) enter(best, at);
                 // The conversation is left at `at`.  If the prompt the client sent for it went on from there, the
                 // client may send that again, so the conversation is parked and this one goes on in a copy.
                 if (same >= cur().prompt || !branch(at)) cut(cur(), at);
                 e_.load_state(state_at(cur(), at), at);
+                // Held for a side request with no parking: its rows are back in the caches, and the RAM they took
+                // goes (but what it shares with a pinned or shared prefix).
+                if (was_held && o_.park_mib < 1) {
+                    Slot& c = cur();
+                    size_t k = 0;
+                    while (k < c.rows.size() && is_shared_prefix_blob(c.rows[k].blob.get())) ++k;
+                    c.rows.resize(k);
+                }
             }
             cur().stamp = clock_;
             return at;
@@ -590,6 +602,65 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         slots_[cur_] = Slot{};
         due_.clear();
+        side_ = false;
+    }
+
+    /// Before the resume() of a side request (GEN side=1: an advisor's, a helper's question that is not part of the
+    /// chat): the conversation in the engine is held whole in RAM, its rows up to its last checkpoint and its
+    /// checkpoints, whatever --conversation-cache-mib says, and the side request reads in an empty slot of its own.
+    /// The next prompt that starts like the held conversation goes on from its checkpoint and is not read again.
+    /// One conversation is held at a time: holding a new one lets the one before go.  A side request right after
+    /// another (the engine holds the first one's nothing) leaves the held one as it is.  False: nothing is held,
+    /// because there is nothing to hold or no memory for its rows; the side request then reads as any other does.
+    bool hold_for_side() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        const Clock::time_point t0 = Clock::now();
+        side_ = true;
+        Slot& s = cur();
+        if (s.side_held) return true;   // (not reached: the slot is left as soon as it is held)
+        if (s.seq.empty()) {
+            for (const Slot& o : slots_)
+                if (o.side_held) return true;
+            return false;
+        }
+        for (size_t i = 0; i < slots_.size(); ++i)
+            if (i != cur_ && slots_[i].side_held) slots_[i] = Slot{};
+        if (s.marks.empty()) return false;
+        const int64_t end = s.marks.back().pos, from = saved(s);
+        if constexpr (detail::HasPrepareSaveRows<E>::value) {
+            if (from < end && !e_.prepare_save_rows(end)) {
+                say("side request: not held (no room for the rows)", end, t0, slots_.size());
+                return false;
+            }
+        }
+        BlobPtr b;
+        if (from < end) {
+            b = blob((size_t) (end - from) * e_.row_bytes());
+            if (!b) {
+                say("side request: not held (no memory for the rows)", end, t0, slots_.size());
+                return false;
+            }
+            e_.save_rows(from, end - from, b->data());
+        }
+        cut(s, end);
+        if (b) s.rows.push_back({b, from, end - from, end - from});
+        s.side_held = true;
+        const size_t was = cur_;
+        cur_ = take(was);
+        slots_[cur_] = Slot{};
+        say("side request: held", end, t0, was);
+        return true;
+    }
+
+    /// After the side request: its own sequence and checkpoints go, and the engine is left empty.  The held
+    /// conversation stays where hold_for_side() put it.
+    void end_side() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (!side_) return;
+        side_ = false;
+        if (!cur().side_held) slots_[cur_] = Slot{};
+        due_.clear();
+        e_.reset();
     }
 
     /// A change that makes every held sequence stale (a control-vector switch): forget all of them, not just the
@@ -1490,6 +1561,7 @@ private:
         std::vector<Rows> rows;         // back to back from row 0; a parked conversation has all of its rows
         std::vector<std::pair<uint64_t, uint64_t>> disk_blocks;  // (prefix_key, content_key) of whole 4096-cell blocks on disk
         uint64_t stamp = 0;
+        bool side_held = false;         // held for a side request (hold_for_side()), until a prompt takes it up again
     };
     struct DiskConvEntry {
         uint64_t key = 0;
@@ -3167,6 +3239,7 @@ private:
     std::vector<Checkpoint> due_;   // inside()'s checkpoints, until read() makes them the conversation's
     std::vector<int64_t> after_;    // where the conversation's checkpoints are once that read is done
     int64_t turn_ = -1;             // turn_at()'s place in the prompt being read; -1: none
+    bool side_ = false;             // a side request is in the engine (hold_for_side() .. end_side())
 #if STRATA_POLY_HAVE_DISK_STORE
     std::unique_ptr<DiskConversationStore> disk_;
     std::unique_ptr<PrefaultPool> prefault_;
