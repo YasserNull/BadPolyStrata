@@ -557,6 +557,27 @@ public:
         e_.load_state(s.marks.back().state->data(), at);
         return at;
     }
+    /// The loop guard (loop_guard.hpp): the last checkpoint of the conversation at or before `at` (-1: none), with
+    /// its state in `state` (null: none).  Nothing changes.
+    int64_t last_checkpoint(int64_t at, const uint8_t** state = nullptr) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        const Slot& s = cur();
+        for (size_t i = s.marks.size(); i-- > 0;)
+            if (s.marks[i].pos <= at && s.marks[i].state) {
+                if (state) *state = s.marks[i].state->data();
+                return s.marks[i].pos;
+            }
+        if (state) *state = nullptr;
+        return -1;
+    }
+    /// The loop guard went back: the conversation holds its first `at` tokens again, the engine having been brought
+    /// to `at` (load_state() at a checkpoint at or before it); its checkpoints after `at` go.  read() then takes the
+    /// tokens the engine reads again.
+    void truncate(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        due_.clear();
+        cut(cur(), at);
+    }
     /// The first n tokens of the conversation are the prompt the client sent.
     void prompt_was(int64_t n) {
         std::lock_guard<std::recursive_mutex> lk(m_);

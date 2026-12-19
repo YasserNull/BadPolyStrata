@@ -283,6 +283,29 @@ void reply_checkpoints() {
     check(from >= 685 && from <= 695, "with 3 kept, the last reply checkpoint is still there");
 }
 
+void loop_guard_truncate() {
+    // the loop guard goes back inside a reply: the conversation is cut, the engine comes back from the last
+    // checkpoint before the cut and reads the tokens up to it again, and a follow-up still reuses what stayed
+    CacheOptions o = options(64);
+    o.reply_every = 50;
+    Chat c(o);
+    std::vector<int32_t> a = text(11, 300);
+    c.ask(a, 200);
+    const int64_t at = 420;
+    const uint8_t* state = nullptr;
+    const int64_t mark = c.kept.last_checkpoint(at, &state);
+    check(mark > 300 && mark <= at && state != nullptr, "a reply checkpoint at or before the cut is there");
+    c.e.load_state(state, mark);
+    c.kept.truncate(mark);
+    c.e.eval(a.data() + mark, at - mark);
+    c.kept.read(a.data() + mark, at - mark);
+    std::vector<int32_t> kept_ids(a.begin(), a.begin() + at);
+    check(c.e.holds(kept_ids) && c.kept.seq() == kept_ids, "the engine and the conversation hold the tokens up to the cut");
+    std::vector<int32_t> b = kept_ids + text(12, 30);
+    check(c.ask(b, 3) >= mark, "a follow-up after the cut reuses the conversation");
+    check(c.kept.last_checkpoint(0, &state) == -1 && state == nullptr, "no checkpoint at 0");
+}
+
 void limits() {
     // two slots: a third conversation pushes out the one not used for longest
     Chat c(options(64, 2));
@@ -3731,6 +3754,7 @@ int main() {
         shared_start();
         last_turn();
         reply_checkpoints();
+        loop_guard_truncate();
         limits();
         any_order();
     }
