@@ -401,6 +401,20 @@ void semantic_rows() {
     check(got.period == 8, "its period is 2 blocks", got.period);
 }
 
+void report_lines() {
+    lg::Action a;
+    a.kind = lg::Action::kRewind;
+    a.period = 3;
+    a.span = 12;
+    const int32_t ids[] = {5, 6, 7};
+    check(lg::report_line(a, 40, 9, ids, 3) == "LOOP 40 rewind 3 12 9 0 5,6,7\n", "a rewind's line");
+    a.kind = lg::Action::kPenalize;
+    a.semantic = true;
+    check(lg::report_line(a, 41, 0, ids, 3, 2) == "LOOP 41 bar 3 12 0 1 5,6\n", "a bar's line, ids cut at the cap");
+    a.kind = lg::Action::kStop;
+    check(lg::report_line(a, -1, -1, nullptr, 0) == "LOOP 0 end 3 12 0 1 -\n", "the end's line, no ids");
+}
+
 }  // namespace
 
 int main() {
@@ -418,6 +432,7 @@ int main() {
     holdback();
     settings();
     semantic_rows();
+    report_lines();
     std::printf("loop_guard_test: %d checks passed\n", checks);
     return 0;
 }

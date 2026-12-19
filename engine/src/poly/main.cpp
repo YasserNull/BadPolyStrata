@@ -1289,9 +1289,19 @@ struct Session {
             for (;;) {
                 const lgd::Action a = std::exchange(loop_pending, lgd::Action{});
                 if (a.kind == lgd::Action::kNone) return true;
+                // the LOOP line (loop_guard.hpp report_line): what the guard did, for the server and its client
+                const auto report = [&](const lgd::Action& act, int64_t q_at, int64_t back, const std::vector<int32_t>& h) {
+                    const int64_t p0 = std::max<int64_t>(n, q_at - act.period);
+                    const int64_t p1 = std::min<int64_t>((int64_t) h.size(), q_at);
+                    const std::string line = lgd::report_line(act, q_at - n, back, p1 > p0 ? h.data() + p0 : nullptr,
+                                                              p1 > p0 ? (size_t) (p1 - p0) : 0);
+                    std::fputs(line.c_str(), stdout);
+                    std::fflush(stdout);
+                };
                 if (a.kind == lgd::Action::kStop) {
                     r.finish = "loop";
                     std::fprintf(stderr, "strata-poly: loop guard: the loop held through the budget; the answer ends\n");
+                    report(a, (int64_t) history.size(), 0, history);
                     return false;
                 }
                 const int64_t q = a.anchor;
@@ -1303,6 +1313,7 @@ struct Session {
                 const int64_t cp = kept.last_checkpoint(q - 1, &cst);
                 if (cp > from && cst) from = cp, st = cst;
                 if (from < 0 || !st || (pictures_any && from < n)) {
+                    report(lgd::Action{lgd::Action::kStop, q, a.period, a.span, a.semantic}, q, 0, history);
                     r.finish = "loop";
                     std::fprintf(stderr, "strata-poly: loop guard: a loop at %lld and no point to come back from; the "
                                          "answer ends\n", (long long) q);
@@ -1333,6 +1344,7 @@ struct Session {
                 if (a.kind == lgd::Action::kRewind) guard->rewound(old, history, q, a.period);
                 else guard->penalized(history, q, a.period);
                 loop_counts = guard->counts();
+                report(a, q, (int64_t) dropped, old);
                 std::fprintf(stderr, "strata-poly: loop guard: %s loop, period %d, %d tokens; %s at %lld (%zu tokens back, "
                                      "read again from %lld in %.1f ms)\n", a.semantic ? "an output-row" : "a",
                              a.period, a.span, a.kind == lgd::Action::kRewind ? "went back" : "barred the next token",

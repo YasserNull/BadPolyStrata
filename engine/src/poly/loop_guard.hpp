@@ -598,4 +598,24 @@ private:
     std::deque<int32_t> q_;
 };
 
+/// The stdout line that tells the server what the guard did (terminal/serve/repeat_guard.py reads it), written before
+/// the request's DONE line:
+///   LOOP <at> <rewind|bar|end> <period> <span> <tokens_back> <semantic 0|1> <ids of one copy, comma separated, or ->
+/// `at` counts tokens of the answer (0 is its first), `ids` are at most `cap` tokens of one copy of the loop.
+inline std::string report_line(const Action& a, int64_t at, int64_t back, const int32_t* ids, size_t count,
+                               size_t cap = 256) {
+    const char* kind = a.kind == Action::kRewind ? "rewind" : a.kind == Action::kPenalize ? "bar" : "end";
+    std::string s = "LOOP " + std::to_string(at < 0 ? 0 : at) + " " + kind + " " + std::to_string(a.period) + " " +
+                    std::to_string(a.span) + " " + std::to_string(back < 0 ? 0 : back) + " " + (a.semantic ? "1" : "0") +
+                    " ";
+    const size_t m = ids ? std::min(count, cap) : 0;
+    if (m == 0) s += "-";
+    for (size_t i = 0; i < m; ++i) {
+        if (i) s += ",";
+        s += std::to_string(ids[i]);
+    }
+    s += "\n";
+    return s;
+}
+
 }  // namespace strata::poly::loop_guard
