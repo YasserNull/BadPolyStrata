@@ -1136,6 +1136,7 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         svc = Service(eng, tok, None)
         svc.answer_room = False
         svc.reasoning_loop_recovery = "recover"
+        svc.repeat_guard = False        # this test is about the recovery's retry: the repeat guard would take it first
         pad_sys = "Static system instructions padding. " * 10
         ids = tok.encode(
             "<|im_start|>system\n" + pad_sys + HIGH_EFFORT

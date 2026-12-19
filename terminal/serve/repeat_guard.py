@@ -190,3 +190,103 @@ def rep_tail(gen, guard: RepeatGuard):
             yield Released(tail)
     finally:
         gen.close()
+
+
+# ---- the same idea again in the thinking ----
+
+IDEA_GRAM = 24          # tokens in a passage that counts as seen before
+IDEA_WINDOW = 2000      # the recent thinking the share is taken over, in tokens
+IDEA_SHARE = 0.25       # this share of it inside passages seen three times or more: going round in circles
+IDEA_MIN = 600          # thinking tokens of this pass before a look
+IDEA_EVERY = 128        # thinking tokens between two looks
+IDEA_MAX = 2            # times one reply is taken back this way
+IDEA_HISTORY = 30000    # how far back passages are counted
+
+# The line the thinking goes on with after it is taken back.  It names no subject: it only says that this ground was
+# covered and that the next step should differ.
+IDEA_NOTE = "\n\n(I have already been over this. I will not go through it again; I will try a different approach.)\n\n"
+
+
+class IdeaGuard:
+    """Thinking that goes through the same passages again (the same 24 tokens three times or more, over a quarter of
+    the last 2,000 thinking tokens).  check() gives where the latest round of it began to repeat (its first passage
+    is kept once, the cut is at its next copy), moved back to a line or sentence end: the server takes the thinking
+    back there and goes on with IDEA_NOTE."""
+
+    def __init__(self, gram: int = IDEA_GRAM, window: int = IDEA_WINDOW, share: float = IDEA_SHARE,
+                 least: int = IDEA_MIN, every: int = IDEA_EVERY, most: int = IDEA_MAX):
+        self.gram, self.window, self.share, self.least, self.every, self.most = gram, window, share, least, every, most
+        self.toks: list[int] = []       # this pass's thinking tokens
+        self.at: list[int] = []         # each one's index in the pass's tokens
+        self.since = 0
+        self.cuts = 0
+
+    def new_pass(self):
+        self.toks, self.at, self.since = [], [], 0
+
+    def add(self, t: int, index: int):
+        self.toks.append(t)
+        self.at.append(index)
+        self.since += 1
+
+    def due(self) -> bool:
+        return self.cuts < self.most and self.since >= self.every and len(self.toks) >= self.least
+
+    def check(self, boundary) -> int | None:
+        """The index in the pass's tokens to take the thinking back to, or None.  `boundary(t)` is true for a token
+        whose text holds a newline or ends a sentence."""
+        self.since = 0
+        toks = self.toks[-IDEA_HISTORY:]
+        off = len(self.toks) - len(toks)
+        g = self.gram
+        if len(toks) < max(self.least, 2 * g):
+            return None
+        counts: dict[tuple, int] = {}
+        grams = [tuple(toks[i:i + g]) for i in range(len(toks) - g + 1)]
+        for x in grams:
+            counts[x] = counts.get(x, 0) + 1
+        start = max(0, len(toks) - self.window)
+        covered = [False] * len(toks)
+        for i in range(max(0, start - g + 1), len(grams)):
+            if counts[grams[i]] >= 3:
+                for j in range(i, i + g):
+                    covered[j] = True
+        recent = len(toks) - start
+        if sum(covered[start:]) < self.share * recent:
+            return None
+        # the latest round: back from the end over covered tokens, across gaps shorter than a passage
+        i = len(toks) - 1
+        while i >= 0 and not covered[i]:
+            i -= 1
+        gap = 0
+        first = i
+        while i >= 0:
+            if covered[i]:
+                first, gap = i, 0
+            else:
+                gap += 1
+                if gap >= g:
+                    break
+            i -= 1
+        # the round's first passage was thought once before it went round: keep that copy, cut at the next one
+        # (from the first line start inside it, when one comes within a passage: the cover can begin a little before
+        # a line, on the end of the line before)
+        for m in range(first, min(first + g, len(toks) - 1)):
+            if boundary(toks[m]):
+                first = m + 1
+                break
+        k = first
+        if first < len(grams):
+            head = grams[first]
+            for j in range(first + 1, len(grams)):
+                if grams[j] == head:
+                    k = j
+                    break
+        # to the start of its line or sentence (the token after the last boundary before it)
+        while k > 0 and not boundary(toks[k - 1]):
+            k -= 1
+        self.cuts += 1
+        cut = self.at[off + k]
+        keep = off + k
+        self.toks, self.at = self.toks[:keep], self.at[:keep]
+        return cut

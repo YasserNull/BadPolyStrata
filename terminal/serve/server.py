@@ -383,7 +383,7 @@ def _freeze_val(v):
     except TypeError:
         return (type(v), repr(v))
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
-from serve.repeat_guard import Released, RepeatGuard, rep_tail  # noqa: E402
+from serve.repeat_guard import IDEA_NOTE, IdeaGuard, Released, RepeatGuard, rep_tail  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import models as registry  # noqa: E402
@@ -9711,6 +9711,14 @@ class Service:
             rt = self._reply_tokens = reply_tokens.ReplyTokens(self.tok)
         return rt
 
+    def _ends_line(self, t: int) -> bool:
+        """The token's text holds a newline or ends a sentence (where the repeat guard may take thinking back to)."""
+        try:
+            text = self.tok.decode([t])
+        except Exception:  # noqa: BLE001
+            return False
+        return "\n" in text or text.rstrip().endswith((".", "!", "?"))
+
     def _generate_keeping(self, rt, prompt, max_new, sampling, cancel):
         """engine.generate() with the prompt in the tokens the engine already holds where they spell the same text,
         and the tokens it writes kept for the next prompt.  Nothing here may fail a request: on an error the prompt
@@ -9888,6 +9896,11 @@ class Service:
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+        # the same passages again in the thinking (serve/repeat_guard.py IdeaGuard): taken back with IDEA_NOTE
+        # (not with reasoning_loop_recovery, a config's own choice of what to do with a thinking loop)
+        idea = IdeaGuard() if (self.repeat_guard and thinking and not self.reasoning_loop_recovery
+                               and not getattr(self.engine, "batch", 0) and not emb) else None
+        idea_cut = None
         # strata-poly finds the images' rows by their token; the split engine knows its own (its parser refuses the key: tests/split/test_split_gen_keys.py)
         if emb and getattr(self.engine, "split_engine", False) is not True:
             sampling = {**(sampling or {}), "image_pad": self.embeddings.pad}
@@ -10065,7 +10078,9 @@ class Service:
                         if rep is not None:             # what is held when the pass ends goes out after all
                             gen = rep_tail(gen, rep)
                         recover_prompt = None
-                        rewind_now = False
+                        rewind_now, idea_cut = False, None
+                        if idea is not None:
+                            idea.new_pass()
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         script_unlocked = False                 # auto script_filter unlocked a script mid-reply (#1967)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -10156,6 +10171,10 @@ class Service:
                                                     seg.extend(used)
                                                     if rep is not None:
                                                         rep.passed(used)
+                                                    if idea is not None and field == "reasoning_content":
+                                                        base = len(seg) - len(used)
+                                                        for k_i, tid in enumerate(used):
+                                                            idea.add(tid, base + k_i)
                                                     for tid in used:
                                                         run_len = run_len + 1 if tid == run_tok else 1
                                                         run_tok = tid
@@ -10217,6 +10236,8 @@ class Service:
                                     raw_ids.append(t)
                                     seg.append(t)
                                     thinking_n += parser.state in ("reasoning", "rcall")
+                                    if idea is not None and parser.state == "reasoning":
+                                        idea.add(t, len(seg) - 1)
                                     run_len = run_len + 1 if t == run_tok else 1
                                     run_tok = t
                                     if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
@@ -10357,6 +10378,12 @@ class Service:
                                 if rep is not None and rep.rewound:
                                     rewind_now = True   # a repeat: what is held is dropped, the pass ends here
                                     stop_gen = True
+                                if (not stop_gen and idea is not None and parser.state == "reasoning" and idea.due()
+                                        and parser.clean and not parser.buf and not parser.pending
+                                        and not detok.pending() and (rep is None or not rep.held)):
+                                    idea_cut = idea.check(self._ends_line)
+                                    if idea_cut is not None:
+                                        stop_gen = True     # the thinking goes round: taken back below
                                 if stop_gen:
                                     break
                         except EngineNonFinite:
@@ -10416,6 +10443,24 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if idea_cut is not None and not cancel.is_set() and n < max_new:
+                            # the thinking went over the same passages again: it is taken back to where the latest
+                            # round began, and goes on with a line that says this ground was covered (the text cut out
+                            # was already sent: the client sees the line after it)
+                            note = self.tok.encode(IDEA_NOTE, parse_special=False)
+                            dropped = len(seg) - idea_cut
+                            prompt = list(prompt) + list(seg[:idea_cut]) + list(note)
+                            if dropped > 0:
+                                del raw_ids[len(raw_ids) - dropped:]
+                            raw_ids.extend(note)
+                            with self.status_lock:
+                                st["thinking_takebacks"] = idea.cuts
+                            if trace is not None:
+                                trace["thinking_takebacks"] = idea.cuts
+                            print(f"[strata] the thinking went over the same passages again: taken back {dropped} "
+                                  f"tokens to where that began (repeat guard, {idea.cuts} of {idea.most})", flush=True)
+                            yield "event", Event("reasoning", IDEA_NOTE)
+                            continue
                         if rewind_now and not cancel.is_set() and n < max_new:
                             # the repeat guard: the reply goes on from where the repeat began (the held tokens were
                             # never sent), with the token that began it banned for that one pick

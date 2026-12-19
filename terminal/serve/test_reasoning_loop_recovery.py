@@ -61,6 +61,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = enabled
+        service.repeat_guard = False     # off as a whole: "disabled" means the thinking loop runs untouched
         events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
         return engine, events
 

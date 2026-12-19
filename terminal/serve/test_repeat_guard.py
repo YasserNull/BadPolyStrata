@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.repeat_guard import HOLD, PASS, REWIND, Released, RepeatGuard  # noqa: E402
+from serve.repeat_guard import HOLD, IDEA_NOTE, PASS, REWIND, IdeaGuard, Released, RepeatGuard  # noqa: E402
 from serve.server import IM_END, ByteTokenizer, Service  # noqa: E402
 from serve.server_parts.base import BAN_ONCE_KEY  # noqa: E402
 
@@ -175,3 +175,98 @@ class Service_(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+WORDS = ("alpha bravo cedar delta ember fjord grove harbor iris jasper kelp lumen maple nectar onyx pine quartz "
+         "raven sable tundra umber violet willow xenon yarrow zephyr").split()
+
+
+def sentence(i):
+    # distinct words in a distinct order: no long passage is shared between two of them
+    return " ".join(WORDS[(i * 7 + k * 3) % len(WORDS)] + str(i) for k in range(9)) + ".\n"
+
+
+SENTENCES = [sentence(i) for i in range(12)]
+ROUND = ("Maybe the cache is stale, so the value is old.\nBut the value was set just before, so it is new.\n"
+         "So maybe the cache is stale after all.\n")
+
+
+class Ideas(unittest.TestCase):
+    def boundary(self, t):
+        return t == ord("\n")
+
+    def test_thinking_that_goes_forward_is_left_alone(self):
+        g = IdeaGuard()
+        for i, t in enumerate(ids_of("".join(sentence(i) for i in range(120)))):
+            g.add(t, i)
+            if g.due():
+                self.assertIsNone(g.check(self.boundary))
+
+    def test_going_round_is_cut_at_the_second_copy_at_a_line_start(self):
+        g = IdeaGuard()
+        head = "".join(SENTENCES)
+        text = head + ROUND * 25
+        cut = None
+        for i, t in enumerate(ids_of(text)):
+            g.add(t, i)
+            if g.due():
+                cut = g.check(self.boundary)
+                if cut is not None:
+                    break
+        self.assertIsNotNone(cut)
+        self.assertEqual(cut, len(head) + len(ROUND))     # the first copy of the round stays
+        self.assertEqual(g.cuts, 1)
+        self.assertEqual(len(g.toks), cut)
+
+
+class IdeaEngine:
+    """Thinks forward a little, then goes round the same passages until the prompt ends with IDEA_NOTE."""
+
+    def __init__(self, tok):
+        self.tok, self.max_context, self.info, self.calls = tok, 32768, {}, []
+        self.end = tok.encode(IM_END, parse_special=True)
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.calls.append(list(ids))
+        note = ids_of(IDEA_NOTE)
+        if ids[-len(note):] == note:
+            script = ids_of("A cache key check settles it.\n</think>\n\nThe key was wrong.") + self.end
+        else:
+            script = ids_of("".join(SENTENCES) + ROUND * 25 + "</think>\n\nstuck") + self.end
+        for t in script[:max_new]:
+            if cancel.is_set():
+                return
+            yield t
+
+
+class IdeaService(unittest.TestCase):
+    def test_the_thinking_is_taken_back_and_goes_on_with_the_line(self):
+        tok = ByteTokenizer()
+        e = IdeaEngine(tok)
+        svc = Service(e, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        thinking, content = [], []
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            for kind, x in svc.run(tok.encode("hi"), True, None, 8000, {}, threading.Event()):
+                if kind == "event" and x.kind == "reasoning":
+                    thinking.append(x.text)
+                if kind == "event" and x.kind == "content":
+                    content.append(x.text)
+        self.assertEqual("".join(content).strip(), "The key was wrong.")
+        self.assertIn(IDEA_NOTE, "".join(thinking))
+        self.assertEqual(len(e.calls), 2)
+        # kept: the thinking up to the round's second copy; the cut is right after the sentence's full stop
+        kept = ids_of("".join(SENTENCES) + ROUND)[:-1]
+        second = e.calls[1]
+        self.assertEqual(second[-len(kept) - len(ids_of(IDEA_NOTE)):-len(ids_of(IDEA_NOTE))], kept)
+        self.assertIn("the thinking went over the same passages again", out.getvalue())
+
+    def test_off_the_thinking_runs_as_before(self):
+        tok = ByteTokenizer()
+        e = IdeaEngine(tok)
+        svc = Service(e, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.repeat_guard = False
+        with contextlib.redirect_stdout(io.StringIO()):
+            content = "".join(x.text for kind, x in svc.run(tok.encode("hi"), True, None, 8000, {}, threading.Event())
+                              if kind == "event" and x.kind == "content")
+        self.assertEqual(content.strip(), "stuck")
+        self.assertEqual(len(e.calls), 1)
