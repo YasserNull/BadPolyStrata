@@ -26,7 +26,7 @@ void check(bool ok, const char* what, long long got = 0) {
 }
 
 // a toy vocabulary: words 0..99, then marks
-constexpr int32_t kFence = 100, kPipe = 101, kNl = 102, kSp = 103, kBrace = 104, kV = 110;
+constexpr int32_t kFence = 100, kPipe = 101, kNl = 102, kSp = 103, kBrace = 104, kToolOpen = 105, kToolClose = 106, kV = 110;
 std::vector<uint8_t> classes() {
     return lg::classify(kV, [](int32_t id) -> std::string {
         if (id == kFence) return "```";
@@ -34,6 +34,8 @@ std::vector<uint8_t> classes() {
         if (id == kNl) return "\n";
         if (id == kSp) return "  ";
         if (id == kBrace) return "}";
+        if (id == kToolOpen) return "<tool_call>";
+        if (id == kToolClose) return "</tool_call>";
         return "w" + std::to_string(id);
     });
 }
@@ -143,6 +145,23 @@ void code_and_tables_are_not_loops() {
         check(feed(g, h, repeat({60}, 40)).at < 0, "a run of 40 of one token is not a loop");
         check(feed(g, h, repeat({60}, 40)).at >= 0, "a run of 80 of one token is");
     }
+}
+
+void tool_calls_are_left_alone() {
+    lg::Config c;
+    c.min_span = 12;
+    c.min_repeats = 3;
+    lg::Guard g(c, classes());
+    std::vector<int32_t> h = {1};
+    g.begin(h);
+    // a file written through a tool call: the same lines many times
+    std::vector<int32_t> toks = {kToolOpen};
+    const std::vector<int32_t> r = repeat({5, 6, 7, kNl}, 40);
+    toks.insert(toks.end(), r.begin(), r.end());
+    toks.push_back(kToolClose);
+    check(feed(g, h, toks).at < 0, "a loop inside a tool call is left alone");
+    // after the call the guard watches again
+    check(feed(g, h, repeat({20, 21}, 20)).at >= 0, "after </tool_call> a loop is found again");
 }
 
 void anchor_walks_back_where_the_model_was_sure() {
@@ -389,6 +408,7 @@ int main() {
     alternating_loop();
     varied_text_is_not_a_loop();
     code_and_tables_are_not_loops();
+    tool_calls_are_left_alone();
     anchor_walks_back_where_the_model_was_sure();
     min_anchor_keeps_sent_tokens();
     black_dot_scope_and_expiry();

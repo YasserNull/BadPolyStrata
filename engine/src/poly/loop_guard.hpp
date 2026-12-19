@@ -131,6 +131,8 @@ enum Cls : uint8_t {
     kNewline = 2,   ///< has a newline
     kFence = 4,     ///< has ``` (opens or closes a fenced block)
     kPipe = 8,      ///< has '|' (a Markdown table cell)
+    kToolOpen = 16,    ///< has <tool_call> (a tool call opens: the guard leaves its arguments alone)
+    kToolClose = 32,   ///< has </tool_call>
 };
 
 /// The classes of every token, from its text.  `text(id)` gives the token's bytes ("" for none).
@@ -147,6 +149,8 @@ inline std::vector<uint8_t> classify(int n_vocab, const std::function<std::strin
         if (s.find('\n') != std::string::npos) k |= kNewline;
         if (s.find("```") != std::string::npos) k |= kFence;
         if (s.find('|') != std::string::npos) k |= kPipe;
+        if (s.find("</tool_call>") != std::string::npos) k |= kToolClose;
+        else if (s.find("<tool_call>") != std::string::npos) k |= kToolOpen;
         c[(size_t) id] = k;
     }
     return c;
@@ -205,6 +209,12 @@ public:
         if (!cfg_.on || stopped_) return {};
         push(pos, tok, gap);
         expire(pos);
+        // a tool call's arguments are the model's own words for a program (a file, a command): a rewind or a
+        // freer pick there breaks the call, so inside one the guard only watches
+        if (!tool_.empty() && tool_.back()) {
+            sem_found_ = Action{};
+            return {};
+        }
         if (cooldown_ > 0) {
             --cooldown_;
             return {};
@@ -352,6 +362,7 @@ private:
         gap_.resize(i);
         fence_.resize(i);
         line_pipe_.resize(i);
+        tool_.resize(i);
         toks_.push_back(tok);
         gap_.push_back(gap);
         const uint8_t c = cls(tok);
@@ -360,6 +371,9 @@ private:
         // a table line: a '|' since the last newline (or on the token itself)
         const bool prev_pipe = i > 0 && line_pipe_[i - 1] && !(cls(toks_[i - 1]) & kNewline);
         line_pipe_.push_back((prev_pipe || (c & kPipe)) ? 1 : 0);
+        // inside a tool call: from <tool_call> to </tool_call>, both included
+        const bool was_tool = i > 0 && tool_[i - 1] && !(cls(toks_[i - 1]) & kToolClose);
+        tool_.push_back((was_tool || (c & (kToolOpen | kToolClose))) ? 1 : 0);
         // the runs, one per period
         const int P = cfg_.max_period;
         if ((int) run_.size() != P + 1) run_.assign((size_t) P + 1, 0);
@@ -372,6 +386,7 @@ private:
         gap_.clear();
         fence_.clear();
         line_pipe_.clear();
+        tool_.clear();
         run_.assign((size_t) cfg_.max_period + 1, 0);
         sem_.clear();
         sem_sum_.clear();
@@ -482,7 +497,7 @@ private:
         b.from = cur_from_;
         b.v.resize((size_t) n);
         const size_t i_tok = (size_t) (pos - start_);
-        b.structured = i_tok < fence_.size() && (fence_[i_tok] || line_pipe_[i_tok]);
+        b.structured = i_tok < fence_.size() && (fence_[i_tok] || line_pipe_[i_tok] || tool_[i_tok]);
         for (int i = 0; i < n; ++i) b.v[(size_t) i] = cur_block_[(size_t) i] / (float) cur_n_ - sem_mean_[(size_t) i];
         std::fill(cur_block_.begin(), cur_block_.end(), 0.f);
         cur_n_ = 0;
@@ -530,7 +545,7 @@ private:
     int64_t start_ = 0;
     std::vector<int32_t> toks_;
     std::vector<float> gap_;
-    std::vector<uint8_t> fence_, line_pipe_;
+    std::vector<uint8_t> fence_, line_pipe_, tool_;
     std::vector<int> run_;
     std::vector<Dot> dots_;
     int level_ = 0;
