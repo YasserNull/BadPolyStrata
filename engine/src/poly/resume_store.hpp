@@ -640,8 +640,8 @@ public:
     }
 
     // The limits of the folder: records older than the days go first, then the least recently written until the count
-    // and the size are inside them.  `keep` (the record being written) never goes.
-    void prune(int keep) {
+    // and the size are inside them.  `keep` (the record being written) never goes; returns where it is after.
+    int prune(int keep) {
         const int64_t now = unix_now();
         std::vector<size_t> order;
         for (size_t i = 0; i < recs_.size(); ++i) order.push_back(i);
@@ -661,14 +661,17 @@ public:
             }
         }
         std::vector<Record> left;
+        int kept_at = -1;
         for (size_t i = 0; i < recs_.size(); ++i) {
             if (!gone[i]) {
+                if ((int) i == keep) kept_at = (int) left.size();
                 left.push_back(std::move(recs_[i]));
                 continue;
             }
             remove_record(recs_[i]);
         }
         recs_ = std::move(left);
+        return kept_at;
     }
 
     // Removes a record's folder: only a c-<16 hex> folder right inside the store's own folder.
@@ -704,5 +707,136 @@ private:
     uint64_t binds_ = 0, row_ = 0, state_ = 0;
     std::vector<Record> recs_;
 };
+
+// ---- reading back and writing a checkpoint, for any engine (main.cpp's Session, the test's fake) ----
+//
+// E: size_t row_bytes(), state_bytes(); void reset(); save_rows(first, n, dst); load_rows(src, from, count, first, n);
+//    save_state(dst); load_state(src, pos).   K (Conversations): leave(); adopt_restored(seq, prompt, state).
+
+// A record of `st` that gets the prompt `ids` further than memory (`mem_reach`) by more than `min_gain` tokens becomes
+// the conversation in the engine: its rows up to its deepest state that the prompt shares, then that state.  Returns
+// the tokens read back; 0: none.  A state that fails its hash is dropped from the record; a chunk that does leaves the
+// engine empty and the record goes (the prompt is then read from its start, as without a store).
+template<class E, class K>
+int64_t restore(Store& st, E& e, K& kept, const std::vector<int32_t>& ids, int64_t mem_reach, int64_t min_gain, FILE* log,
+                uint64_t* bytes_read = nullptr) {
+    const Store::Pick p = st.best(ids);
+    if (p.rec < 0 || p.pos <= mem_reach + min_gain) return 0;
+    Record& r = st.at((size_t) p.rec);
+    const StateRef ref = r.states[(size_t) p.state];
+    std::vector<uint8_t> state(e.state_bytes());
+    if (!read_at(r.state_path(ref.slot), 0, state.data(), state.size()) || hash64(state.data(), state.size()) != ref.hash) {
+        if (log) std::fprintf(log, "strata-poly: resume store: the state at %lld of %s fails its hash; not used\n",
+                              (long long) ref.pos, r.dir.string().c_str());
+        r.states.erase(r.states.begin() + p.state);
+        return 0;
+    }
+    // from here the engine holds the record's conversation, or none (as after a RESTORE whose file is damaged)
+    kept.leave();
+    e.reset();
+    const size_t row = e.row_bytes();
+    std::vector<uint8_t> buf;
+    uint64_t bytes = state.size();
+    for (size_t k = 0; k < r.chunks.size(); ++k) {
+        const Chunk& c = r.chunks[k];
+        if (c.first >= p.pos) break;
+        int64_t end = std::min<int64_t>(c.first + c.count, p.pos);
+        if (k + 1 < r.chunks.size()) end = std::min<int64_t>(end, r.chunks[k + 1].first);   // later chunks hold the rest
+        if (end <= c.first) continue;
+        buf.resize((size_t) c.count * row);
+        if (!read_at(r.rows_path(), c.off, buf.data(), buf.size()) || hash64(buf.data(), buf.size()) != c.hash) {
+            if (log) std::fprintf(log, "strata-poly: resume store: a chunk of %s fails its hash; the record goes and the "
+                                       "prompt is read from its start\n", r.dir.string().c_str());
+            e.reset();
+            kept.leave();
+            st.drop(p.rec);
+            return 0;
+        }
+        e.load_rows(buf.data(), c.first, c.count, c.first, end - c.first);
+        bytes += buf.size();
+    }
+    e.load_state(state.data(), p.pos);
+    kept.adopt_restored(std::vector<int32_t>(ids.begin(), ids.begin() + (std::ptrdiff_t) p.pos),
+                        std::min<int64_t>(r.prompt_n, p.pos), state.data());
+    if (bytes_read) *bytes_read = bytes;
+    return p.pos;
+}
+
+// What one request's checkpoints share: the record they write, the request's id and prompt.
+struct Writing {
+    int rec = -1;
+    std::string req;
+    int64_t prompt_n = 0;
+    bool full_said = false;
+};
+
+enum class Wrote { ok, skipped, stop };
+
+// A checkpoint: the engine holds `ids`' first `pos` tokens (ids has at least one more: the token picked and not read
+// yet, or the rest of a prompt).  The rows not yet in the record go to its rows file now, in pieces of `piece` bytes;
+// the state and the meta go to the writer's thread.  `wait`: wait for the writer's last job (the prompt's end, the
+// answer's end); without it a checkpoint is skipped while that job runs.  stop: this request writes no more.
+template<class E>
+Wrote checkpoint(Store& st, Writer& w, E& e, int64_t pos, const std::vector<int32_t>& ids, uint32_t kind, bool wait,
+                 Writing& wr, size_t piece, FILE* log) {
+    const Options& o = st.options();
+    if (pos < 1 || (int64_t) ids.size() <= pos) return Wrote::skipped;
+    if (!wait && w.busy()) return Wrote::skipped;
+    const size_t row = e.row_bytes(), state_n = e.state_bytes();
+    std::string why;
+    if (wr.rec < 0) {
+        wr.rec = st.attach(ids, wr.prompt_n, wr.req);
+        if (wr.rec < 0) {
+            if (log) std::fprintf(log, "strata-poly: resume store: cannot make a record in %s; this request writes none\n",
+                                  st.root().string().c_str());
+            return Wrote::stop;
+        }
+        wr.rec = st.prune(wr.rec);
+    }
+    Record& r = st.at((size_t) wr.rec);
+    if (r.rows > pos) Store::cut(r, pos);
+    const uint64_t need = (uint64_t) (pos - r.rows) * row + state_n + ((uint64_t) std::max<int64_t>(o.free_mib, 0) << 20);
+    if (st.free_bytes() < need) {
+        if (log && !wr.full_said)
+            std::fprintf(log, "strata-poly: resume store: the disk of %s has no room for a checkpoint and %lld MiB free; "
+                              "none is written\n", st.root().string().c_str(), (long long) o.free_mib);
+        wr.full_said = true;
+        return Wrote::skipped;
+    }
+    if (wait) w.wait_idle();   // the rows file and the slots are this thread's again
+    const int64_t per = std::max<int64_t>((int64_t) (piece / std::max<size_t>(row, 1)), 1);
+    std::vector<uint8_t> buf;
+    for (int64_t first = r.rows; first < pos; first += per) {
+        const int64_t m = std::min(per, pos - first);
+        buf.resize((size_t) m * row);
+        e.save_rows(first, m, buf.data());
+        if (!st.append_rows(r, first, m, buf.data(), why)) {
+            if (log) std::fprintf(log, "strata-poly: resume store: %s; this request writes no more\n", why.c_str());
+            return Wrote::stop;
+        }
+    }
+    r.ids = ids;
+    Job j;
+    j.dir = r.dir;
+    j.rows = r.rows_path();
+    j.fsync = o.fsync;
+    const uint32_t slot = Store::victim(r);
+    r.states.erase(std::remove_if(r.states.begin(), r.states.end(), [&](const StateRef& x) { return x.slot == slot; }),
+                   r.states.end());
+    j.state_slot = (int) slot;
+    j.state = w.buffer(state_n);
+    e.save_state(j.state.data());
+    r.states.push_back({slot, kind, pos, hash64(j.state.data(), j.state.size())});
+    if (kind == kEnd && !st.compact(r, j.remove, why) && log)
+        std::fprintf(log, "strata-poly: resume store: %s; the rows file stays as it is\n", why.c_str());
+    r.updated = unix_now();
+    r.disk_bytes = r.file_end + 3 * (uint64_t) state_n;
+    j.meta = encode_meta(r);
+    if (!w.put(std::move(j), wait)) {
+        r.states.pop_back();   // the writer took a job meanwhile: this state was never written, the meta must not name it
+        return Wrote::skipped;
+    }
+    return Wrote::ok;
+}
 
 }  // namespace strata::poly::resume

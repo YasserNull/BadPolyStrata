@@ -234,8 +234,9 @@ void limits() {
     st.at(0).updated = rs::unix_now() - 8 * 86400;   // past the days
     std::vector<fs::path> dirs;
     for (size_t k = 0; k < st.size(); ++k) dirs.push_back(st.at(k).dir);
-    st.prune(1);   // the one being written stays
+    const int at = st.prune(1);   // the one being written stays
     check(st.size() == 2, "the count comes down to keep", (long long) st.size());
+    check(at == 0 && st.at(0).dir == dirs[1], "and prune says where it is now", at);
     check(!fs::exists(dirs[0]), "the old one went");
     check(fs::exists(dirs[1]), "the one being written stayed although it is older");
     check(fs::exists(dirs[3]) && !fs::exists(dirs[2]), "then the least recently written went");

@@ -5,6 +5,7 @@
 #include "conversations.hpp"
 #include "checkpoint_dtype.hpp"
 #include "shared_prefix_writer.hpp"
+#include "resume_store.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -1052,6 +1053,76 @@ void disk_env_vars_and_prefault() {
 
 }  // namespace
 #endif
+
+// The resume store (resume_store.hpp) through Conversations: a conversation's checkpoint written, the process gone, a
+// new one that reads it back and goes on from it as if it had read the prompt; a damaged state is not used.
+void resume_store_round_trip() {
+    namespace rs = strata::poly::resume;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("conversations_test-resume-" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    rs::Options ro;
+    ro.fsync = false;
+    std::vector<int32_t> said;   // the tokens the first process held, and the one picked after them
+    {
+        Chat c(options(0));
+        std::vector<int32_t> a = text(3, 300);
+        check(c.ask(a, 20) == 0, "resume store: the first conversation is read");
+        said = c.kept.seq();
+        said.push_back(424242);   // picked, not read
+        rs::Store st(dir, ro, 77, c.e.row_bytes(), c.e.state_bytes());
+        std::string why;
+        check(st.open(why), "resume store: the folder opens");
+        rs::Writer w;
+        rs::Writing wr;
+        wr.req = "req-a";
+        wr.prompt_n = 300;
+        check(rs::checkpoint(st, w, c.e, c.e.at, said, rs::kEnd, true, wr, 1000, nullptr) == rs::Wrote::ok,
+              "resume store: a checkpoint is written");
+        w.wait_idle();
+        check(w.failures() == 0 && st.at(0).chunks.size() > 1, "resume store: in pieces, with no failure");
+    }
+    {
+        Chat c(options(0));   // a new process: nothing in memory
+        rs::Store st(dir, ro, 77, c.e.row_bytes(), c.e.state_bytes());
+        std::string why;
+        check(st.open(why) && st.size() == 1, "resume store: the new process finds the record");
+        check(st.find_request("req-a") == 0, "resume store: by its request id");
+        std::vector<int32_t> next = said + text(9, 40);   // the next turn goes on from all of it
+        const int64_t got = rs::restore(st, c.e, c.kept, next, c.kept.max_reach(next), 0, nullptr);
+        check(got == (int64_t) said.size() - 1, "resume store: read back up to its state");
+        check(c.e.holds(std::vector<int32_t>(said.begin(), said.end() - 1)), "resume store: the engine holds what was read");
+        std::vector<int32_t> cur = next;
+        check(c.ask(cur, 3) == got, "resume store: the next request goes on from it");
+        check(c.e.holds(cur), "resume store: and the engine holds what reading it all would give");
+        // a prompt that parts before the state gets nothing from the record
+        std::vector<int32_t> other = text(3, 100) + text(77, 30);
+        check(st.best(other).rec < 0, "resume store: no state for a prompt that parts before it");
+    }
+    {
+        // a damaged state: not used, the prompt is read as without a store
+        Chat c(options(0));
+        rs::Store st(dir, ro, 77, c.e.row_bytes(), c.e.state_bytes());
+        std::string why;
+        check(st.open(why), "resume store: opens again");
+        const rs::StateRef ref = st.at(0).states.back();
+        {
+            std::fstream f(st.at(0).state_path(ref.slot), std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(0);
+            f.put('X');
+        }
+        std::vector<int32_t> next = said + text(9, 5);
+        check(rs::restore(st, c.e, c.kept, next, 0, 0, nullptr) == 0, "resume store: a damaged state is not read");
+        check(st.at(0).states.empty(), "resume store: and is dropped from the record");
+        std::vector<int32_t> cur = next;
+        check(c.ask(cur, 2) == 0 && c.e.holds(cur), "resume store: the prompt is read from its start");
+        // another engine (binds) never reads it
+        rs::Store other(dir, ro, 78, c.e.row_bytes(), c.e.state_bytes());
+        check(other.open(why) && other.best(next).rec < 0, "resume store: another engine's record is not read");
+    }
+    fs::remove_all(dir, ec);
+}
 
 void best_reach_cases() {
     // (1) --prompt-cache 0 (checkpoints=0): cur_ reaches only strict continuations, never shorter branches.
@@ -3868,6 +3939,7 @@ int main() {
     resident_pin_skips_spill_and_respects_budget();
     evict_to_ram_budget_cases();
     best_reach_cases();
+    resume_store_round_trip();
     auto_shared_prefix();
     auto_shared_prefix_cow();
     auto_shared_prefix_cow_disk_seam();

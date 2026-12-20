@@ -715,6 +715,25 @@ public:
         s.stamp = ++clock_;
     }
 
+    /// The engine holds `seq`'s rows and the state at its end, read back from the resume store (resume_store.hpp)
+    /// after leave() and a reset: it becomes the conversation, with a checkpoint at its end holding `state` (a copy),
+    /// so the loop guard and a follow-up that leaves the answer part way can come back to it.  False: no memory for
+    /// the checkpoint; the conversation is the engine's all the same, without one.
+    bool adopt_restored(std::vector<int32_t> seq, int64_t prompt, const uint8_t* state) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        Slot& s = cur();
+        s = Slot{};
+        s.seq = std::move(seq);
+        s.prompt = std::min<int64_t>(std::max<int64_t>(prompt, 0), len(s));
+        s.stamp = ++clock_;
+        if (o_.checkpoints < 1 || len(s) < 1 || !state) return o_.checkpoints < 1;
+        const BlobPtr b = blob(e_.state_bytes());
+        if (!b) return false;
+        std::memcpy(b->data(), state, e_.state_bytes());
+        s.marks.push_back({len(s), b});
+        return true;
+    }
+
     // A session file's part of the conversation in the engine, to come back to in another run of the engine
     // (SAVE and RESTORE in main.cpp, which bind the file to the model and hash it).  The bytes, in order: a Saved,
     // the tokens, each checkpoint's position and state with the state at the conversation's end as the last,

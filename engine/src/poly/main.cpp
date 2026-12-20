@@ -33,6 +33,7 @@
 #include "../jasosa/trials.hpp"   // --trials FILE: many trials of one run in one process
 #include "../jasosa/serve.hpp"   // --serve: the JASOSA line, the spy and notes for one request
 #include "ban_once.hpp"   // GEN ban_once=ID: the repeat guard's one-step ban
+#include "resume_store.hpp"   // CKPT_DIR / --resume-*: the conversation on disk while an answer is written
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -633,6 +634,7 @@ struct CacheFlags {
     std::string conv_cache_dir;      // --conversation-cache-dir: optional disk spill tier for parked conversations
     long long conv_cache_disk_mib = -1;   // --conversation-cache-disk-mib: -1 unset (defaults to 2048 when dir set)
     std::string shared_prefix_dir;   // --shared-prefix-dir: persistent disk cache for auto-captured shared prefixes
+    strata::poly::resume::Options resume;   // --resume-*: the resume store (resume_store.hpp)
 };
 
 // The model as the spy's files name it: arch, layers, width, vocabulary and the weights' size.
@@ -728,6 +730,18 @@ struct Session {
     int batch_mtp_cap = 0;                // --batch-mtp-cap / STRATA_POLY_BATCH_MTP_CAP (0 = auto row budget cap)
     uint64_t draw_round_ctr = 0;          // monotonic counter for DFlash2/DMTP/MTP Philox stream
 
+    // The resume store (resume_store.hpp): the conversation on disk while an answer is written, so a prompt that goes
+    // on from where the engine or the server stopped reads only what came after the last checkpoint.  A request writes
+    // to the folder its CKPT_DIR line named, and only then.
+    strata::poly::resume::Options resume_opt;
+    std::unique_ptr<strata::poly::resume::Writer> resume_writer;
+    std::vector<std::unique_ptr<strata::poly::resume::Store>> resume_stores;   // the folders named so far, opened once
+    strata::poly::resume::Store* resume_store = nullptr;   // this request's; null: it writes and reads none
+    strata::poly::resume::Writing resume_w;   // this request's record, id and prompt
+    int64_t resume_last_pos = 0;          // where its last checkpoint was
+    Clock::time_point resume_last_t{};
+    bool resume_prompt_done = false;      // the checkpoint at the end of its prompt is taken
+
     // Declared strictly AFTER `kept` so ~Session() drains and joins the async disk writers BEFORE `kept` is destroyed.
     struct ConvDiskStopper {
         std::shared_ptr<ConvWriter> w;
@@ -736,6 +750,49 @@ struct Session {
         }
     } conv_disk_stopper;
     strata::poly::SharedPrefixDiskWriterT<strata::core::SessionHasher> shared_prefix_writer;
+
+    // ---- the resume store ----
+
+    // The store of folder `dir`, opened (made, its records read) the first time a request names it.  Null, with why:
+    // the store is off or the folder cannot be used.
+    strata::poly::resume::Store* resume_open(const std::string& dir, std::string& why) {
+        namespace rs = strata::poly::resume;
+        if (!resume_opt.on) return why = "the resume store is off (--resume-store off)", nullptr;
+        const std::filesystem::path p = session_path(dir);
+        for (const auto& st : resume_stores)
+            if (st->root() == p) return st.get();
+        auto st = std::make_unique<rs::Store>(p, resume_opt, session_binds(engine), engine.row_bytes(), engine.state_bytes());
+        if (!st->open(why)) return nullptr;
+        if (!resume_writer) resume_writer = std::make_unique<rs::Writer>();
+        resume_stores.push_back(std::move(st));
+        return resume_stores.back().get();
+    }
+
+    // A request starts: `store` is the folder its CKPT_DIR named (null: none, or a request the store does not take).
+    void resume_begin(strata::poly::resume::Store* store, std::string req, int64_t prompt_n) {
+        resume_store = store;
+        resume_w = strata::poly::resume::Writing{};
+        resume_w.req = std::move(req);
+        resume_w.prompt_n = prompt_n;
+        resume_last_pos = 0;
+        resume_last_t = Clock::now();
+        resume_prompt_done = false;
+    }
+    void resume_end() { resume_store = nullptr; }
+
+    // Before kept.resume(ids): a record of this request's folder that gets the prompt further than memory does, by at
+    // least min_gain tokens, becomes the conversation in the engine (resume::restore()).  Returns the tokens read back.
+    int64_t resume_restore(const std::vector<int32_t>& ids) {
+        if (!resume_store) return 0;
+        const Clock::time_point t0 = Clock::now();
+        uint64_t bytes = 0;
+        const int64_t got = strata::poly::resume::restore(*resume_store, engine, kept, ids, kept.max_reach(ids),
+                                                          resume_opt.min_gain, stderr, &bytes);
+        if (got > 0)
+            std::fprintf(stderr, "strata-poly: resume store: %lld tokens read back from disk (%llu MiB) in %.0f ms\n",
+                         (long long) got, (unsigned long long) (bytes >> 20), ms_since(t0));
+        return got;
+    }
 
     void drain_completed_prefix_saves() {
         for (const auto& done : shared_prefix_writer.take_completed()) {
@@ -788,6 +845,7 @@ struct Session {
                               : (f.conv_cache_disk_mib > 0 ? f.conv_cache_disk_mib
                                                            : (long long) strata::poly::kConvDefaultDiskMib)),
           shared_prefix_dir(f.shared_prefix_dir),
+          resume_opt(f.resume),
           conv_disk_stopper{conv_disk_writer} {}
 
     static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t cd_binds, uint64_t sp_binds,
@@ -1027,6 +1085,7 @@ struct Session {
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
+        if (resume_store && pictures.at.empty()) resume_restore(ids);   // a record on disk that gets further than memory
         r.resume = kept.resume(ids);
         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
         if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
@@ -2266,6 +2325,19 @@ bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
     return !out.empty();
 }
 
+// GEN resume_req=<id>: the request's id for the resume store's record (letters, digits, - and _; at most 64).
+std::string gen_resume_req(const std::string& line) {
+    const size_t at = line.find(" resume_req=");
+    if (at == std::string::npos) return {};
+    std::string id;
+    for (size_t i = at + 12; i < line.size() && line[i] != ' '; ++i) {
+        const char c = line[i];
+        if (!(std::isalnum((unsigned char) c) || c == '-' || c == '_') || id.size() >= 64) return {};
+        id += c;
+    }
+    return id;
+}
+
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
                std::vector<uint64_t>& img_keys, int& req_cvec, const std::vector<int32_t>* bin_ids = nullptr) {
@@ -3278,7 +3350,7 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d sessions=1 forget=1 vision_shm=1 bin_tok=1 logit_bias=1 ban_once=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "jasosa=1 jasosa_model=0x%016llx engine=" STRATA_VERSION,
+                "jasosa=1 jasosa_model=0x%016llx resume=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -3288,7 +3360,8 @@ int serve(Session& ss) {
                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
-                (unsigned long long) jasosa_model(engine).model_id);   // JASOSA lines (jasosa/serve.hpp), records of this model
+                (unsigned long long) jasosa_model(engine).model_id,   // JASOSA lines (jasosa/serve.hpp), records of this model
+                ss.resume_opt.on && slots.empty() ? 1 : 0);   // CKPT_DIR / CKPT_FIND (resume_store.hpp)
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
@@ -3310,6 +3383,8 @@ int serve(Session& ss) {
     // JASOSA line: the spy, notes and trace for the next GEN alone (jasosa/serve.hpp); the vocabulary is read once
     std::optional<strata::poly::jasosa::ServeJasosa> jas_next;
     std::shared_ptr<const strata::poly::jasosa::Vocab> jas_vocab;
+    // CKPT_DIR line: the resume store's folder for the next GEN alone (null: none)
+    strata::poly::resume::Store* ckpt_next = nullptr;
     // the experts' use (--expert-profile): as if it was last saved long ago, so that the first answer saves it
     Clock::time_point saved = Clock::now() - std::chrono::milliseconds((long long) kProfileSaveMs);
     const auto writing = [&] {
@@ -4187,6 +4262,43 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        // CKPT_DIR <folder>: the resume store's folder (resume_store.hpp) for the next GEN, which writes its
+        // checkpoints there and reads a record of it back when one gets its prompt further than memory does.
+        // CKPT ok <records> | CKPT off <why>: a refusal costs the request nothing, it runs without a store.
+        if (line.rfind("CKPT_DIR ", 0) == 0) {
+            std::string dir = line.substr(9);
+            while (!dir.empty() && (dir.back() == '\r' || dir.back() == ' ')) dir.pop_back();
+            std::string why;
+            ckpt_next = !slots.empty() ? (why = "not with --batch", nullptr) : ss.resume_open(dir, why);
+            if (ckpt_next) std::printf("CKPT ok %zu\n", ckpt_next->size());
+            else {
+                for (char& c : why)
+                    if (c == '\n' || c == '\r') c = ' ';
+                std::printf("CKPT off %s\n", why.c_str());
+            }
+            std::fflush(stdout);
+            continue;
+        }
+        // CKPT_FIND <request id>: in the folder of the CKPT_DIR before it, the record a request of that id wrote last.
+        // CKPT_REC <prompt_tokens> <tokens> <id,id,...> (its prompt's tokens, then all its tokens), or CKPT_REC none.
+        if (line.rfind("CKPT_FIND ", 0) == 0) {
+            std::string id = line.substr(10);
+            while (!id.empty() && (id.back() == '\r' || id.back() == ' ')) id.pop_back();
+            const int i = ckpt_next ? ckpt_next->find_request(id) : -1;
+            if (i < 0) {
+                std::printf("CKPT_REC none\n");
+            } else {
+                const strata::poly::resume::Record& rec = ckpt_next->at((size_t) i);
+                std::string out = "CKPT_REC " + std::to_string(rec.prompt_n) + " " + std::to_string(rec.ids.size()) + " ";
+                for (size_t k = 0; k < rec.ids.size(); ++k) {
+                    if (k) out += ',';
+                    out += std::to_string(rec.ids[k]);
+                }
+                std::printf("%s\n", out.c_str());
+            }
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("JASOSA", 0) == 0 && (line.size() == 6 || line[6] == ' ' || line[6] == '\r')) {
             // JASOSA run=F.jssa ... notes=M:W trace=F.jstr log=F.jsonl: for the next GEN.  The files are checked here
             // (they must be of this model), so the GEN that follows does not fail on them.
@@ -4630,6 +4742,16 @@ int serve(Session& ss) {
         // The chat in the engine is held in RAM for it and comes back for the chat's next turn, not read again; the
         // side request's own sequence goes when it ends.  Not for a batch slot's admission nor a prefill=1 request.
         const bool side = s.side && admit < 0 && !req_prefill_only;
+        // the resume store: for a plain request of the conversation (not a side question, a prefill, a batch slot's,
+        // the spy's or one with pictures), in the folder its CKPT_DIR named
+        struct ResumeEnd {
+            Session& ss;
+            ~ResumeEnd() { ss.resume_end(); }
+        } resume_end{ss};
+        ss.resume_begin(!side && admit < 0 && slots.empty() && !req_prefill_only && !jreq && pictures.at.empty() ? ckpt_next
+                                                                                                              : nullptr,
+                        gen_resume_req(line), n);
+        ckpt_next = nullptr;
         try {
             if (side) ss.kept.hold_for_side();
             if (ahead) {
@@ -5359,6 +5481,16 @@ void usage() {
                  "  --reply-checkpoint-every N   a checkpoint every N tokens of a reply as it is written, so a\n"
                  "                         follow-up that leaves the reply part way reads only from the last one\n"
                  "                         (default 0 = none; each counts among the --prompt-cache ones)\n"
+                 "  --resume-store on|off --serve: the resume store, the conversation on disk while an answer is\n"
+                 "                         written, in the folder a request's CKPT_DIR line names (default on;\n"
+                 "                         nothing is written for a request without one)\n"
+                 "  --resume-every-sec S   a checkpoint every S seconds of an answer (default 10, 30 on Android;\n"
+                 "                         0 = only at a prompt's end and an answer's end)\n"
+                 "  --resume-min-tokens N  and only once the answer has gone N tokens further (default 128)\n"
+                 "  --resume-fsync 0|1     flush each checkpoint to the disk before its meta names it (default 1)\n"
+                 "  --resume-keep N        conversations a folder keeps (default 4)\n"
+                 "  --resume-mib N         a folder's size at most (default 8192)\n"
+                 "  --resume-days N        a conversation not written for N days goes (default 7)\n"
                  "  --conversation-cache-mib N   RAM for parked conversations, so that several can take turns\n"
                  "                         without being read again (default 0 = off; auto: 40%% of the RAM free\n"
                  "                         once loaded, above the floor below, at most 8192)\n"
@@ -6184,6 +6316,17 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
         else if (a == "--prompt-cache-every") cache.o.every = std::atoll(val());
         else if (a == "--reply-checkpoint-every") cache.o.reply_every = std::atoll(val());
+        else if (a == "--resume-store") {
+            const std::string v = val();
+            if (v != "on" && v != "off") throw std::runtime_error("--resume-store: on or off");
+            cache.resume.on = v == "on";
+        }
+        else if (a == "--resume-every-sec") cache.resume.every_sec = std::max(0.0, std::atof(val()));
+        else if (a == "--resume-min-tokens") cache.resume.min_tokens = std::max<long long>(1, std::atoll(val()));
+        else if (a == "--resume-fsync") cache.resume.fsync = std::atoi(val()) != 0;
+        else if (a == "--resume-keep") cache.resume.keep = std::max(1, std::atoi(val()));
+        else if (a == "--resume-mib") cache.resume.mib = std::max<long long>(0, std::atoll(val()));
+        else if (a == "--resume-days") cache.resume.days = std::max(0, std::atoi(val()));
         else if (a == "--conversation-cache-mib") {
             const std::string v = val();
             cache.park_auto = v == "auto";
