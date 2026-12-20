@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cctype>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -3366,6 +3367,53 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     return true;
 }
 
+// Ctrl+C in the server's terminal reaches the engine too (one process group), and a service manager's SIGTERM may.
+// The first such signal stops the request that runs, as a STOP does, so its answer's end goes to the resume store; the
+// engine then ends once that request is over and the store's writer has finished (resume_watch()).  A second signal
+// ends the engine at once, as before.
+std::atomic<bool>* g_stop_now = nullptr;        // the request's stop flag (Lines::stop)
+volatile std::sig_atomic_t g_term = 0;          // a signal asked the engine to end
+std::atomic<bool> g_in_request{false};          // a GEN runs
+Session* g_session = nullptr;
+
+extern "C" void on_term_signal(int) {
+    if (g_term) std::_Exit(130);
+    g_term = 1;
+    if (g_stop_now) g_stop_now->store(true);
+}
+
+// Watches for that signal while the engine waits for a request (its read of stdin does not wake for one).
+void resume_watch() {
+    std::thread([] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!g_term || g_in_request.load()) continue;
+            if (g_session && g_session->resume_writer) g_session->resume_writer->wait_idle();
+            std::fprintf(stderr, "strata-poly: asked to end by a signal; the resume store is written, the engine ends\n");
+            std::fflush(stdout);
+            std::fflush(stderr);
+            std::_Exit(0);
+        }
+    }).detach();
+}
+
+void install_term_signals(Session& ss, std::atomic<bool>& stop) {
+    g_session = &ss;
+    g_stop_now = &stop;
+#if defined(_WIN32)
+    std::signal(SIGINT, on_term_signal);
+    std::signal(SIGTERM, on_term_signal);
+#else
+    struct sigaction sa {};
+    sa.sa_handler = on_term_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+#endif
+    resume_watch();
+}
+
 int serve(Session& ss) {
     Engine& engine = ss.engine;
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
@@ -3418,6 +3466,7 @@ int serve(Session& ss) {
     _setmode(_fileno(stdin), _O_BINARY);
 #endif
     static Lines lines;   // its thread may still be in a read when this function returns
+    install_term_signals(ss, lines.stop);   // Ctrl+C / SIGTERM: the running answer's end is kept, then the engine ends
     Pictures pictures;    // the engine reads the last request's until the next one's are set
     // JASOSA line: the spy, notes and trace for the next GEN alone (jasosa/serve.hpp); the vocabulary is read once
     std::optional<strata::poly::jasosa::ServeJasosa> jas_next;
@@ -4785,8 +4834,13 @@ int serve(Session& ss) {
         // the spy's or one with pictures), in the folder its CKPT_DIR named
         struct ResumeEnd {
             Session& ss;
-            ~ResumeEnd() { ss.resume_end(); }
+            ~ResumeEnd() {
+                ss.resume_end();
+                g_in_request.store(false);
+            }
         } resume_end{ss};
+        g_in_request.store(true);
+        if (g_term) lines.stop.store(true);   // a signal came between requests: this one ends at once
         ss.resume_begin(!side && admit < 0 && slots.empty() && !req_prefill_only && !jreq && pictures.at.empty() ? ckpt_next
                                                                                                               : nullptr,
                         gen_resume_req(line), n);
