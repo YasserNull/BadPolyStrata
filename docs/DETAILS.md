@@ -1161,6 +1161,45 @@ and in 0.32 s with the file in it, where reading the prompt from its start took 
 last token and wrote the 64 tokens the first engine wrote without a restore. After a file with one bit changed was
 refused, the engine wrote what a new engine writes for the same prompt.
 
+### The resume store (strata-poly)
+
+When the server or the engine stops in the middle of an answer (Ctrl+C, a crash, a power cut), the next request can go
+on from where it stopped instead of reading the whole conversation again. strata-poly keeps the conversation on disk
+while it writes an answer, and a client that asks to go on gets the answer's text so far again, then the rest.
+
+- **Where.** In the folder a request names: `"strata_resume_dir"`, an absolute path that ends in `.hurairah/resume`
+  (hurairah sends the folder of the project it works in), so a project's files stay in that project. `"resume_dir"` in
+  the config is a folder for clients that name none; by default there is none, and such a request keeps nothing. Each
+  conversation is a folder `c-<16 hex>` with a `meta` file, a rows file and up to three state files, readable by
+  their owner only.
+- **When.** When a prompt has been read, every 10 s of an answer (30 s on Android) once it has gone 128 tokens further,
+  and when the answer ends or is stopped. Only what changed is written: the new attention rows (about 20 KiB a token
+  of Qwen3.6 35B-A3B in fp16) and one recurrent state (63 MiB of it). The state and the `meta` are written on a thread
+  of their own and flushed to the disk before the `meta` names them, so a power cut leaves the last whole checkpoint.
+  One hour of answers written without a pause writes about 25 GB with the default 10 s.
+- **Reading back.** A request whose prompt starts like a record, at least 256 tokens further than what the engine holds
+  in memory, takes the record's rows up to its deepest state that the prompt shares, then that state, and reads only
+  the rest. A part that fails its hash is not used, and the prompt is read from its start. A record of another model,
+  engine version or `--kv` is never read.
+- **Going on with an answer.** The reply's first chunk carries `strata_resume_id`. A client whose answer was cut sends
+  the same request again with `"strata_resume": {"id": ..., "reasoning": ..., "content": ...}`: the text it holds. The
+  server asks the engine for that request's record (`CKPT_FIND`), puts the record's answer tokens and the tokens of the
+  client's text past them into the prompt, and sends their text again first; a thinking cut in the middle goes on inside
+  the thinking. The first chunk then carries `strata_resume` (`ok`, `record`, `checkpoint_tokens`, `read_again`).
+  Without a record (another engine, or none written yet) the client's text alone is read.
+- **Stopping.** The first Ctrl+C or SIGTERM that reaches the engine stops the running answer as a STOP does, writes its
+  checkpoint and ends the engine; a second one ends it at once. The server's own STOP + QUIT waits for the last write.
+- **Limits.** Per folder: 4 conversations, 8192 MiB and 7 days; the conversation being written is never removed. A
+  checkpoint leaves 4096 MiB of the disk free.
+- **Settings.** Config keys (each the engine flag of the same name): `"resume_store": false` (`--resume-store off`),
+  `resume_every_sec`, `resume_min_tokens`, `resume_keep`, `resume_mib`, `resume_days`, `"resume_fsync": false`. A
+  state is written as the engine keeps checkpoints: `--checkpoint-dtype bf16` halves it.
+- **Not with** `--batch`, side requests (`"strata_side"`), pictures or a JASOSA run. Not measured on a card yet: the
+  sizes above are the session files' measured ones; the write times depend on the disk.
+- **Protocol.** `CKPT_DIR <folder>` before a GEN (`CKPT ok <records>` or `CKPT off <why>`), GEN keys `resume_req=<id>`
+  and `resume_prompt=<n>`, `CKPT_FIND <id>` (`CKPT_REC <prompt tokens> <tokens> <ids>` or `CKPT_REC none`), and
+  `resume=1` in the `INFO` line.
+
 ### The web page (Monitor, Requests, Images, Experts, About)
 
 Open the server's address in a browser to watch the model. Everything in it runs from the server's own files: no CDN, no
