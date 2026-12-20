@@ -2405,6 +2405,14 @@ class StrataEngine:
         # again.  An engine without it skips the key.  Absent = as before.
         if sampling.get("strata_side") is True:
             keys += " side=1"
+        # the resume store (Service.resume_prepare): this request's id, kept in its record, and, for a request that goes
+        # on with an answer one began, the prompt's own tokens.  An engine without the store skips the keys.
+        rr = sampling.get("_resume_req")
+        if isinstance(rr, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", rr):
+            keys += f" resume_req={rr}"
+        rp = sampling.get("_resume_prompt")
+        if isinstance(rp, int) and not isinstance(rp, bool) and rp >= 0:
+            keys += f" resume_prompt={rp}"
         # "strata_loop_guard": the engine's Repetition Protection for this request (on by default in strata-poly):
         # false / true, or settings such as "min_span=48;holdback=16" (engine/src/poly/loop_guard.hpp).  An engine
         # without it skips the key.  Anything else is not sent.
@@ -4218,6 +4226,9 @@ class StrataEngine:
             self._send_jasosa(job["line"], proc0)
         else:
             job = None
+        rdir = (sampling or {}).get("_resume_dir")
+        if rdir and not prefill_only and embeddings is None and not job and self.can_resume():
+            self.ckpt_dir(rdir, proc0)                   # the resume store's folder for this GEN (Service.resume_prepare)
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -4403,6 +4414,59 @@ class StrataEngine:
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
+
+    def _control_line(self, line: str, answers: tuple, proc0=None, timeout: float = 60.0) -> str:
+        """Writes a control line between requests and returns the engine's answer (the first line that starts with one of
+        `answers`, or ERR ...).  EngineDied when it says nothing in `timeout` or ends."""
+        proc0 = proc0 or self.proc
+        wlock = getattr(self, "wlock", None)
+        with (wlock if wlock is not None else contextlib.nullcontext()):
+            proc0.stdin.write(line + "\n")
+            proc0.stdin.flush()
+        deadline = time.time() + timeout
+        what = line.split(" ", 1)[0]
+        while True:
+            try:
+                got = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied(f"the engine did not answer the {what} line") from None
+            if got is None:
+                raise EngineDied("the engine ended")
+            got = got.strip()
+            if got.startswith(answers) or got.startswith("ERR"):
+                return got
+            if time.time() > deadline:
+                raise EngineDied(f"the engine did not answer the {what} line")
+
+    def can_resume(self) -> bool:
+        """The engine keeps a resume store (engine/src/poly/resume_store.hpp): INFO resume=1, one request at a time."""
+        return (getattr(self, "info", None) or {}).get("resume") == 1 and not getattr(self, "batch", 0)
+
+    def ckpt_dir(self, folder: str, proc0=None) -> bool:
+        """CKPT_DIR <folder>: the resume store's folder for the next GEN.  True: the engine took it.  A refusal (the
+        folder cannot be made, the store is off) costs the request nothing: it runs without a store."""
+        got = self._control_line(f"CKPT_DIR {folder}", ("CKPT ok", "CKPT off"), proc0)
+        if got.startswith("CKPT ok"):
+            return True
+        if getattr(self, "_ckpt_said", None) != got:
+            self._ckpt_said = got
+            print(f"[strata] resume store: the engine did not take {folder}: {got}", flush=True)
+        return False
+
+    def ckpt_find(self, folder: str, request_id: str):
+        """CKPT_FIND: the record a request of that id left in `folder` -> (its prompt's tokens, all its tokens), or None."""
+        if not self.ckpt_dir(folder):
+            return None
+        got = self._control_line(f"CKPT_FIND {request_id}", ("CKPT_REC",))
+        parts = got.split(" ", 3)
+        if len(parts) != 4 or parts[0] != "CKPT_REC":
+            return None
+        try:
+            prompt_n, n = int(parts[1]), int(parts[2])
+            ids = [int(x) for x in parts[3].split(",")] if parts[3] else []
+        except ValueError:
+            return None
+        return (prompt_n, ids) if len(ids) == n and 0 <= prompt_n <= n else None
 
     def _send_jasosa(self, line: str, proc0, timeout: float = 120.0) -> None:
         """`JASOSA ...` before a GEN (serve/jasosa_api.py): the engine loads the records now and answers `JASOSA ok`, or
@@ -9885,6 +9949,32 @@ class Service:
         while len(self.reasoning_memory) > 512:
             self.reasoning_memory.popitem(last=False)
 
+    # ---- the resume store (engine/src/poly/resume_store.hpp) ----
+
+    def resume_prepare(self, req: dict) -> str | None:
+        """A request's "strata_resume_dir" (the folder of the client's project its checkpoints go to; "resume_dir" in the
+        config for clients that name none).  Sets the keys the engine reads, and
+        returns this request's own id, which the reply's first chunk carries (strata_resume_id); None: no folder."""
+        folder = req.get("strata_resume_dir")
+        if folder is not None:
+            why = resume_dir_problem(folder)
+            if why:
+                if getattr(self, "_resume_dir_said", None) != why:
+                    self._resume_dir_said = why
+                    print(f"[strata] resume store: \"strata_resume_dir\" {why}; this request keeps no checkpoints",
+                          flush=True)
+                folder = None
+            else:
+                folder = os.path.normpath(folder)
+        else:
+            folder = self.resume_dir
+        can = getattr(self.engine, "can_resume", None)
+        if (not folder or not self.resume_store or req.get("strata_side") is True or not callable(can) or not can()):
+            return None
+        rid = uuid.uuid4().hex
+        req["_resume_dir"], req["_resume_req"] = folder, rid
+        return rid
+
     def restore_reasoning(self, messages):
         """The earlier answers of `messages` with their thinking where the client left it out and this server wrote
         them (remember_reasoning())."""
@@ -12940,6 +13030,7 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            resume_id = svc.resume_prepare(req)              # strata_resume_dir / strata_resume (the resume store)
             pin_resolved = req.pop("_strata_pin_resolved", None)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             if pin_resolved is not None and pin_resolved["prefill_only"]:
@@ -12979,6 +13070,16 @@ def make_handler(svc: Service):
                                 c = {**c, "strata_pin": pin_info}
                             yield c
                     base_chunks = with_pin(base_chunks)
+                if resume_id is not None:
+                    def with_resume(src):
+                        # the reply's first chunk: this request's id, the key of its record in the resume store
+                        said_id = False
+                        for c in src:
+                            if isinstance(c, dict) and not said_id:
+                                c = {**c, "strata_resume_id": resume_id}
+                                said_id = True
+                            yield c
+                    base_chunks = with_resume(base_chunks)
                 if jasosa_job is not None:
                     def with_jasosa(src):
                         for c in src:
