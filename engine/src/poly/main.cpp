@@ -794,6 +794,24 @@ struct Session {
         return got;
     }
 
+    // Whether a checkpoint is due while an answer is written: every_sec since the last one, and min_tokens further.
+    bool resume_due() const {
+        return resume_store && resume_opt.every_sec > 0 && engine.pos() - resume_last_pos >= resume_opt.min_tokens &&
+               std::chrono::duration<double>(Clock::now() - resume_last_t).count() >= resume_opt.every_sec;
+    }
+
+    // A checkpoint of what the engine holds, the first pos() tokens of `ids` (resume::checkpoint()).  `wait` for the
+    // prompt's end and the answer's end; one while an answer is written is skipped while the last is still written.
+    void resume_point(const std::vector<int32_t>& ids, uint32_t kind, bool wait) {
+        namespace rs = strata::poly::resume;
+        if (!resume_store || !resume_writer) return;
+        resume_last_pos = engine.pos();
+        resume_last_t = Clock::now();
+        if (rs::checkpoint(*resume_store, *resume_writer, engine, engine.pos(), ids, kind, wait, resume_w, kSessionPiece,
+                           stderr) == rs::Wrote::stop)
+            resume_store = nullptr;
+    }
+
     void drain_completed_prefix_saves() {
         for (const auto& done : shared_prefix_writer.take_completed()) {
             kept.attach_auto_prefix_disk_path(done.at, done.tokens, done.path_utf8);
@@ -1198,7 +1216,11 @@ struct Session {
         engine.end_read();
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
-        if (std::strcmp(r.finish, "cancel") == 0) return r;
+        if (std::strcmp(r.finish, "cancel") == 0) {
+            // a long prompt stopped part way (Ctrl+C, the server going): what was read goes to the resume store
+            if (resume_store && !prefill_only && engine.pos() < n) resume_point(ids, strata::poly::resume::kPrompt, true);
+            return r;
+        }
         // the prefix snapshot reads the attention rows: take it while the cache is still whole in VRAM (--kv-block-stage-above)
         if (on_prefill_done && *on_prefill_done) (*on_prefill_done)();
         engine.demote_kv();   // --kv-block-stage-above: the prompt is read, decoding runs on the ring and the block cache
@@ -1638,6 +1660,18 @@ struct Session {
                     prefetched_draft = false;
                     engine.clear_fused_draft();
                     kept.reply_mark(engine.pos());
+                }
+                // the resume store: at the prompt's end, then every few seconds of the answer, the state saved the same
+                // way (t is shown and not read yet, so a request that goes on from here has a token to read)
+                if (resume_store && engine.pos() == (int64_t) history.size() - 1) {
+                    namespace rs = strata::poly::resume;
+                    const uint32_t kind = !resume_prompt_done ? (uint32_t) rs::kPrompt : resume_due() ? (uint32_t) rs::kReply : 0u;
+                    if (kind != 0) {
+                        prefetched_draft = false;
+                        engine.clear_fused_draft();
+                        resume_point(history, kind, kind == rs::kPrompt);
+                        resume_prompt_done = true;
+                    }
                 }
                 // the loop guard's snapshot, the same way (t is shown and not read yet)
                 if (guard && engine.pos() == (int64_t) history.size() - 1 && guard->snapshot_due(engine.pos())) {
@@ -2285,6 +2319,11 @@ struct Session {
             guard->end();
         }
         if (loop_rows) engine.keep_out_row(false);
+        // the resume store: the answer's end, or where it was stopped
+        if (resume_store && (int64_t) history.size() > engine.pos()) {
+            engine.clear_fused_draft();
+            resume_point(history, strata::poly::resume::kEnd, true);
+        }
         flush_decode_window(true);
         r.decode_ms = ms_since(t0);
         if (cjd) {
