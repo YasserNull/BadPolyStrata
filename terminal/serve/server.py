@@ -9953,8 +9953,15 @@ class Service:
 
     def resume_prepare(self, req: dict) -> str | None:
         """A request's "strata_resume_dir" (the folder of the client's project its checkpoints go to; "resume_dir" in the
-        config for clients that name none).  Sets the keys the engine reads, and
+        config for clients that name none) and "strata_resume" ({"id", "reasoning", "content"}: go on with an answer a
+        request of that id began, of which the client holds that text).  Sets the keys _run and the engine read, and
         returns this request's own id, which the reply's first chunk carries (strata_resume_id); None: no folder."""
+        res = req.get("strata_resume")
+        if isinstance(res, dict) and isinstance(res.get("id"), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", res["id"]):
+            req["_resume"] = {"id": res["id"],
+                              "reasoning": res.get("reasoning") if isinstance(res.get("reasoning"), str) else "",
+                              "content": res.get("content") if isinstance(res.get("content"), str) else ""}
+            req["_resume_out"] = {}
         folder = req.get("strata_resume_dir")
         if folder is not None:
             why = resume_dir_problem(folder)
@@ -9974,6 +9981,59 @@ class Service:
         rid = uuid.uuid4().hex
         req["_resume_dir"], req["_resume_req"] = folder, rid
         return rid
+
+    def _resume_prefix(self, sampling: dict, ids, thinking_first: bool) -> list[int]:
+        """The tokens a resumed answer already has (sampling["_resume"]): those of the record its request left in the
+        resume store, when the record's prompt is this request's, then the tokens of the text the client holds past
+        them (what came after the last checkpoint), or only those when there is no record.  The reply sends them all
+        again as its first events, so the client can line its text up with them.  [] when nothing is resumed."""
+        res = sampling.get("_resume") if isinstance(sampling, dict) else None
+        out = sampling.get("_resume_out") if isinstance(sampling, dict) else None
+        if not res:
+            return []
+        gen, found = [], False
+        folder = sampling.get("_resume_dir")
+        find = getattr(self.engine, "ckpt_find", None)
+        if folder and callable(find):
+            try:
+                rec = find(folder, res["id"])
+            except (EngineDied, OSError, ValueError) as e:
+                print(f"[strata] resume store: the record could not be asked for: {e}", flush=True)
+                rec = None
+            if rec and rec[0] == len(ids) and rec[1][:rec[0]] == list(ids):
+                gen, found = list(rec[1][rec[0]:]), True
+                while gen and gen[-1] in self.stop_ids:
+                    gen.pop()
+        raw = self.tok.decode(gen) if gen else ""
+        h_r, h_c = res.get("reasoning") or "", res.get("content") or ""
+        tail: list[int] = []
+        enc = lambda t: self.tok.encode(t, parse_special=False) if t else []   # noqa: E731
+        if thinking_first or THINK_END in raw:          # the answer starts in its thinking
+            closed = THINK_END in raw
+            r_r, r_c = (raw.split(THINK_END, 1) + [""])[:2] if closed else (raw, "")
+            r_r = r_r.lstrip()
+            if r_r.startswith("<think>"):                  # a model that opens the thinking itself
+                r_r = r_r[len("<think>"):]
+            if not closed and h_r.lstrip().startswith(r_r.lstrip()):
+                extra = h_r.lstrip()[len(r_r.lstrip()):]
+                tail = enc(extra)
+                if h_c:
+                    tail += enc("\n") + self.tok.encode(THINK_END, parse_special=True) + enc("\n\n" + h_c.lstrip())
+            elif closed and h_c.lstrip().startswith(r_c.lstrip()):
+                tail = enc(h_c.lstrip()[len(r_c.lstrip()):])
+        elif raw == "" or h_c.startswith(raw):
+            tail = enc(h_c[len(raw):])
+        prefix = gen + tail
+        ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+        if ctx and len(ids) + len(prefix) + 64 > ctx:
+            prefix = []                                  # it would not leave room to go on: the answer starts again
+        if isinstance(out, dict):
+            out.update({"ok": bool(prefix), "record": found, "checkpoint_tokens": len(gen) if prefix else 0,
+                        "read_again": len(tail) if prefix else 0})
+        if prefix:
+            print(f"[strata] resume: {len(gen)} tokens from the {'record' if found else 'client'}"
+                  f"{'' if found else ' (no record)'}, {len(tail)} of the client's text read again", flush=True)
+        return prefix
 
     def restore_reasoning(self, messages):
         """The earlier answers of `messages` with their thinking where the client left it out and this server wrote
@@ -10254,6 +10314,22 @@ class Service:
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
+                    # a resumed answer (strata_resume): the tokens it already has go into the prompt, and their text out
+                    # again first, through the same detokenizer and parser as the answer's own
+                    resumed = self._resume_prefix(sampling, ids, parser.state == "reasoning") if not emb else []
+                    if resumed:
+                        sampling = {**sampling, "_resume_prompt": len(ids)}
+                        prompt = list(ids) + resumed
+                        for t in resumed:
+                            n += 1
+                            raw_ids.append(t)
+                            thinking_n += parser.state in ("reasoning", "rcall")
+                            piece = detok.push(t)
+                            tail = (tail + piece)[-2:]
+                            for ev in cut(parser.feed(piece)):
+                                if ev.kind in ("content", "tool_start", "tool_call"):
+                                    answered = True
+                                yield "event", ev
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
@@ -13070,14 +13146,18 @@ def make_handler(svc: Service):
                                 c = {**c, "strata_pin": pin_info}
                             yield c
                     base_chunks = with_pin(base_chunks)
-                if resume_id is not None:
-                    def with_resume(src):
-                        # the reply's first chunk: this request's id, the key of its record in the resume store
-                        said_id = False
+                if resume_id is not None or req.get("_resume_out") is not None:
+                    def with_resume(src, out=req.get("_resume_out")):
+                        # the reply's first chunk: this request's id (a client resumes it with strata_resume after a
+                        # stop); the first chunk once a resumed answer's tokens are known: what was resumed
+                        said_id, said_out = resume_id is None, out is None
                         for c in src:
-                            if isinstance(c, dict) and not said_id:
-                                c = {**c, "strata_resume_id": resume_id}
-                                said_id = True
+                            if isinstance(c, dict) and (not said_id or (not said_out and out)):
+                                c = dict(c)
+                                if not said_id:
+                                    c["strata_resume_id"], said_id = resume_id, True
+                                if not said_out and out:
+                                    c["strata_resume"], said_out = dict(out), True
                             yield c
                     base_chunks = with_resume(base_chunks)
                 if jasosa_job is not None:

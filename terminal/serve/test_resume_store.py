@@ -177,6 +177,48 @@ class Resumed(unittest.TestCase):
         bad = self.stream({"messages": [{"role": "user", "content": "hi"}], "strata_resume_dir": "relative/x"})
         self.assertFalse(any("strata_resume_id" in c for c in bad), "a refused folder: the request runs without one")
 
+    def test_resume_from_the_record_and_the_clients_text(self):
+        messages = [{"role": "user", "content": "count"}]
+        ids = self.prompt_ids(messages)
+        held = self.tok.encode("one two ", parse_special=False)   # what the record holds of the thinking
+        self.engine.records["rq1"] = (len(ids), ids + held)
+        chunks = self.stream({"messages": messages, "strata_resume_dir": self.folder,
+                              "strata_resume": {"id": "rq1", "reasoning": "one two three", "content": ""}})
+        info = next(c["strata_resume"] for c in chunks if "strata_resume" in c)
+        self.assertTrue(info["ok"] and info["record"])
+        self.assertEqual(info["checkpoint_tokens"], len(held))
+        self.assertEqual(info["read_again"], len(self.tok.encode("three", parse_special=False)))
+        self.assertTrue(self.text(chunks, "reasoning_content").startswith("one two three"),
+                        "the resumed thinking comes again first")
+        self.assertEqual(self.text(chunks, "content"), "the end", "then the answer goes on")
+        self.assertEqual(self.engine.last_prompt[:len(ids)], ids)
+        self.assertEqual(self.tok.decode(self.engine.last_prompt[len(ids):]), "one two three",
+                         "the engine is given the prompt and the answer so far")
+        self.assertIn(self.folder, self.engine.folders)
+
+    def test_resume_without_a_record_reads_the_clients_text(self):
+        messages = [{"role": "user", "content": "count again"}]
+        ids = self.prompt_ids(messages)
+        chunks = self.stream({"messages": messages, "strata_resume_dir": self.folder,
+                              "strata_resume": {"id": "missing", "reasoning": "a b", "content": "so"}})
+        info = next(c["strata_resume"] for c in chunks if "strata_resume" in c)
+        self.assertTrue(info["ok"] and not info["record"])
+        self.assertEqual(info["checkpoint_tokens"], 0)
+        self.assertEqual(self.text(chunks, "reasoning_content").strip(), "a b")
+        self.assertTrue(self.text(chunks, "content").startswith("so"), "the client's answer so far comes first")
+        tail = self.tok.decode(self.engine.last_prompt[len(ids):])
+        self.assertTrue(tail.startswith("a b") and tail.endswith("so"), tail)
+
+    def test_a_record_of_another_prompt_is_not_used(self):
+        messages = [{"role": "user", "content": "third"}]
+        ids = self.prompt_ids(messages)
+        self.engine.records["rq3"] = (len(ids), [9] * len(ids) + self.tok.encode("zzz", parse_special=False))
+        chunks = self.stream({"messages": messages, "strata_resume_dir": self.folder,
+                              "strata_resume": {"id": "rq3", "reasoning": "kept", "content": ""}})
+        info = next(c["strata_resume"] for c in chunks if "strata_resume" in c)
+        self.assertFalse(info["record"])
+        self.assertNotIn("zzz", self.text(chunks, "reasoning_content"))
+
 
 if __name__ == "__main__":
     unittest.main()
