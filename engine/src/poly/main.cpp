@@ -2378,6 +2378,16 @@ std::string gen_resume_req(const std::string& line) {
     return id;
 }
 
+// GEN resume_prompt=<n>: the prompt's own tokens when the GEN's ids go on with an answer that a request already began
+// (the server resumes one): the record keeps n, so a request that resumes it again finds the prompt it was given.
+int64_t gen_resume_prompt(const std::string& line, int64_t n) {
+    const size_t at = line.find(" resume_prompt=");
+    if (at == std::string::npos) return n;
+    char* end = nullptr;
+    const long long v = std::strtoll(line.c_str() + at + 15, &end, 10);
+    return v >= 0 && v <= n && (*end == ' ' || *end == '\0' || *end == '\r') ? (int64_t) v : n;
+}
+
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
                std::vector<uint64_t>& img_keys, int& req_cvec, const std::vector<int32_t>* bin_ids = nullptr) {
@@ -4843,7 +4853,7 @@ int serve(Session& ss) {
         if (g_term) lines.stop.store(true);   // a signal came between requests: this one ends at once
         ss.resume_begin(!side && admit < 0 && slots.empty() && !req_prefill_only && !jreq && pictures.at.empty() ? ckpt_next
                                                                                                               : nullptr,
-                        gen_resume_req(line), n);
+                        gen_resume_req(line), gen_resume_prompt(line, n));
         ckpt_next = nullptr;
         try {
             if (side) ss.kept.hold_for_side();
