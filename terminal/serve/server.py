@@ -615,6 +615,49 @@ def _cfg_arg_tokens(cfg: dict, args: list[str] | None) -> list[str]:
     return out
 
 
+# The resume store (engine/src/poly/resume_store.hpp): strata-poly keeps the conversation on disk while an answer is
+# written, in the folder a request names ("strata_resume_dir"; hurairah sends <project>/.hurairah/resume), so a request
+# that goes on after the server or the engine stopped reads only what came after the last checkpoint.  On by default;
+# "resume_store": false turns it off, and these keys tune it (each the engine's --resume-* flag of the same name).
+RESUME_STORE_KEYS = {"resume_every_sec": ("--resume-every-sec", float), "resume_min_tokens": ("--resume-min-tokens", int),
+                     "resume_keep": ("--resume-keep", int), "resume_mib": ("--resume-mib", int),
+                     "resume_days": ("--resume-days", int)}
+
+
+def resume_store_args(cfg: dict, args: list[str]) -> list[str]:
+    """strata-poly's --resume-* flags from the config's keys (a flag the engine args already carry wins)."""
+    out = []
+    if cfg.get("resume_store") is False and "--resume-store" not in args:
+        out += ["--resume-store", "off"]
+    if cfg.get("resume_fsync") is False and "--resume-fsync" not in args:
+        out += ["--resume-fsync", "0"]
+    for key, (flag, kind) in RESUME_STORE_KEYS.items():
+        v = cfg.get(key)
+        if v is None or flag in args:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 or (kind is int and v != int(v)):
+            raise ValueError(f'"{key}" must be a number >= 0, not {v!r}')
+        out += [flag, str(kind(v))]
+    return out
+
+
+def resume_dir_problem(path) -> str | None:
+    """Why a request's "strata_resume_dir" is not taken, or None.  A client names the folder of the project it works
+    in, so the store's files stay in that project: an absolute path whose last two parts are .hurairah/resume, with no
+    .. in it and no link at its end (the engine makes it)."""
+    if not isinstance(path, str) or not path or len(path) > 4096 or "\n" in path or "\r" in path or "\0" in path:
+        return "must be a folder path"
+    if not os.path.isabs(path):
+        return "must be an absolute path"
+    norm = os.path.normpath(path)
+    parts = Path(norm).parts
+    if ".." in Path(path).parts or len(parts) < 3 or parts[-2:] != (".hurairah", "resume"):
+        return "must be <project>/.hurairah/resume"
+    if os.path.islink(norm) or os.path.islink(os.path.dirname(norm)):
+        return "must not be a link"
+    return None
+
+
 def configured_shared_prefix_dir(cfg: dict, args: list[str] | None = None) -> str | None:
     """Resolved opt-in persistent shared-prefix cache directory from top-level config or engine args."""
     if "shared_prefix_dir" in cfg:
@@ -5813,6 +5856,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = _strip_arg_flag(args, "--shared-prefix-dir")
             if sp_dir:
                 args += ["--shared-prefix-dir", sp_dir]
+        args += resume_store_args(cfg, args)
         conv_dir = cfg.get("conversation_cache_dir")
         if isinstance(conv_dir, str) and conv_dir.strip():
             conv_dir_abs = os.path.abspath(conv_dir.strip())
@@ -6844,6 +6888,8 @@ class Service:
         self.pin_cache_mib: int = 0
         self.shared_prefix_mib: int = 0
         self.shared_prefix_dir: str | None = None
+        self.resume_store: bool = True                # strata_resume_dir / strata_resume (RESUME_STORE_KEYS)
+        self.resume_dir: str | None = None
         self.pin_preempt = threading.Event()              # set while interactive request is pending or running
         self._pin_lock = threading.Lock()
         self.real_requests_pending = 0
@@ -13778,6 +13824,10 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "model_arch": "qwen4exp" if cfg.get("arch") == "qwen4exp" else (
             None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp"),
         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
+        "resume_store": cfg.get("resume_store") is not False,               # on by default (RESUME_STORE_KEYS)
+        # a folder for the requests that name none (another client than hurairah); none by default, so nothing is
+        # written outside the folder a client names
+        "resume_dir": cfg.get("resume_dir") if isinstance(cfg.get("resume_dir"), str) and cfg.get("resume_dir") else None,
     }
 
 
