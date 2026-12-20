@@ -5154,6 +5154,8 @@ int serve(Session& ss) {
             saved = Clock::now();
         }
     }
+    // QUIT (the server's STOP + QUIT at its Ctrl+C): the resume store's last checkpoint is on the disk before the end
+    if (ss.resume_writer) ss.resume_writer->wait_idle();
     std::fprintf(stderr, "strata-poly: %lld of %lld prompt tokens were not read again (%.1f%%); %zu conversations "
                          "parked in %zu MiB, %zu pushed out; %lld MiB of VRAM free at the end\n",
                  ss.reused, ss.asked, ss.asked > 0 ? 100.0 * (double) ss.reused / (double) ss.asked : 0.0,
