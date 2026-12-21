@@ -4807,6 +4807,7 @@ int serve(Session& ss) {
                     }
                     ss.jasosa->require(jasosa_gives(engine));
                     engine.keep_out_row(true);
+                    if (!js.capture_file.empty()) ss.jasosa->capture_prompt(ids);   // each captured row's token
                     jasosa_tap_prompt(engine, *ss.jasosa);
                     if (!jreq->follow.empty()) {   // replay an answer: its ids in place of the picks, and no more
                         ss.follow = &jreq->follow;

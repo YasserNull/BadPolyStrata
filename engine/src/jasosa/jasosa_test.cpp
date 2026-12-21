@@ -1093,6 +1093,46 @@ void test_hook_facts() {
     std::filesystem::remove(run);
 }
 
+// capture= and layers=: the prompt's rows as a trace.
+void test_capture() {
+    std::mt19937 rng(19);
+    const int n_embd = 32;
+    const Header h{77, (uint32_t) n_embd, 50};
+    const ServeJasosa sj = parse_serve_line("JASOSA capture=/tmp/c.jstr layers=12,20");
+    check(sj.settings.capture_file == "/tmp/c.jstr" && sj.settings.capture_layers == std::vector<int>{12, 20},
+          "capture: the line is read");
+    check(throws([] { (void) parse_serve_line("JASOSA capture=/tmp/c.jstr"); }), "capture: capture= without layers= is refused");
+    check(throws([] { (void) parse_serve_line("JASOSA layers=3 trace=/tmp/t.jstr"); }), "capture: layers= without capture= is refused");
+    check(throws([] { (void) parse_serve_line("JASOSA capture=/tmp/c.jstr layers=3,3"); }), "capture: a layer twice is refused");
+    check(throws([] { (void) parse_serve_line("JASOSA capture=/tmp/c.jstr layers=out"); }), "capture: the output row is refused");
+    HookSettings hs = sj.settings;
+    hs.capture_file = temp_path("capture.jstr");
+    auto hook = Hook::make(hs, h);
+    check(hook && hook->prompt_layers() == std::vector<int>{12, 20}, "capture: its layers are tapped");
+    check(throws([&] { hook->require(EngineGives{{kOutputLayer}, false, {12}}); }), "capture: an engine without layer 20 is refused");
+    check(!throws([&] { hook->require(EngineGives{{kOutputLayer}, false, {12, 20}}); }), "capture: with both it passes");
+    hook->capture_prompt({100, 101, 102, 103, 104});
+    hook->begin_prompt();
+    std::vector<std::vector<float>> r12, r20;
+    for (int64_t pos = 3; pos < 5; ++pos) {   // tokens 0..2 were held from before: only 3 and 4 are read
+        r12.push_back(random_row(rng, n_embd));
+        r20.push_back(random_row(rng, n_embd));
+    }
+    for (int i = 0; i < 2; ++i) hook->on_prompt_row(12, 3 + i, r12[(size_t) i].data(), n_embd);   // a layer for the call's rows,
+    for (int i = 0; i < 2; ++i) hook->on_prompt_row(20, 3 + i, r20[(size_t) i].data(), n_embd);   // then the next layer
+    hook->end_prompt(0);
+    hook->finish();
+    const Trace t = load_trace(hs.capture_file);
+    check(t.steps.size() == 2 && t.steps[0].pos == 3 && t.steps[1].pos == 4, "capture: a step per new prompt token, by position");
+    check(t.steps[0].picked == 103 && t.steps[1].picked == 104, "capture: each step holds the prompt's token");
+    check(t.steps[1].keys.size() == 2 && t.steps[1].keys[0].layer == 12 && t.steps[1].keys[1].layer == 20,
+          "capture: a key per layer");
+    check(cosine(t.steps[1].keys[1], r20[1].data(), n_embd) > 0.999f, "capture: the key is the row");
+    const auto lines = serve_result_lines(*hook, hs, 0, 0);
+    check(std::find(lines.begin(), lines.end(), "JCAPTURE 2 3 " + hs.capture_file) != lines.end(), "capture: the JCAPTURE line");
+    std::filesystem::remove(hs.capture_file);
+}
+
 // Several record files in one run: one set, file after file, each record named by its file.
 void test_hook_files() {
     std::mt19937 rng(13);
@@ -1617,6 +1657,7 @@ int main() {
     test_notes();
     test_hook_notes();
     test_hook_facts();
+    test_capture();
     test_hook_files();
     test_serve_line();
     test_loop();

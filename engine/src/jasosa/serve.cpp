@@ -1,6 +1,7 @@
 // src/jasosa/serve.cpp - the JASOSA line of strata-poly --serve (serve.hpp).
 #include "serve.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -48,6 +49,24 @@ ServeJasosa parse_serve_line(const std::string& line) {
                 if (c == std::string::npos) break;
                 q = c + 1;
             }
+        } else if (key == "capture") {
+            r.settings.capture_file = value;
+        } else if (key == "layers") {
+            size_t q = 0;
+            while (q <= value.size()) {
+                const size_t c = value.find(',', q);
+                const std::string l = value.substr(q, c == std::string::npos ? std::string::npos : c - q);
+                char* e = nullptr;
+                const long v = l.empty() ? -1 : std::strtol(l.c_str(), &e, 10);
+                if (l.empty() || *e != '\0' || v < 0 || v >= kOutputLayer)
+                    throw std::invalid_argument("layers= has a layer it cannot read: '" + l + "'");
+                if (std::find(r.settings.capture_layers.begin(), r.settings.capture_layers.end(), (int) v) !=
+                    r.settings.capture_layers.end())
+                    throw std::invalid_argument("layers= names layer " + l + " twice");
+                r.settings.capture_layers.push_back((int) v);
+                if (c == std::string::npos) break;
+                q = c + 1;
+            }
         } else if (key == "notes") {
             notes = value;
             notes_given = true;
@@ -56,9 +75,11 @@ ServeJasosa parse_serve_line(const std::string& line) {
         }
         any = true;
     }
-    if (!any) throw std::invalid_argument("nothing asked: give run=, trace= or log=");
+    if (!any) throw std::invalid_argument("nothing asked: give run=, trace=, log= or capture=");
+    if (r.settings.capture_file.empty() != r.settings.capture_layers.empty())
+        throw std::invalid_argument("capture= and layers= go together");
     if (notes_given) r.settings.notes = parse_notes(notes.c_str(), nullptr, nullptr);
-    if (!r.settings.on()) throw std::invalid_argument("nothing asked: give run=, trace= or log=");
+    if (!r.settings.on()) throw std::invalid_argument("nothing asked: give run=, trace=, log= or capture=");
     if (!r.follow.empty() && !r.settings.run_files.empty())
         throw std::invalid_argument("follow= replays an answer for a trace: it does not go with run=");
     return r;
@@ -78,6 +99,9 @@ std::vector<std::string> serve_result_lines(const Hook& h, const HookSettings& s
             out.push_back("JNOTE " + std::to_string(e.step) + " " + std::to_string(f.index) + " " + f.file);
         }
     if (h.spy()) out.push_back("JSPY " + std::to_string(acted) + " " + std::to_string(seen));
+    if (!s.capture_file.empty())
+        out.push_back("JCAPTURE " + std::to_string(h.capture().steps.size()) + " " +
+                      std::to_string(h.capture().steps.empty() ? -1 : h.capture().steps.front().pos) + " " + s.capture_file);
     if (const PromptSpy* f = h.facts()) {
         out.push_back("JFACT " + std::to_string(f->rows()) + " " + std::to_string(h.prompt_missed()));
         for (size_t r : f->records()) {

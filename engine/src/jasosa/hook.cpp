@@ -1,6 +1,8 @@
 // src/jasosa/hook.cpp - the environment's settings, and the Tap that feeds the spy and the recorder.
 #include "hook.hpp"
 
+#include "key.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +59,14 @@ std::unique_ptr<Hook> Hook::make(const HookSettings& s, const Header& model, Spy
         h->spy_.emplace(load_many(s.run_files, model, &h->from_), cfg);
         PromptSpy facts(h->spy_->fingerprints());
         if (!facts.empty()) h->facts_.emplace(std::move(facts));
+    }
+    if (!s.capture_file.empty()) {
+        if (s.capture_layers.empty()) throw std::runtime_error("jasosa: a capture needs its layers");
+        for (int il : s.capture_layers)
+            if (il < 0 || il >= kOutputLayer) throw std::runtime_error("jasosa: a capture takes middle layers, not the output row");
+        h->capture_file_ = s.capture_file;
+        h->capture_layers_ = s.capture_layers;
+        h->capture_.header = model;
     }
     if (!s.trace_file.empty()) {
         TraceConfig tc;
@@ -138,15 +148,36 @@ void Hook::on_rewind(int64_t pos) {
     if (loop_) loop_->on_rewind(pos);
 }
 
-std::vector<int> Hook::prompt_layers() const { return facts_ ? facts_->layers() : std::vector<int>{}; }
+std::vector<int> Hook::prompt_layers() const {
+    std::vector<int> out = facts_ ? facts_->layers() : std::vector<int>{};
+    out.insert(out.end(), capture_layers_.begin(), capture_layers_.end());
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
 
 void Hook::begin_prompt() {
     if (facts_) facts_->begin();
     prompt_missed_ = 0;
+    capture_.steps.clear();
 }
 
 void Hook::on_prompt_row(int il, int64_t pos, const float* h, int n_embd) {
     if (facts_) facts_->on_row(il, pos, h, n_embd);
+    if (capture_file_.empty() || std::find(capture_layers_.begin(), capture_layers_.end(), il) == capture_layers_.end()) return;
+    if ((uint32_t) n_embd != capture_.header.n_embd) throw std::invalid_argument("jasosa: a captured row of another width");
+    // rows come layer by layer for a call's tokens, and calls in order: find the step, or add it in its place
+    auto it = std::lower_bound(capture_.steps.begin(), capture_.steps.end(), pos,
+                               [](const Step& a, int64_t p) { return a.pos < p; });
+    if (it == capture_.steps.end() || it->pos != pos) {
+        Step st;
+        st.pos = pos;
+        st.picked = pos >= 0 && (size_t) pos < capture_ids_.size() ? capture_ids_[(size_t) pos] : -1;
+        it = capture_.steps.insert(it, std::move(st));
+    }
+    for (const Key& k : it->keys)
+        if ((int) k.layer == il) return;   // the same row twice (a call read again): the first stays
+    it->keys.push_back(quantize(h, n_embd, (uint16_t) il));
 }
 
 void Hook::end_prompt(long long missed) {
@@ -207,6 +238,10 @@ void Hook::require(const EngineGives& g) const {
             throw std::runtime_error("jasosa: the fingerprints have records with routed experts, and this engine does "
                                      "not report them yet: mark them with --no-route");
     }
+    for (int il : capture_layers_)
+        if (std::find(g.prompt_layers.begin(), g.prompt_layers.end(), il) == g.prompt_layers.end())
+            throw std::runtime_error("jasosa: a capture asks for the prompt's rows at layer " + name(il) +
+                                     ", and this engine does not give them there");
     for (int il : trace_layers_)
         if (rec_ && !given(il))
             throw std::runtime_error("jasosa: STRATA_JASOSA_LAYERS asks for layer " + name(il) +
@@ -220,6 +255,7 @@ void Hook::before_pick(int64_t pos, const float* out_row, int n_embd, float* log
 
 void Hook::finish() {
     if (rec_) save(trace_file_, rec_->trace());
+    if (!capture_file_.empty()) save(capture_file_, capture_);
 }
 
 }  // namespace strata::poly::jasosa

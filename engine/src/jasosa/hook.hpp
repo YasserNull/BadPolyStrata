@@ -36,7 +36,11 @@ struct HookSettings {
     std::optional<LoopConfig> loop;
     std::string log_file;
     NoteConfig notes;   ///< used only when the run file has note records
-    bool on() const { return !run_files.empty() || !trace_file.empty() || loop.has_value() || !log_file.empty(); }
+    std::string capture_file;          ///< capture (FACTS.md): the prompt's rows at capture_layers, as a .jstr trace
+    std::vector<int> capture_layers;   ///< middle layers only (not out)
+    bool on() const {
+        return !run_files.empty() || !trace_file.empty() || loop.has_value() || !log_file.empty() || !capture_file.empty();
+    }
 };
 
 /// The settings from the environment; `get` stands for std::getenv (tests pass their own).  Throws
@@ -75,7 +79,7 @@ public:
     /// caller picks from `logits` after it and calls on_picked().
     void before_pick(int64_t pos, const float* out_row, int n_embd, float* logits, int n_vocab);
 
-    /// Writes the trace, when there is one.  The engine calls it when an answer ends.
+    /// Writes the trace and the capture, when there are.  The engine calls it when an answer ends.
     void finish();
 
     /// The loop guard needs the vocabulary: call this with loop_tokens() when the settings ask for one.  `log` gets its
@@ -109,6 +113,10 @@ public:
     void begin_prompt();
     void on_prompt_row(int il, int64_t pos, const float* h, int n_embd);
     void end_prompt(long long missed);
+    /// A capture's prompt ids: each captured step's `picked` is the prompt's token at its position.
+    void capture_prompt(const std::vector<int32_t>& ids) { capture_ids_ = ids; }
+    /// The capture's steps (one per new prompt token), by position.  Empty without a capture.
+    const Trace& capture() const { return capture_; }
     const PromptSpy* facts() const { return facts_ ? &*facts_ : nullptr; }
     /// The rows end_prompt() was told the engine missed.
     long long prompt_missed() const { return prompt_missed_; }
@@ -124,6 +132,10 @@ private:
     Hook() = default;
     std::optional<Spy> spy_;
     std::optional<PromptSpy> facts_;
+    std::string capture_file_;
+    std::vector<int> capture_layers_;
+    std::vector<int32_t> capture_ids_;
+    Trace capture_;
     long long prompt_missed_ = 0;
     std::vector<RecordFrom> from_;
     std::optional<TraceRecorder> rec_;
