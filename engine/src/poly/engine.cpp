@@ -3753,6 +3753,45 @@ void Engine::keep_out_row(bool on) {
     }
 }
 
+void Engine::set_row_tap(std::vector<int> layers, RowTap fn) {
+    if (layers.empty() || !fn) {
+        row_tap_layers_.clear();
+        row_tap_ = nullptr;
+        if (h_tap_) {
+            OnCard here(device_, split_);
+            hfree(h_tap_);
+            h_tap_ = nullptr;
+        }
+        return;
+    }
+    if (next_ || pass_ || split_) throw std::logic_error("jasosa: the prompt's rows are one card's: a split over cards is not supported");
+    for (int il : layers)
+        if (il < 0 || il >= n_layer_)
+            throw std::invalid_argument("jasosa: a row tap at layer " + std::to_string(il) + ", and the model has " +
+                                        std::to_string(n_layer_));
+    OnCard here(device_, split_);
+    drop_all_recordings();   // recorded launches would leave the copy out
+    if (!h_tap_) h_tap_ = (float*) hmalloc((size_t) rows_ * (size_t) n_embd_ * sizeof(float), "pinned memory");
+    row_tap_layers_ = std::move(layers);
+    row_tap_ = std::move(fn);
+    row_tap_missed_ = 0;
+}
+
+void Engine::tap_rows(int il, int n) {
+    if (row_tap_layers_.empty() || std::find(row_tap_layers_.begin(), row_tap_layers_.end(), il) == row_tap_layers_.end())
+        return;
+    // a recording would replay without this thread, a co-read's rows are other sequences', and a call wider than
+    // the buffer cannot be: count them, so the caller can tell its rows are not all there
+    if (recording_ || in_co_read_ || n < 1 || n > rows_ || streams() != 1) {
+        row_tap_missed_ += n;
+        return;
+    }
+    ck(cudaMemcpyAsync(h_tap_, r_, (size_t) n * (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "jasosa rows");
+    sync_st("jasosa rows");
+    for (int t = 0; t < n; ++t) row_tap_(il, pos_ + t, h_tap_ + (size_t) t * (size_t) n_embd_, n_embd_);
+}
+
 void Engine::live_env_changed() {
     poly_live::changed();
     drop_all_recordings();
@@ -18201,7 +18240,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // leave no snapshots of the recurrent state, so their launches are others.
     // (never with the scratch in a prompt batch's layout: the recordings hold the few tokens' buffers)
     bool replay = opt_.graphs && can_record(n) && n <= opt_.window && (windowed_ || block_pass_ || n == 1) &&
-                  !opt_.dump && !prompt_scratch_;
+                  !opt_.dump && !prompt_scratch_ && row_tap_layers_.empty();   // a row tap copies on this thread
     for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
     if (replay && n == 1 && !layer_records() && !card_routes() && !bell_on(n)) replay = false;   // a token's own launches
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
@@ -20818,7 +20857,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         ~WantsLogits() { flag = prev; }
     } wants_logits{eval_wants_logits_, eval_wants_logits_};
     eval_wants_logits_ = want_logits;
-    if (n == 1 && want_logits && try_eval_full_graph(tokens, picks)) return;
+    if (n == 1 && want_logits && row_tap_layers_.empty() && try_eval_full_graph(tokens, picks)) return;
     if (opt_.prefill_cache_bias > 0.f && n >= moe_stage_min_rows()) sync_prefill_bias();
     full_graph_synced_ = false;
     try {

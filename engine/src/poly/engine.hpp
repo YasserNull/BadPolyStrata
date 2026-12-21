@@ -579,6 +579,18 @@ public:
     void keep_out_row(bool on);
     /// That row (n_embd() floats) after the last eval() with logits; nullptr while keep_out_row() is off.
     const float* out_row() const { return next_ ? next_->out_row() : h_out_row_; }
+    /// jasosa facts (engine/src/jasosa/FACTS.md): after each of `layers`, the residual row of every token a call reads
+    /// is copied to the host and handed to `fn(layer, pos, row, n_embd)`, in the call, before the next layer runs.  For
+    /// a prompt: set it before the prompt and take it away (empty `layers`) before the first pick.  While it is set no
+    /// layer's launches are recorded or replayed and the last token does not take the whole-graph path, so every row
+    /// comes through.  Only a family that calls tap_rows() gives rows (Qwen3.6 for now).  Throws std::logic_error on a
+    /// split over cards (the rows are one card's) and std::invalid_argument on a layer the model does not have.
+    using RowTap = std::function<void(int layer, int64_t pos, const float* row, int n_embd)>;
+    void set_row_tap(std::vector<int> layers, RowTap fn);
+    bool row_tap_on() const { return !row_tap_layers_.empty(); }
+    /// Rows the tap could not copy since it was set (a call being recorded, a co-read of another sequence): a caller
+    /// that needs every row checks it is 0.
+    long long row_tap_missed() const { return row_tap_missed_; }
     /// The model's layers, without a draft block's, and general.architecture: what a jasosa file is bound to.
     int n_layer() const { return n_layer_; }
     std::string arch() const;
@@ -1054,6 +1066,9 @@ protected:
     virtual void layer_head(Layer& L, int il, int n) = 0;
     /// The routed experts' sum (fo_) into the layer's output.
     virtual void layer_tail(Layer& L, int il, int n) = 0;
+    /// The tap of set_row_tap(): a family calls it where the residual after layer il is whole for the call's n rows
+    /// (r_, from pos_).  Nothing when no tap is set or it does not name il.
+    void tap_rows(int il, int n);
     /// The layer a call runs after layer il's tail: the next one, unless the architecture runs some of its layers
     /// more than once a token (a looped core).  hi_ or more ends the call's layers.
     virtual int next_layer(int il) { return il + 1; }
@@ -2208,6 +2223,10 @@ protected:
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
     float* h_out_row_ = nullptr;                         ///< keep_out_row(): the output row, pinned; null: off
+    std::vector<int> row_tap_layers_;                    ///< set_row_tap(): the layers tapped; empty: off
+    RowTap row_tap_;
+    float* h_tap_ = nullptr;                             ///< set_row_tap(): rows_ rows of n_embd, pinned
+    long long row_tap_missed_ = 0;
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence

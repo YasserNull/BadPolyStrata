@@ -1967,7 +1967,10 @@ void Qwen35::layer_head(Layer& L, int il, int n) {
     if (!batched(L, n)) moe_router(L, n);
 }
 
-void Qwen35::layer_tail(Layer&, int, int n) { axpy(fo_, 1.f, r_, n * n_embd_, true, st_); }
+void Qwen35::layer_tail(Layer&, int il, int n) {
+    axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
+    tap_rows(il, n);   // jasosa facts: the residual after layer il (nothing unless set_row_tap() names il)
+}
 
 void Qwen35::output_rows(int first, int rows, float* h) {
     rms_norm(r_ + (size_t) first * n_embd_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
