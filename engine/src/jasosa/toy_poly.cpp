@@ -15,12 +15,19 @@
 //       JASOSA ...         as strata-poly: "JASOSA ok ..." or "ERR JASOSA: why"; it holds for the next GEN
 //       GEN TEXT           answers TEXT (thinking on): a "T ID" line per token, the JNOTE/JSPY/JTRACE lines, "DONE N"
 //     STRATA_JASOSA_* at start are not used with --serve, as in strata-poly.  End of input ends it.
+//
+// Facts (FACTS.md): the toy has kToyLayers "layers" of prompt rows.  A prompt token's row at layer L > 0 is mostly the
+// word that ends there (letters only), so a subject's last letter has nearly the same row in any wording; at layer 0 it
+// is only the last 12 bytes (a layer that cannot tell a subject in another wording).  Every prompt row goes to the hook
+// (capture= and fact records).  Asked anything but its sum it does not know the answer, unless a fact's note is in its
+// thinking: then the answer is the note.
 #include "answer.hpp"
 #include "hook.hpp"
 #include "serve.hpp"
 #include "text.hpp"
 #include "trials.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,6 +47,8 @@ namespace {
 
 const char* const kSpecial[] = {"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"};
 constexpr int kEmbd = 64;
+constexpr int kToyLayers = 4;
+const std::string kFactNote = "\nNote to self (learned earlier from a search): ";
 const std::string kEos = "<|im_end|>";
 
 // GPT-2's byte-level alphabet: the character each byte is written as in tokenizer.ggml.tokens
@@ -89,6 +98,15 @@ std::string target(const std::string& prompt, const std::string& text) {
         return "Note: Two plus three is five, so add again before you name the sum.\n" + kEos;
     const std::string p = "Add 2 and 3. Two plus three is ";
     const std::string tail = "</think>\n\nThe answer is ";
+    if (const size_t fact = text.find(kFactNote); fact != std::string::npos) {   // a fact went into the thinking
+        const size_t start = fact + kFactNote.size(), end = text.find('\n', start);
+        if (end == std::string::npos) return text;   // still writing it (forced)
+        return text.substr(0, end + 1) + tail + text.substr(start, end - start) + kEos;
+    }
+    if (prompt.rfind("Add 2 and 3", 0) != 0) {   // anything but its sum: it does not know
+        const std::string dunno = tail + "I do not know." + kEos;
+        return dunno.compare(0, text.size(), text) == 0 ? dunno : text + kEos;
+    }
     const size_t note = text.find("\nNote to self");
     if (note != std::string::npos) {
         const size_t end = text.find('\n', note + 1);
@@ -111,7 +129,10 @@ struct Toy {
         const std::string aim = target(prompt, text);
         int32_t next = v.encode(kEos).at(0);
         if (aim.size() > text.size()) {
-            const std::vector<int32_t> ids = v.encode(aim.substr(text.size(), aim.compare(text.size(), kEos.size(), kEos) == 0 ? kEos.size() : 1));
+            size_t len = 1;   // a byte, or a special token's whole text
+            for (const char* sp : kSpecial)
+                if (aim.compare(text.size(), std::strlen(sp), sp) == 0) len = std::strlen(sp);
+            const std::vector<int32_t> ids = v.encode(aim.substr(text.size(), len));
             next = ids.at(0);
         }
         logits[(size_t) next] = 5.f;
@@ -128,6 +149,50 @@ struct Toy {
         for (float& x : row) x = d(rng);
     }
 };
+
+// A prompt token's row at a toy layer (see the top of this file).
+std::vector<float> prompt_row(const std::string& before_and_token, int layer) {
+    const auto rand_row = [](uint32_t seed, float scale, std::vector<float>& into) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> d(0.f, 1.f);
+        for (float& x : into) x += scale * d(rng);
+    };
+    const auto hash = [](const std::string& s, int layer) {
+        uint32_t h = 2166136261u ^ (uint32_t) (layer * 977);
+        for (unsigned char c : s) h = (h ^ c) * 16777619u;
+        return h;
+    };
+    const std::string& t = before_and_token;
+    std::vector<float> row(kEmbd, 0.f);
+    const std::string ctx = t.size() > 12 ? t.substr(t.size() - 12) : t;
+    if (layer == 0) {
+        rand_row(hash(ctx, 0), 1.f, row);
+        return row;
+    }
+    size_t a = t.size();
+    while (a > 0 && std::isalpha((unsigned char) t[a - 1])) --a;
+    const std::string word = t.substr(a);
+    rand_row(hash("word:" + word, layer), 1.f, row);
+    rand_row(hash(ctx, layer), 0.15f * (float) layer, row);   // deeper layers mix in a little more of the context
+    return row;
+}
+
+// Every prompt token's row at the hook's prompt layers, as strata-poly's tap gives them, then end_prompt().
+void feed_prompt(Hook& hook, const Vocab& v, const std::vector<int32_t>& prompt_ids) {
+    const std::vector<int> layers = hook.prompt_layers();
+    if (layers.empty()) return;
+    hook.capture_prompt(prompt_ids);
+    hook.begin_prompt();
+    std::string text;
+    for (size_t pos = 0; pos < prompt_ids.size(); ++pos) {
+        text += v.decode(std::vector<int32_t>{prompt_ids[pos]});
+        for (int il : layers) {
+            const std::vector<float> row = prompt_row(text, il);
+            hook.on_prompt_row(il, (int64_t) pos, row.data(), kEmbd);
+        }
+    }
+    hook.end_prompt(0);
+}
 
 int32_t argmax(const std::vector<float>& l) {
     size_t b = 0;
@@ -181,7 +246,10 @@ std::unique_ptr<Hook> make_hook(const HookSettings& js, const Vocab& v, const st
         hook->attach_notes(v);
         hook->seed_notes(prompt_ids, 0);
     }
-    hook->require(EngineGives{{kOutputLayer}, false});
+    std::vector<int> all;
+    for (int il = 0; il < kToyLayers; ++il) all.push_back(il);
+    hook->require(EngineGives{{kOutputLayer}, false, all});
+    feed_prompt(*hook, v, prompt_ids);
     return hook;
 }
 
