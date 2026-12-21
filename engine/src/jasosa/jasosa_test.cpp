@@ -1000,6 +1000,99 @@ void test_hook_notes() {
     std::filesystem::remove(log);
 }
 
+// Fact records through the hook: the prompt's rows fire them, and the note goes in right after <think>.
+void test_hook_facts() {
+    std::mt19937 rng(17);
+    const int n_embd = 64, n_vocab = 32;
+    const Header h{99, (uint32_t) n_embd, (uint32_t) n_vocab};
+    const auto subj = random_row(rng, n_embd), other = random_row(rng, n_embd), unrelated = random_row(rng, n_embd);
+    Record fact;
+    fact.action = kActNote;
+    fact.where = kWherePrompt;
+    fact.threshold = 0.9f;
+    fact.note = "the subject is a toy";
+    fact.keys.push_back(quantize(subj.data(), n_embd, 12));
+    fact.keys.push_back(quantize(other.data(), n_embd, 12));
+    Record step;   // a step note record beside it
+    step.action = kActNote;
+    step.note = "a step note";
+    step.keys.push_back(quantize(unrelated.data(), n_embd, kOutputLayer));
+    const std::string run = temp_path("facts.jssa");
+    save(run, Fingerprints{h, {step, fact}});
+    HookSettings hs;
+    hs.run_files = {run};
+    auto hook = Hook::make(hs, h);
+    check(hook->facts() && hook->prompt_layers() == std::vector<int>{12}, "hook facts: the fact record's layer is tapped");
+    check(hook->spy()->layers() == std::vector<uint16_t>{kOutputLayer}, "hook facts: the step spy has only the step record's layer");
+    hook->attach_notes(toy_note_tokens(), {NoteText{0, step.note, {20, 21}, 1}, NoteText{1, fact.note, {10, 11, 12}, 1}},
+                       [](const std::string&) {});
+    check(throws([&] { hook->require(EngineGives{{kOutputLayer}, false, {}}); }),
+          "hook facts: an engine with no prompt rows at the record's layer is refused");
+    check(!throws([&] { hook->require(EngineGives{{kOutputLayer}, false, {12}}); }), "hook facts: with the rows it passes");
+
+    // a prompt that names the subject: its row at layer 12 is the key plus a little noise
+    hook->seed_notes({5}, 0);   // the thinking is closed: the model writes <think> itself
+    hook->begin_prompt();
+    std::vector<float> near = subj;
+    for (float& x : near) x += 0.05f * std::normal_distribution<float>(0.f, 1.f)(rng);
+    hook->on_prompt_row(12, 0, unrelated.data(), n_embd);
+    hook->on_prompt_row(12, 1, near.data(), n_embd);
+    hook->end_prompt(0);
+    check(hook->facts()->rows() == 2 && hook->facts()->best_pos(1) == 1, "hook facts: the best row is the subject's");
+    check(hook->facts()->fires().size() == 1 && hook->notes()->armed() == 1, "hook facts: the record fires and its note is armed");
+    std::vector<float> logits((size_t) n_vocab, 0.f);
+    const std::vector<float> far = random_row(rng, n_embd);
+    hook->before_pick(0, far.data(), n_embd, logits.data(), n_vocab);
+    check(hook->forced() == -1, "hook facts: nothing is forced while the thinking is closed");
+    hook->on_picked(0, 1);   // <think>
+    hook->before_pick(1, far.data(), n_embd, logits.data(), n_vocab);
+    check(hook->forced() == 10, "hook facts: the fact's note starts right after <think>");
+    int64_t pos = 1;
+    while (hook->forced() >= 0) {
+        const int32_t t = hook->forced();
+        hook->on_picked(pos, t);
+        ++pos;
+        hook->before_pick(pos, far.data(), n_embd, logits.data(), n_vocab);
+    }
+    check(pos == 4 && hook->notes()->written() == 1 && hook->notes()->armed() == 0, "hook facts: the note is written once");
+    hook->on_picked(pos, 7);
+
+    // the serve lines name the fact record's score
+    const auto lines = serve_result_lines(*hook, hs, 0, 5);
+    bool fact_line = false, score_line = false;
+    for (const std::string& l : lines) {
+        if (l == "JFACT 2 0") fact_line = true;
+        if (l.rfind("JFACTSCORE 1 0.9", 0) == 0) score_line = true;
+    }
+    check(fact_line && score_line, "hook facts: JFACT and JFACTSCORE lines");
+
+    // a prompt without the subject: no fire, no note
+    auto quiet = Hook::make(hs, h);
+    quiet->attach_notes(toy_note_tokens(), {NoteText{0, step.note, {20, 21}, 1}, NoteText{1, fact.note, {10, 11, 12}, 1}},
+                        [](const std::string&) {});
+    quiet->seed_notes({1}, 0);   // the prompt opened the thinking
+    quiet->begin_prompt();
+    quiet->on_prompt_row(12, 0, unrelated.data(), n_embd);
+    quiet->end_prompt(3);
+    check(quiet->facts()->fires().empty() && quiet->notes()->armed() == 0 && quiet->prompt_missed() == 3,
+          "hook facts: another prompt fires nothing, and the missed rows are kept");
+    std::vector<float> l2((size_t) n_vocab, 0.f);
+    quiet->before_pick(0, far.data(), n_embd, l2.data(), n_vocab);
+    check(quiet->forced() == -1, "hook facts: no note for another prompt");
+    // the prompt opened the thinking: the note goes in at the first step
+    auto open = Hook::make(hs, h);
+    open->attach_notes(toy_note_tokens(), {NoteText{0, step.note, {20, 21}, 1}, NoteText{1, fact.note, {10, 11, 12}, 1}},
+                       [](const std::string&) {});
+    open->seed_notes({1}, 0);
+    open->begin_prompt();
+    open->on_prompt_row(12, 4, other.data(), n_embd);   // the second key: another wording
+    open->end_prompt(0);
+    std::vector<float> l3((size_t) n_vocab, 0.f);
+    open->before_pick(0, far.data(), n_embd, l3.data(), n_vocab);
+    check(open->forced() == 10, "hook facts: any of the record's keys fires it, and the note goes in at step 0");
+    std::filesystem::remove(run);
+}
+
 // Several record files in one run: one set, file after file, each record named by its file.
 void test_hook_files() {
     std::mt19937 rng(13);
@@ -1523,6 +1616,7 @@ int main() {
     test_hook();
     test_notes();
     test_hook_notes();
+    test_hook_facts();
     test_hook_files();
     test_serve_line();
     test_loop();

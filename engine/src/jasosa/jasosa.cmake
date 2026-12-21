@@ -6,6 +6,7 @@ set(POLY_JASOSA_SOURCES
   src/jasosa/fingerprint.cpp
   src/jasosa/trace.cpp
   src/jasosa/spy.cpp
+  src/jasosa/facts.cpp
   src/jasosa/calibrate.cpp
   src/jasosa/hook.cpp
   src/jasosa/loop.cpp

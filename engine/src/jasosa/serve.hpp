@@ -16,6 +16,9 @@
 //   JNOTE STEP INDEX FILE      a note went in at this answer step: record INDEX of FILE (the path as sent)
 //   JSPY ACTED TOKENS          the spy acted on ACTED of the TOKENS it saw
 //   JTRACE STEPS FILE          the trace was written, with STEPS steps
+//   JFACT ROWS MISSED          fact records (FACTS.md): the prompt rows they saw (all layers), and the rows the engine
+//                              could not copy (0 when every new token's row came)
+//   JFACTSCORE INDEX SCORE FILE   each fact record's best score on the prompt ("nan": no row of its layer came)
 #pragma once
 
 #include "hook.hpp"

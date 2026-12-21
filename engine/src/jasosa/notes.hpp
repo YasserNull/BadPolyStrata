@@ -32,6 +32,8 @@ struct NoteConfig {
     int wait = 64;       ///< tokens to wait for a sentence end after a fire before the note goes in anyway; 0: at once
     std::string prefix = "\nNote to self (from an earlier mistake): ";
     std::string suffix = "\n";
+    /// The words before a fact record's note (FACTS.md): what the model learned, not a mistake it made.
+    std::string fact_prefix = "\nNote to self (learned earlier from a search): ";
 };
 
 /// From the three settings (each may be null).  Throws std::invalid_argument on a value it cannot read or a prefix or
@@ -54,7 +56,7 @@ struct NoteText {
     std::vector<int32_t> ids;
     size_t prefix_len = 0;   ///< how many of the first ids are the prefix's own (0: no prefix); see seed()
 };
-/// The NoteText of every record with the note bit, encoded with the vocabulary.  Throws std::runtime_error when a
+/// The NoteText of every record with the note bit, encoded with the vocabulary (a fact record's with fact_prefix).  Throws std::runtime_error when a
 /// note's ids hold a special token (a note must never open or close the thinking or end the turn).
 std::vector<NoteText> note_texts(const Fingerprints& f, const NoteConfig& c, const Vocab& v);
 
@@ -84,6 +86,12 @@ public:
     /// thinking is open, nothing is pending or being written, the record has not written its note in this answer and
     /// fewer than max_notes went in.  With wait 0 it starts at once: forced() then gives its first token for this step.
     void on_fires(const std::vector<Fire>& fires);
+    /// Fact records the prompt fired (facts.hpp), strongest first.  Each one's note goes in at the first step on_fires()
+    /// sees with the thinking open and nothing pending or being written, before any step record's, one at a time; a
+    /// record already used, or one past max_notes, is left out.  A record with no note here is left out too.
+    void arm(const std::vector<Fire>& fires);
+    /// Fact notes armed and not yet started.
+    size_t armed() const { return armed_.size(); }
     /// The token the engine must pick at this step, or -1 (pick as usual).
     int32_t forced() const { return queue_.empty() ? -1 : queue_.front(); }
     /// The token picked.  Throws std::logic_error when a note token was due and another was picked.
@@ -120,6 +128,7 @@ private:
     std::set<size_t> used_;
     std::optional<Pending> pending_;
     std::deque<int32_t> queue_;
+    std::deque<size_t> armed_;   ///< arm(): fact records whose notes wait for the thinking
     size_t writing_record_ = 0;
     std::vector<NoteEvent> events_;
 };

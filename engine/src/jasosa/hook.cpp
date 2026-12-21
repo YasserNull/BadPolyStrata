@@ -53,7 +53,11 @@ std::unique_ptr<Hook> Hook::make(const HookSettings& s, const Header& model, Spy
         if (!h->log_) throw std::runtime_error("jasosa: cannot write " + s.log_file);
         cfg.keep_scores = true;
     }
-    if (!s.run_files.empty()) h->spy_.emplace(load_many(s.run_files, model, &h->from_), cfg);
+    if (!s.run_files.empty()) {
+        h->spy_.emplace(load_many(s.run_files, model, &h->from_), cfg);
+        PromptSpy facts(h->spy_->fingerprints());
+        if (!facts.empty()) h->facts_.emplace(std::move(facts));
+    }
     if (!s.trace_file.empty()) {
         TraceConfig tc;
         tc.layers = s.trace_layers;
@@ -134,6 +138,24 @@ void Hook::on_rewind(int64_t pos) {
     if (loop_) loop_->on_rewind(pos);
 }
 
+std::vector<int> Hook::prompt_layers() const { return facts_ ? facts_->layers() : std::vector<int>{}; }
+
+void Hook::begin_prompt() {
+    if (facts_) facts_->begin();
+    prompt_missed_ = 0;
+}
+
+void Hook::on_prompt_row(int il, int64_t pos, const float* h, int n_embd) {
+    if (facts_) facts_->on_row(il, pos, h, n_embd);
+}
+
+void Hook::end_prompt(long long missed) {
+    prompt_missed_ = missed;
+    if (!facts_) return;
+    const std::vector<Fire> f = facts_->fires();
+    if (notes_) notes_->arm(f);
+}
+
 void Hook::attach_loop(LoopTokens t, LoopGuard::Log log) {
     if (!loop_cfg_) throw std::logic_error("jasosa: attach_loop without STRATA_JASOSA_LOOP");
     if (!log) log = [](const std::string& s) { std::fprintf(stderr, "strata-poly: jasosa: %s\n", s.c_str()); };
@@ -176,6 +198,11 @@ void Hook::require(const EngineGives& g) const {
             if (!given(il))
                 throw std::runtime_error("jasosa: the fingerprints have keys at layer " + name(il) +
                                          ", and this engine gives only the output row (out) for now");
+        if (facts_)
+            for (int il : facts_->layers())
+                if (std::find(g.prompt_layers.begin(), g.prompt_layers.end(), il) == g.prompt_layers.end())
+                    throw std::runtime_error("jasosa: the fingerprints have fact records keyed at layer " + name(il) +
+                                             " of the prompt, and this engine does not give the prompt's rows there");
         if (spy_->wants_routes() && !g.routes)
             throw std::runtime_error("jasosa: the fingerprints have records with routed experts, and this engine does "
                                      "not report them yet: mark them with --no-route");

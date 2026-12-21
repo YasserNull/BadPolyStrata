@@ -2,6 +2,8 @@
 #include "serve.hpp"
 
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <climits>
 #include <cstdlib>
 #include <stdexcept>
@@ -76,6 +78,17 @@ std::vector<std::string> serve_result_lines(const Hook& h, const HookSettings& s
             out.push_back("JNOTE " + std::to_string(e.step) + " " + std::to_string(f.index) + " " + f.file);
         }
     if (h.spy()) out.push_back("JSPY " + std::to_string(acted) + " " + std::to_string(seen));
+    if (const PromptSpy* f = h.facts()) {
+        out.push_back("JFACT " + std::to_string(f->rows()) + " " + std::to_string(h.prompt_missed()));
+        for (size_t r : f->records()) {
+            const float b = f->best(r);
+            char sc[32];
+            if (std::isnan(b)) std::snprintf(sc, sizeof sc, "nan");
+            else std::snprintf(sc, sizeof sc, "%.4f", b);
+            const RecordFrom& from = h.source(r);
+            out.push_back("JFACTSCORE " + std::to_string(from.index) + " " + sc + " " + from.file);
+        }
+    }
     if (const TraceRecorder* rec = h.recorder())
         out.push_back("JTRACE " + std::to_string(rec->trace().steps.size()) + " " + s.trace_file);
     return out;

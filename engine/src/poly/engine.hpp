@@ -588,6 +588,8 @@ public:
     using RowTap = std::function<void(int layer, int64_t pos, const float* row, int n_embd)>;
     void set_row_tap(std::vector<int> layers, RowTap fn);
     bool row_tap_on() const { return !row_tap_layers_.empty(); }
+    /// Whether this family calls tap_rows(), so a row tap gives rows at every layer.
+    virtual bool gives_rows() const { return false; }
     /// Rows the tap could not copy since it was set (a call being recorded, a co-read of another sequence): a caller
     /// that needs every row checks it is 0.
     long long row_tap_missed() const { return row_tap_missed_; }

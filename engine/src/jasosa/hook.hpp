@@ -14,6 +14,7 @@
 // Both may be set: training with the spy on is how a person checks that a new record fixes the answer.
 #pragma once
 
+#include "facts.hpp"
 #include "loop.hpp"
 #include "notes.hpp"
 #include "spy.hpp"
@@ -47,6 +48,7 @@ HookSettings settings_from_env(const std::function<const char*(const char*)>& ge
 struct EngineGives {
     std::vector<int> layers;
     bool routes = false;
+    std::vector<int> prompt_layers;   ///< the layers whose rows of the prompt's tokens it hands over (set_row_tap)
 };
 
 class Hook final : public Tap {
@@ -100,6 +102,17 @@ public:
     int32_t forced() const { return notes_ ? notes_->forced() : -1; }
     const NoteInjector* notes() const { return notes_ ? &*notes_ : nullptr; }
 
+    /// Fact records (FACTS.md): the layers the engine should tap for the prompt's rows (empty: no tap).  For a prompt,
+    /// call begin_prompt(), then on_prompt_row() for each new token's row at those layers, then end_prompt() before
+    /// the first pick, with the rows the engine could not copy.  end_prompt() arms the notes of the records that fired.
+    std::vector<int> prompt_layers() const;
+    void begin_prompt();
+    void on_prompt_row(int il, int64_t pos, const float* h, int n_embd);
+    void end_prompt(long long missed);
+    const PromptSpy* facts() const { return facts_ ? &*facts_ : nullptr; }
+    /// The rows end_prompt() was told the engine missed.
+    long long prompt_missed() const { return prompt_missed_; }
+
     const Spy* spy() const { return spy_ ? &*spy_ : nullptr; }
     /// Where the spy's record came from (its file and its number there).  Throws std::out_of_range without one.
     const RecordFrom& source(size_t record) const { return from_.at(record); }
@@ -110,6 +123,8 @@ public:
 private:
     Hook() = default;
     std::optional<Spy> spy_;
+    std::optional<PromptSpy> facts_;
+    long long prompt_missed_ = 0;
     std::vector<RecordFrom> from_;
     std::optional<TraceRecorder> rec_;
     std::optional<LoopConfig> loop_cfg_;

@@ -639,6 +639,25 @@ struct CacheFlags {
 };
 
 // The model as the spy's files name it: arch, layers, width, vocabulary and the weights' size.
+// What strata-poly gives a jasosa hook: the output row, and the prompt's rows at every layer where the family taps them
+// (fact records, engine/src/jasosa/FACTS.md).  No routes yet.
+static strata::poly::jasosa::EngineGives jasosa_gives(const Engine& engine) {
+    strata::poly::jasosa::EngineGives g{{strata::poly::jasosa::kOutputLayer}, false, {}};
+    if (engine.gives_rows())
+        for (int il = 0; il < engine.n_layer(); ++il) g.prompt_layers.push_back(il);
+    return g;
+}
+
+// Fact records: the prompt's rows go to the hook from the next prompt on (generate() takes the tap away before the
+// first pick).
+static void jasosa_tap_prompt(Engine& engine, strata::poly::jasosa::Hook& hook) {
+    const std::vector<int> layers = hook.prompt_layers();
+    if (layers.empty()) return;
+    hook.begin_prompt();
+    strata::poly::jasosa::Hook* h = &hook;
+    engine.set_row_tap(layers, [h](int il, int64_t pos, const float* row, int n) { h->on_prompt_row(il, pos, row, n); });
+}
+
 static strata::poly::jasosa::Header jasosa_model(const Engine& engine) {
     uint64_t bytes = 0;
     for (const auto& v : engine.model_views()) bytes += v.second;
@@ -1541,6 +1560,14 @@ struct Session {
             Result trial_done;   // a trials run gives no answer of its own
             trial_done.finish = "trials";
             return trial_done;
+        }
+        if (jasosa && engine.row_tap_on()) {   // fact records: the prompt's rows are in; the answer's are not tapped
+            const long long missed = engine.row_tap_missed();
+            engine.set_row_tap({}, nullptr);
+            jasosa->end_prompt(missed);
+            if (const auto* f = jasosa->facts())
+                std::fprintf(stderr, "strata-poly: jasosa: the fact records saw %lld prompt rows (%lld missed), %zu fired\n",
+                             f->rows(), missed, f->fires().size());
         }
         if (max_new > 0 && jasosa) {
             // jasosa: a token at a time with its logits on the host, no guesses and no card picks, so the output row
@@ -4743,6 +4770,9 @@ int serve(Session& ss) {
                 ss.jasosa.reset();
                 ss.follow = follow_before;
                 ss.jasosa_acted = ss.jasosa_seen = 0;
+                try { ss.engine.set_row_tap({}, nullptr); } catch (const std::exception& e) {
+                    std::fprintf(stderr, "strata-poly: jasosa: set_row_tap: %s\n", e.what());
+                }
                 try { ss.engine.keep_out_row(false); } catch (const std::exception& e) {
                     std::fprintf(stderr, "strata-poly: jasosa: keep_out_row(false): %s\n", e.what());
                 }
@@ -4775,8 +4805,9 @@ int serve(Session& ss) {
                             ss.jasosa->seed_notes(ids, 0);   // the prompt says whether the thinking is open
                         }
                     }
-                    ss.jasosa->require(jas::EngineGives{{jas::kOutputLayer}, false});
+                    ss.jasosa->require(jasosa_gives(engine));
                     engine.keep_out_row(true);
+                    jasosa_tap_prompt(engine, *ss.jasosa);
                     if (!jreq->follow.empty()) {   // replay an answer: its ids in place of the picks, and no more
                         ss.follow = &jreq->follow;
                         max_new = (long long) jreq->follow.size();
@@ -6887,8 +6918,9 @@ int main(int argc, char** argv) {
                 ss.jasosa->seed_notes(before, (int64_t) resumed.size());
                 std::fprintf(stderr, "strata-poly: jasosa: notes on (at most %d an answer)\n", js.notes.max_notes);
             }
-            ss.jasosa->require(jas::EngineGives{{jas::kOutputLayer}, false});   // the output row; no routes yet
+            ss.jasosa->require(jasosa_gives(engine));   // the output row, the prompt's rows where the family taps them
             engine.keep_out_row(true);
+            jasosa_tap_prompt(engine, *ss.jasosa);
             std::string spy_files;   // each file with its records' numbers in the set, which stderr and the log use
             for (size_t r = 0, f = 0; f < js.run_files.size(); ++f) {
                 size_t n = 0;

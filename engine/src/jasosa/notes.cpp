@@ -65,6 +65,7 @@ NoteConfig parse_notes(const char* notes, const char* prefix, const char* suffix
     if (suffix) c.suffix = unescape_newlines(suffix);
     check_frame(c.prefix, "STRATA_JASOSA_NOTE_PREFIX");
     check_frame(c.suffix, "STRATA_JASOSA_NOTE_SUFFIX");
+    check_frame(c.fact_prefix, "the fact prefix");
     return c;
 }
 
@@ -88,9 +89,10 @@ std::vector<NoteText> note_texts(const Fingerprints& f, const NoteConfig& c, con
     for (size_t i = 0; i < f.records.size(); ++i) {
         const Record& r = f.records[i];
         if ((r.action & kActNote) == 0) continue;
-        NoteText n{i, r.note, v.encode(c.prefix + r.note + c.suffix), 0};
-        if (!c.prefix.empty()) {   // the prefix's own ids, when the joint text starts with them
-            const std::vector<int32_t> p = v.encode(c.prefix);
+        const std::string& prefix = r.where == kWherePrompt ? c.fact_prefix : c.prefix;
+        NoteText n{i, r.note, v.encode(prefix + r.note + c.suffix), 0};
+        if (!prefix.empty()) {   // the prefix's own ids, when the joint text starts with them
+            const std::vector<int32_t> p = v.encode(prefix);
             if (p.size() < n.ids.size() && std::equal(p.begin(), p.end(), n.ids.begin())) n.prefix_len = p.size();
         }
         for (int32_t id : n.ids)
@@ -166,8 +168,28 @@ void NoteInjector::seed(const std::vector<int32_t>& ids, int64_t first_step) {
     }
 }
 
+void NoteInjector::arm(const std::vector<Fire>& fires) {
+    if (!cfg_.on) return;
+    for (const Fire& f : fires) {
+        if (!notes_.count(f.record) || used_.count(f.record)) continue;
+        if (std::find(armed_.begin(), armed_.end(), f.record) != armed_.end()) continue;
+        armed_.push_back(f.record);
+        events_.push_back({NoteEvent::Fired, f.record, step_, f.score, "prompt"});
+        char b[64];
+        std::snprintf(b, sizeof b, "%.4f", f.score);
+        say("note: " + rname(f.record) + " fired on the prompt (score " + b + "); its note goes in when the thinking is open");
+    }
+}
+
 void NoteInjector::on_fires(const std::vector<Fire>& fires) {
     if (!cfg_.on || writing() || pending_ || !open_ || written_ >= cfg_.max_notes) return;
+    while (!armed_.empty()) {   // a fact the prompt named comes first: it is what the answer starts from
+        const size_t r = armed_.front();
+        armed_.pop_front();
+        if (used_.count(r)) continue;
+        start(r, "a fact the prompt named");
+        return;
+    }
     for (const Fire& f : fires) {
         if (!notes_.count(f.record) || used_.count(f.record)) continue;
         events_.push_back({NoteEvent::Fired, f.record, step_, f.score, ""});
