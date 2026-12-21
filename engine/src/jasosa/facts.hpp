@@ -9,9 +9,37 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace strata::poly::jasosa {
+
+/// One layer's numbers when a fact record is planned from captures (jasosa_tool fact).
+struct FactLayer {
+    int layer = 0;
+    size_t fire = 0, quiet = 0;   ///< how many examples had a key there
+    float lowest_fire = 1.f;      ///< each wording against the others (leave one out); 1 with one wording
+    float highest_quiet = -1.f;   ///< each name that must stay quiet: its best cosine with any wording's key
+    bool ok = false;              ///< every example has a key here and lowest_fire > highest_quiet
+    float threshold = 0.f;        ///< when ok: halfway, or with no quiet name `margin` under lowest_fire (never under floor)
+};
+
+struct FactPlan {
+    bool ok = false;   ///< a layer tells the wordings from the quiet names
+    int layer = -1;    ///< the ok layer with the widest gap (lowest_fire - highest_quiet); the lower one on a tie
+    float threshold = 0.f;
+    std::vector<FactLayer> layers;   ///< every layer looked at, rising
+};
+
+/// `fire`: the subject's last token in each wording that must fire, one path (a key per layer) each; `quiet`: the last
+/// token of each name that must not.  `layers`: the layers to look at (empty: every middle layer the first wording
+/// has).  Throws std::invalid_argument with no wording.
+FactPlan plan_fact(const std::vector<std::vector<Key>>& fire, const std::vector<std::vector<Key>>& quiet,
+                   std::vector<int> layers = {}, float floor = 0.5f, float margin = 0.05f);
+
+/// The fact record of a plan: every wording's key at the plan's layer, its threshold, the note.  Throws
+/// std::invalid_argument when the plan is not ok or the note is one check_note() refuses.
+Record fact_record(const std::vector<std::vector<Key>>& fire, const FactPlan& plan, const std::string& note);
 
 class PromptSpy {
 public:

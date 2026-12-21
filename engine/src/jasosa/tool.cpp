@@ -2,6 +2,7 @@
 // step where the wrong reasoning started into a record, sets a record's threshold from other paths, and lists a file.
 // Tokens are ids; with --model M.gguf show and mark also print their text, from that file's vocabulary (text.hpp).
 #include "calibrate.hpp"
+#include "facts.hpp"
 #include "find.hpp"
 #include "judge.hpp"
 #include "learn.hpp"
@@ -61,6 +62,12 @@ const char* const kUsage =
     "      how close the record comes to each trace, step by step: the best step and the steps at or above its threshold\n"
     "  jasosa_tool diff A.jsonl B.jsonl [--context 3] [--rows 20]\n"
     "      two step logs (STRATA_JASOSA_LOG) side by side from the first step whose tokens differ\n"
+    "  jasosa_tool fact --pos CAPTURE.jstr:POS... [--neg CAPTURE.jstr:POS]... --note TEXT --out FILE.jssa\n"
+    "                   [--layers L,L] [--json]\n"
+    "      a fact record (FACTS.md) from captures (the JASOSA line's capture=): --pos the subject's last token in each\n"
+    "      wording that must fire, --neg the last token of each name that must not; POS is the prompt position. The\n"
+    "      layer that tells them apart best is kept, the threshold halfway; the record is added to FILE.jssa (made if\n"
+    "      missing).  Exit 3 when no layer tells them apart.  --json: the numbers as one JSON line on stdout\n"
     "  jasosa_tool info FILE.jssa\n"
     "      the file's model and records\n"
     "STEP is the step's number as show lists it.  Layer 'out' is the output row.\n";
@@ -499,6 +506,86 @@ int diff_cmd(const std::vector<std::string>& a) {
     return 0;
 }
 
+// fact: a fact record from captures (FACTS.md).
+std::vector<Key> capture_ref(const std::string& ref, Header* header) {
+    const size_t colon = ref.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 == ref.size()) usage_error("expected CAPTURE.jstr:POS, not " + ref);
+    const Trace t = load_trace(ref.substr(0, colon));
+    const long long pos = number(ref.substr(colon + 1), "POS");
+    if (header) {
+        if (header->n_embd != 0 && (header->model_id != t.header.model_id || header->n_embd != t.header.n_embd))
+            throw std::runtime_error("jasosa_tool: " + ref + " is of another model than the first capture");
+        *header = t.header;
+    }
+    for (const Step& st : t.steps)
+        if (st.pos == pos) return st.keys;
+    throw std::runtime_error("jasosa_tool: " + ref.substr(0, colon) + " has no step at position " + std::to_string(pos));
+}
+
+int fact_cmd(const std::vector<std::string>& a) {
+    std::vector<std::vector<Key>> fire, quiet;
+    std::string note, out;
+    std::vector<int> layers;
+    bool json = false;
+    Header header;
+    for (size_t i = 1; i < a.size(); ++i) {
+        if (a[i] == "--json") {
+            json = true;
+            continue;
+        }
+        if (i + 1 >= a.size()) usage_error(a[i] + " needs a value");
+        if (a[i] == "--pos") fire.push_back(capture_ref(a[++i], &header));
+        else if (a[i] == "--neg") quiet.push_back(capture_ref(a[++i], &header));
+        else if (a[i] == "--note") note = a[++i];
+        else if (a[i] == "--out") out = a[++i];
+        else if (a[i] == "--layers") {
+            std::stringstream ss(a[++i]);
+            for (std::string l; std::getline(ss, l, ',');) layers.push_back((int) number(l, "--layers"));
+        } else usage_error("unknown option " + a[i]);
+    }
+    if (fire.empty() || note.empty() || out.empty()) usage_error("fact needs --pos, --note and --out");
+    const FactPlan plan = plan_fact(fire, quiet, layers);
+    if (json) {
+        std::string j = "{\"ok\":" + std::string(plan.ok ? "true" : "false") + ",\"layer\":" + std::to_string(plan.layer);
+        char b[64];
+        std::snprintf(b, sizeof b, ",\"threshold\":%.4f,\"layers\":[", plan.threshold);
+        j += b;
+        for (size_t k = 0; k < plan.layers.size(); ++k) {
+            const FactLayer& l = plan.layers[k];
+            std::snprintf(b, sizeof b, "%s{\"layer\":%d,\"ok\":%s,", k ? "," : "", l.layer, l.ok ? "true" : "false");
+            j += b;
+            std::snprintf(b, sizeof b, "\"lowest_fire\":%.4f,\"highest_quiet\":%.4f}", l.lowest_fire, l.highest_quiet);
+            j += b;
+        }
+        j += "],\"wordings\":" + std::to_string(fire.size()) + ",\"quiet\":" + std::to_string(quiet.size()) + "}";
+        std::printf("%s\n", j.c_str());
+    } else {
+        for (const FactLayer& l : plan.layers)
+            std::printf("layer %d  lowest firing %.4f  highest quiet %.4f  %s\n", l.layer, l.lowest_fire, l.highest_quiet,
+                        l.ok ? "tells them apart" : "does not");
+        if (fire.size() == 1) std::printf("one wording only: the firing side is the key itself, so the threshold is a guess\n");
+    }
+    if (!plan.ok) {
+        std::fprintf(stderr, "jasosa_tool: no layer tells the wordings from the quiet names\n");
+        return 3;
+    }
+    const Record r = fact_record(fire, plan, note);
+    Fingerprints f;
+    if (std::filesystem::exists(out)) {
+        f = load(out);
+        if (f.header.model_id != header.model_id || f.header.n_embd != header.n_embd)
+            throw std::runtime_error("jasosa_tool: " + out + " is of another model than the captures");
+    } else {
+        f.header = header;
+    }
+    f.records.push_back(r);
+    save(out, f);
+    if (!json)
+        std::printf("record %zu of %s: layer %d, threshold %.4f, %zu keys\n", f.records.size() - 1, out.c_str(), plan.layer,
+                    plan.threshold, r.keys.size());
+    return 0;
+}
+
 int info(const std::string& path) {
     const Fingerprints f = load(path);
     std::printf("fingerprints %s: model %016llx, width %u, vocabulary %u, %zu records\n", path.c_str(),
@@ -838,6 +925,7 @@ int main(int argc, char** argv) {
         if (a[0] == "find") return find_cmd(a);
         if (a[0] == "learn") return learn_cmd(a);
         if (a[0] == "diff") return diff_cmd(a);
+        if (a[0] == "fact") return fact_cmd(a);
         if (a[0] == "info" && a.size() == 2) return info(a[1]);
         usage_error("unknown command or wrong arguments");
     } catch (const std::exception& e) {

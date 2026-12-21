@@ -1133,6 +1133,62 @@ void test_capture() {
     std::filesystem::remove(hs.capture_file);
 }
 
+// plan_fact: the layer that tells the wordings from the quiet names, and the record made from it.
+void test_plan_fact() {
+    std::mt19937 rng(23);
+    const int n = 64;
+    const auto noisy = [&](const std::vector<float>& base, float amount) {
+        std::vector<float> v = base;
+        std::normal_distribution<float> d(0.f, 1.f);
+        for (float& x : v) x += amount * d(rng);
+        return v;
+    };
+    const auto subj = random_row(rng, n), near_name = random_row(rng, n);
+    // layer 10: wordings close, quiet names far.  layer 20: a quiet name as close as the wordings.
+    std::vector<std::vector<Key>> fire, quiet;
+    for (int i = 0; i < 3; ++i) {
+        const auto a = noisy(subj, 0.2f), b = noisy(subj, 0.6f);
+        fire.push_back({quantize(a.data(), n, 10), quantize(b.data(), n, 20)});
+    }
+    for (int i = 0; i < 2; ++i) {
+        const auto a = random_row(rng, n), b = noisy(subj, 0.3f);
+        quiet.push_back({quantize(a.data(), n, 10), quantize(b.data(), n, 20)});
+    }
+    const FactPlan p = plan_fact(fire, quiet);
+    check(p.layers.size() == 2 && p.layers[0].layer == 10 && p.layers[1].layer == 20, "plan_fact: both layers looked at");
+    check(p.layers[0].ok && !p.layers[1].ok, "plan_fact: layer 10 tells them apart, layer 20 does not");
+    check(p.ok && p.layer == 10 && p.threshold > p.layers[0].highest_quiet && p.threshold < p.layers[0].lowest_fire,
+          "plan_fact: layer 10 is chosen, the threshold between");
+    const Record r = fact_record(fire, p, "The subject is a test.");
+    check(r.where == kWherePrompt && r.action == kActNote && r.keys.size() == 3 && r.keys[0].layer == 10,
+          "plan_fact: the record holds every wording's key at the layer");
+    Fingerprints f{{1, (uint32_t) n, 100}, {r}};
+    check(!throws([&] { (void) encode(f); }), "plan_fact: the record is valid");
+    // the record fires on a new wording and not on a quiet name (through PromptSpy)
+    PromptSpy ps(f);
+    const auto fresh = noisy(subj, 0.2f);
+    ps.on_row(10, 0, fresh.data(), n);
+    check(ps.fires().size() == 1, "plan_fact: a wording it was not made from fires it");
+    ps.begin();
+    std::vector<float> q;
+    for (const Key& k : quiet[0])
+        if (k.layer == 10) {
+            q.resize((size_t) n);
+            dequantize(k, q.data());
+        }
+    ps.on_row(10, 0, q.data(), n);
+    check(ps.fires().empty(), "plan_fact: a quiet name does not");
+    // nothing tells them apart: refused
+    std::vector<std::vector<Key>> twin = {fire[0]};
+    const FactPlan bad = plan_fact(fire, {fire[1]});
+    check(!bad.ok && throws([&] { (void) fact_record(fire, bad, "x"); }), "plan_fact: a quiet name among the wordings is refused");
+    const FactPlan one = plan_fact(twin, {});
+    check(one.ok && one.layers[0].lowest_fire == 1.f && std::abs(one.threshold - 0.95f) < 1e-6f,
+          "plan_fact: one wording and no quiet name: the threshold is a margin under 1");
+    check(throws([&] { (void) plan_fact({}, quiet); }), "plan_fact: no wording is refused");
+    check(throws([&] { (void) fact_record(fire, p, "caf\xc3\xa9"); }), "plan_fact: a note outside ASCII is refused");
+}
+
 // Several record files in one run: one set, file after file, each record named by its file.
 void test_hook_files() {
     std::mt19937 rng(13);
@@ -1658,6 +1714,7 @@ int main() {
     test_hook_notes();
     test_hook_facts();
     test_capture();
+    test_plan_fact();
     test_hook_files();
     test_serve_line();
     test_loop();
