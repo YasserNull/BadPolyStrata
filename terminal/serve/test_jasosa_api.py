@@ -39,7 +39,14 @@ def answer_lines(line, ids):
         if w.startswith("trace="):
             Path(w[6:]).write_bytes(b"JSTR")
             out.append(f"JTRACE 12 {w[6:]}")
+        if w.startswith("capture="):                     # the mock reads the whole prompt unless told it held some
+            Path(w[8:]).write_bytes(b"JSTR")
+            first = len(ids) - 1 if answer_lines.held and answer_lines.held.pop(0) else 0
+            out.append(f"JCAPTURE {len(ids) - first} {first} {w[8:]}")
     return out
+
+
+answer_lines.held = []   # per capture to come: True, the mock held all of the prompt but its last token
 
 
 class FollowEngine(MockEngine):
@@ -424,7 +431,141 @@ class Engine(unittest.TestCase):
             list(e.generate([1], 8, {"_jasosa": self.job()}, threading.Event(), embeddings=b"x"))
 
 
+class Capture(Base):
+    MSGS = [{"role": "user", "content": "Who is Zorvex?"}]
+
+    def tearDown(self):
+        answer_lines.held = []
+        super().tearDown()
+
+    def test_capture_finds_the_subject(self):
+        code, out = self.post("/v1/jasosa/fact/capture", {"messages": self.MSGS, "subject": "Zorvex", "layers": [1, 2]})
+        self.assertEqual(code, 200, out)
+        ids = self.engine.last_prompt
+        self.assertEqual(self.svc.tok.decode([ids[out["pos"]]]), "x")
+        self.assertEqual(self.svc.tok.decode(ids[:out["pos"] + 1])[-len("Zorvex"):], "Zorvex")
+        self.assertEqual(out["token"], "x")
+        self.assertEqual(out["first"], 0)
+        line = self.engine.jasosa_lines[-1]
+        self.assertIn(" capture=", line)
+        self.assertTrue(line.endswith(" layers=1,2"), line)
+        self.assertTrue((Path(self.tmp.name) / "captures" / (out["capture"] + ".jstr")).is_file())
+
+    def test_last_occurrence_in_the_last_user_message(self):
+        msgs = [{"role": "user", "content": "Zorvex?"}, {"role": "assistant", "content": "Who?"},
+                {"role": "user", "content": "Zorvex, then Zorvex again"}]
+        code, out = self.post("/v1/jasosa/fact/capture", {"messages": msgs, "subject": "Zorvex", "layers": [3]})
+        self.assertEqual(code, 200, out)
+        text = self.svc.tok.decode(self.engine.last_prompt[:out["pos"] + 1])
+        self.assertTrue(text.endswith("then Zorvex"), text[-30:])
+
+    def test_held_part_is_read_again_after_forget(self):
+        answer_lines.held = [True]                         # the first capture reads nothing of the subject
+        self.engine.forgets = True
+        self.engine.forget = mock.Mock(return_value={})
+        code, out = self.post("/v1/jasosa/fact/capture", {"messages": self.MSGS, "subject": "Zorvex", "layers": [1]})
+        self.assertEqual(code, 200, out)
+        self.engine.forget.assert_called_once()
+        self.assertEqual(len([x for x in self.engine.jasosa_lines if "capture=" in x]), 2)
+
+    def test_held_part_without_forget_is_refused(self):
+        answer_lines.held = [True]
+        code, out = self.post("/v1/jasosa/fact/capture", {"messages": self.MSGS, "subject": "Zorvex", "layers": [1]})
+        self.assertEqual(code, 400)
+        self.assertIn("held", json.dumps(out))
+
+    def test_refusals(self):
+        for body, why in (({"messages": self.MSGS, "subject": "Quillon", "layers": [1]}, "not found"),
+                          ({"messages": [{"role": "user", "content": "Zorvex"}, {"role": "assistant", "content": "ok"},
+                                         {"role": "user", "content": "and him?"}], "subject": "Zorvex", "layers": [1]},
+                           "not found"),
+                          ({"messages": self.MSGS, "subject": "", "layers": [1]}, "subject"),
+                          ({"messages": self.MSGS, "subject": "Zorvex", "layers": []}, "layers"),
+                          ({"messages": self.MSGS, "subject": "Zorvex", "layers": [1, 1]}, "layers"),
+                          ({"messages": self.MSGS, "subject": "Zorvex", "layers": ["1"]}, "layers")):
+            code, out = self.post("/v1/jasosa/fact/capture", body)
+            self.assertEqual(code, 400, body)
+            self.assertIn(why, json.dumps(out), body)
+
+
+FACTS = BUILD / "jasosa_facts_toy"   # ctest jasosa_facts_toy makes its captures
+# the toy's chat prompt starts "<|im_start|>user\n" (6 tokens): the last letter of WORD in QUESTION
+TOY_POS = {"p1": ("Who is Zorvex?", "Zorvex"), "p2": ("Tell me about Zorvex.", "Zorvex"),
+           "p3": ("What does Zorvex make?", "Zorvex"), "n1": ("Who is Ada?", "Ada"), "n2": ("Who is Marlo?", "Marlo"),
+           "n3": ("Who is Zorvan?", "Zorvan")}
+
+
+def toy_pos(name):
+    q, w = TOY_POS[name]
+    return 6 + q.index(w) + len(w) - 1
+
+
+@unittest.skipUnless((BUILD / "jasosa_tool").is_file() and (FACTS / "p1.jstr").is_file(),
+                     "needs jasosa_tool and the toy's captures: cmake --build build --target jasosa_tool && ctest -R jasosa")
+class FactRecord(Base):
+    def setUp(self):
+        super().setUp()
+        os.environ["STRATA_JASOSA_TOOL"] = str(BUILD / "jasosa_tool")
+        d = Path(self.tmp.name) / "captures"
+        d.mkdir(parents=True)
+        for name in TOY_POS:
+            (d / f"k{name}.jstr").write_bytes((FACTS / f"{name}.jstr").read_bytes())
+
+    def ref(self, name):
+        return {"capture": "k" + name, "pos": toy_pos(name)}
+
+    def test_record_from_captures(self):
+        code, out = self.post("/v1/jasosa/fact/record", {
+            "pos": [self.ref("p1"), self.ref("p2"), self.ref("p3")],
+            "neg": [self.ref("n1"), self.ref("n2"), self.ref("n3")], "note": "Zorvex is a toy robot."})
+        self.assertEqual(code, 200, out)
+        self.assertIsNotNone(out["candidate"])
+        self.assertGreater(out["layer"], 0)
+        self.assertEqual([x["layer"] for x in out["layers"]], [0, 1, 2, 3])
+        self.assertFalse(out["layers"][0]["ok"])
+        cid = out["candidate"]
+        f = Path(self.tmp.name) / "candidates" / MODEL / (cid + ".jssa")
+        import subprocess
+        info = subprocess.run([str(BUILD / "jasosa_tool"), "info", str(f)], capture_output=True, text=True).stdout
+        self.assertIn("fact (prompt)", info)
+        code, chat = self.chat({"strata_jasosa": {"candidate": cid}})
+        self.assertEqual(code, 200, chat)
+        self.assertIn(" run=" + str(f), self.engine.jasosa_lines[-1])
+        self.assertEqual(self.post("/v1/jasosa/lessons/save", {"candidate": cid, "id": "F1"}), (200, {"id": "F1"}))
+        listed = self.get("/v1/jasosa/lessons")["lessons"]
+        self.assertEqual([(x["id"], x["action"]) for x in listed], [("F1", "fact")])
+
+    def test_no_layer_gives_no_candidate(self):
+        code, out = self.post("/v1/jasosa/fact/record", {"pos": [self.ref("p1"), self.ref("p2")],
+                                                         "neg": [self.ref("p1")], "note": "x", "layers": [1]})
+        self.assertEqual(code, 200, out)
+        self.assertIsNone(out["candidate"])
+        self.assertFalse(out["layers"][0]["ok"])
+
+    def test_refusals(self):
+        for body, why in (({"pos": [], "note": "x"}, "pos"),
+                          ({"pos": [{"capture": "kNo", "pos": 1}], "note": "x"}, "no capture"),
+                          ({"pos": [{"capture": "kp1", "pos": -1}], "note": "x"}, "pos"),
+                          ({"pos": [self.ref("p1")], "note": "caf\u00e9"}, "ASCII"),
+                          ({"pos": [{"capture": "kp1", "pos": 999}], "note": "x"}, "jasosa_tool")):
+            code, out = self.post("/v1/jasosa/fact/record", body)
+            self.assertEqual(code, 400, body)
+            self.assertIn(why, json.dumps(out), body)
+
+
 class Lines(unittest.TestCase):
+    def test_fact_lines_and_result(self):
+        out = {}
+        self.assertTrue(jasosa_api.read_line(out, "JCAPTURE 14 30 /c/k1.jstr"))
+        self.assertTrue(jasosa_api.read_line(out, "JFACT 120 0"))
+        self.assertTrue(jasosa_api.read_line(out, "JFACTSCORE 0 0.8123 /l/F1.jssa"))
+        self.assertTrue(jasosa_api.read_line(out, "JFACTSCORE 0 nan /l/F2.jssa"))
+        self.assertEqual(out["capture"], (14, 30, "/c/k1.jstr"))
+        r = jasosa_api.result({"out": out, "names": {"/l/F1.jssa": ("lesson", "F1"), "/l/F2.jssa": ("candidate", "c1")},
+                               "trace": None})
+        self.assertEqual(r["facts"], {"rows": 120, "missed": 0,
+                                      "scores": [{"lesson": "F1", "score": 0.8123}, {"candidate": "c1", "score": None}]})
+
     def test_read_line(self):
         out = {}
         self.assertTrue(jasosa_api.read_line(out, "JNOTE 3 1 /a b.jssa"))

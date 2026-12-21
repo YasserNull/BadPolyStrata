@@ -12855,6 +12855,18 @@ def make_handler(svc: Service):
             if path == "/v1/jasosa/record":
                 self._json(200, jasosa_api.make_record(svc, req))
                 return
+            if path == "/v1/jasosa/fact/capture":
+                self.cancel = threading.Event()
+                self._watch_client(self.cancel)
+                self.held.enter_context(svc.use_model(req.get("model"), self.cancel))
+                try:
+                    self._json(200, jasosa_api.capture(svc, req, self.cancel, openai_to_messages))
+                except EngineDied as e:
+                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                return
+            if path == "/v1/jasosa/fact/record":
+                self._json(200, jasosa_api.make_fact(svc, req))
+                return
             if path == "/v1/jasosa/lessons/save":
                 self._json(200, jasosa_api.save_lesson(svc, req))
                 return

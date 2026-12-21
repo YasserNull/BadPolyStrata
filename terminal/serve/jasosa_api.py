@@ -146,7 +146,8 @@ def parse_request(svc, req: dict) -> dict | None:
 
 
 def read_line(out: dict, line: str) -> bool:
-    """One of the engine's JNOTE / JSPY / JTRACE lines into `out`; False for any other line."""
+    """One of the engine's JNOTE / JSPY / JTRACE / JCAPTURE / JFACT / JFACTSCORE lines into `out`; False for any
+    other line."""
     f = line.split()
     if not f:
         return False
@@ -157,6 +158,13 @@ def read_line(out: dict, line: str) -> bool:
             out["spy"] = (int(f[1]), int(f[2]))
         elif f[0] == "JTRACE" and len(f) >= 3:
             out["trace"] = (int(f[1]), " ".join(f[2:]))
+        elif f[0] == "JCAPTURE" and len(f) >= 4:
+            out["capture"] = (int(f[1]), int(f[2]), " ".join(f[3:]))
+        elif f[0] == "JFACT" and len(f) == 3:
+            out["facts"] = (int(f[1]), int(f[2]))
+        elif f[0] == "JFACTSCORE" and len(f) >= 4:
+            score = None if f[2] == "nan" else float(f[2])
+            out.setdefault("fact_scores", []).append((int(f[1]), score, " ".join(f[3:])))
         else:
             return False
     except ValueError:
@@ -173,9 +181,16 @@ def result(job: dict) -> dict:
         notes.append({kind: rid, "step": step})
     spy = out.get("spy")
     tr = out.get("trace")
-    return {"notes": notes,
-            "spy": {"acted": spy[0], "seen": spy[1]} if spy else None,
-            "trace": {"id": job["trace"], "steps": tr[0]} if tr and job.get("trace") else None}
+    r = {"notes": notes,
+         "spy": {"acted": spy[0], "seen": spy[1]} if spy else None,
+         "trace": {"id": job["trace"], "steps": tr[0]} if tr and job.get("trace") else None}
+    if out.get("facts"):                                      # fact records (FACTS.md): what they saw of the prompt
+        scores = []
+        for _index, score, path in out.get("fact_scores", []):
+            kind, rid = job["names"].get(path, ("lesson", None))
+            scores.append({kind: rid, "score": score})
+        r["facts"] = {"rows": out["facts"][0], "missed": out["facts"][1], "scores": scores}
+    return r
 
 
 # ---------------------------------------------------------------------------------------------- POST /v1/jasosa/trace
@@ -523,6 +538,156 @@ def check(svc, body: dict, cancel, to_messages):
             changed.append(q["id"])
         yield ev
     yield {"result": {"same": same, "changed": changed, "fired": fired, "total": len(qs)}}
+
+
+# ------------------------------------------------------------------------------------------ fact records (FACTS.md)
+#
+#   POST /v1/jasosa/fact/capture  {"messages": [...], "subject": "Ada Lovelace", "layers": [12, 16, 20],
+#                                  "reasoning_effort": ...}
+#     -> {"capture": "k3c1...", "pos": 41, "token": "lace", "first": 30, "rows": 14}
+#        The prompt's rows at those layers (JASOSA capture=, GEN of one token).  `pos` is the prompt position of the
+#        subject's last token, found in the last user message from the tokenizer's own text (its last occurrence
+#        there).  The engine reads only the tokens it does not hold already: when the subject is among those it held,
+#        the server drops the engine's held conversations (FORGET, as a new chat does) and captures once more.
+#   POST /v1/jasosa/fact/record  {"pos": [{"capture": "k3c1...", "pos": 41}, ...], "neg": [...],
+#                                 "note": "Ada Lovelace wrote ...", "layers": [16]}
+#     -> {"candidate": "c41a..." | null, "layer": 16, "threshold": 0.71, "layers": [{"layer", "ok", "lowest_fire",
+#         "highest_quiet"}, ...]}
+#        jasosa_tool fact: the layer that tells the wordings (pos) from the names that must stay quiet (neg), into a
+#        candidate of its own; "candidate": null when no layer does.  The candidate is used, checked, saved and
+#        removed like any other (strata_jasosa.candidate, /check, /lessons/save, DELETE /lessons/<id>).
+
+CAPTURE_TAIL = 512        # tokens of the prompt's end searched for the subject
+KEEP_CAPTURES = 200
+MAX_SUBJECT = 200
+
+
+def captures_dir(svc) -> Path:
+    return base_dir(svc) / "captures"
+
+
+def subject_pos(tok, ids: list[int], subject: str) -> tuple[int, str]:
+    """The prompt position of the last token that holds the subject's last character, the subject's last
+    occurrence in the last user message.  -> (pos, that token's text).  Raises ValueError when it is not there."""
+    start = max(0, len(ids) - CAPTURE_TAIL)
+    tail = ids[start:]
+    text = tok.decode(tail)
+    at = text.rfind(subject)
+    user = text.rfind("<|im_start|>user")
+    if at < 0 or (user >= 0 and at < user):
+        raise ValueError("subject: not found in the last user message")
+    end = at + len(subject) - 1                               # the subject's last character
+    for i in range(len(tail)):
+        if len(tok.decode(tail[:i + 1])) > end:
+            return start + i, tok.decode([tail[i]])
+    raise ValueError("subject: not found in the last user message")
+
+
+def _check_layers(layers, what="layers") -> list[int]:
+    if not isinstance(layers, list) or not 1 <= len(layers) <= 16 or any(
+            isinstance(x, bool) or not isinstance(x, int) or not 0 <= x < 1024 for x in layers) \
+            or len(set(layers)) != len(layers):
+        raise ValueError(f"{what}: 1..16 different layer numbers")
+    return layers
+
+
+def capture(svc, body: dict, cancel, to_messages) -> dict:
+    """POST /v1/jasosa/fact/capture (see above)."""
+    need_model(svc)
+    subject = body.get("subject")
+    if not isinstance(subject, str) or not subject.strip() or len(subject) > MAX_SUBJECT:
+        raise ValueError(f"subject: the name as the last user message writes it (1..{MAX_SUBJECT} characters)")
+    layers = _check_layers(body.get("layers"))
+    req = {k: v for k, v in body.items() if k not in ("subject", "layers")}
+    messages, tools, kw = to_messages(req)
+    if not messages:
+        raise ValueError("messages: the prompt with the subject in its last user message")
+    ids, thinking, _ = svc.prepare(messages, tools, kw, 1, req=req, cancel=cancel)
+    pos, token = subject_pos(svc.tok, ids, subject)
+    d = captures_dir(svc)
+    d.mkdir(parents=True, exist_ok=True)
+    old = sorted(d.glob("*.jstr"), key=lambda p: p.stat().st_mtime)
+    for p in old[:max(0, len(old) - KEEP_CAPTURES + 1)]:
+        p.unlink(missing_ok=True)
+    kid = "k" + uuid.uuid4().hex[:20]
+    path = _plain(d / (kid + ".jstr"))
+    for attempt in (0, 1):
+        job = {"line": f"JASOSA capture={path} layers=" + ",".join(str(x) for x in layers), "names": {},
+               "trace": None, "out": {}}
+        for _kind, _x in svc.run(ids, thinking, None, 1, {"temperature": 0, "_jasosa": job}, cancel):
+            pass
+        if not job.get("sent"):
+            raise ValueError("the engine was not asked for the capture")
+        got = job["out"].get("capture")
+        if not got or got[0] < 1:
+            raise ValueError("the engine captured no row")
+        rows, first, _file = got
+        if first <= pos:
+            return {"capture": kid, "pos": pos, "token": token, "first": first, "rows": rows}
+        if attempt or not getattr(svc.engine, "forgets", False):
+            raise ValueError("subject: the engine held that part of the prompt already, so it gave no row for it")
+        svc.engine.forget()                                   # as a new chat: the engine reads the prompt again
+    raise ValueError("unreachable")
+
+
+def make_fact(svc, body: dict) -> dict:
+    """POST /v1/jasosa/fact/record (see above)."""
+    import json
+    import subprocess
+    import time
+    mid = need_model(svc)
+
+    def refs(key, need):
+        xs = body.get(key, [])
+        if not isinstance(xs, list) or len(xs) > 32 or (need and not xs):
+            raise ValueError(f"{key}: {'1' if need else '0'}..32 of {{\"capture\": id, \"pos\": N}}")
+        out = []
+        for x in xs:
+            if not isinstance(x, dict):
+                raise ValueError(f'{key}: each is {{"capture": id, "pos": N}}')
+            kid = check_id(x.get("capture"), "capture")
+            p = captures_dir(svc) / (kid + ".jstr")
+            if not p.is_file():
+                raise ValueError(f"no capture {kid!r} (POST /v1/jasosa/fact/capture makes one)")
+            pos = x.get("pos")
+            if isinstance(pos, bool) or not isinstance(pos, int) or pos < 0:
+                raise ValueError(f"{key}: pos, the prompt position (0 or more)")
+            out.append(f"{_plain(p)}:{pos}")
+        return out
+    pos, neg = refs("pos", True), refs("neg", False)
+    note = check_note(body.get("note"))
+    args = []
+    for r in pos:
+        args += ["--pos", r]
+    for r in neg:
+        args += ["--neg", r]
+    if body.get("layers") is not None:
+        args += ["--layers", ",".join(str(x) for x in _check_layers(body["layers"]))]
+    d = candidates_dir(svc, mid)
+    d.mkdir(parents=True, exist_ok=True)
+    old = sorted(d.glob("*.jssa"), key=lambda p: p.stat().st_mtime)
+    for p in old[:max(0, len(old) - KEEP_CANDIDATES + 1)]:
+        p.unlink(missing_ok=True)
+        p.with_suffix(".json").unlink(missing_ok=True)
+    cid = "c" + uuid.uuid4().hex[:20]
+    out = d / (cid + ".jssa")
+    try:
+        r = subprocess.run([tool_path(svc), "fact", *args, "--note", note, "--out", str(out), "--json"],
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ValueError(f"jasosa_tool did not run: {e}") from None
+    if r.returncode not in (0, 3):
+        raise ValueError("jasosa_tool: " + (((r.stdout or "") + (r.stderr or "")).strip().splitlines() or ["failed"])[-1])
+    try:
+        plan = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise ValueError("jasosa_tool fact gave no numbers") from None
+    if r.returncode == 3 or not plan.get("ok"):
+        return {"candidate": None, "layer": None, "threshold": None, "layers": plan.get("layers", [])}
+    meta = {"note": note, "step": None, "action": "fact", "layer": plan["layer"], "threshold": plan["threshold"],
+            "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    out.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
+    return {"candidate": cid, "layer": plan["layer"], "threshold": plan["threshold"], "layers": plan["layers"]}
 
 
 def json_key(*parts) -> str:
