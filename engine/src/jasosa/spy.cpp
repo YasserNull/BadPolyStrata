@@ -46,6 +46,7 @@ Spy::Spy(Fingerprints f, SpyConfig c) : f_(std::move(f)), cfg_(c) {
     for (size_t i = 0; i < f_.records.size(); ++i) {
         const Record& r = f_.records[i];
         validate(f_.header, r);
+        if (r.where != kWhereStep) continue;   // a fact record is the prompt's (facts.hpp), never a step's
         groups_[r.keys[0].layer].members.push_back(i);
         for (const Key& k : r.keys) layers_.push_back(k.layer);
         if (!r.route.empty()) wants_routes_ = true;
@@ -137,7 +138,9 @@ std::vector<size_t> Spy::candidates(uint16_t layer, const float* h) const {
 }
 
 // The mean cosine over the record's keys; NaN when a layer it needs was not seen, so it cannot fire on half a path.
+// NaN for a prompt record: it is not scored at a step.
 float Spy::score(const Record& r) const {
+    if (r.where != kWhereStep) return NAN;
     double s = 0.0;
     for (const Key& k : r.keys) {
         auto it = seen_.find(k.layer);

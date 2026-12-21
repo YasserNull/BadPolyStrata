@@ -36,6 +36,11 @@ inline constexpr uint8_t kActPenalty = 1;
 inline constexpr uint8_t kActNote = 2;
 inline constexpr uint8_t kActBoth = kActPenalty | kActNote;
 
+/// Where a record listens (FACTS.md): the model's own steps (every record before version 3), or the rows of the prompt's
+/// new tokens at a middle layer (a fact record).
+inline constexpr uint8_t kWhereStep = 0;
+inline constexpr uint8_t kWherePrompt = 1;
+
 /// The longest note, in bytes.
 inline constexpr size_t kMaxNoteBytes = 400;
 
@@ -50,6 +55,7 @@ struct Record {
     std::vector<Route> route;    ///< may be empty: then the route is not looked at
     uint8_t action = kActPenalty;   ///< kActPenalty, kActNote or kActBoth
     std::string note;            ///< with kActNote: printable ASCII and newlines, 1 to kMaxNoteBytes bytes; else empty
+    uint8_t where = kWhereStep;  ///< kWherePrompt: a fact record, scored on the prompt's rows (the best of its keys)
 };
 
 /// What a fingerprint file belongs to.

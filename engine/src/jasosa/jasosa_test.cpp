@@ -259,7 +259,7 @@ void test_note_format() {
     check(check_note("Count the sister herself.").empty() && !check_note("").empty(), "check_note");
 
     auto future = v2;
-    future[4] = 3;   // version 3, with the checksum made again
+    future[4] = kFingerprintVersion + 1;   // a version after this build's, with the checksum made again
     future.resize(future.size() - 4);
     const uint32_t c = io::crc32(future.data(), future.size());
     for (int i = 0; i < 4; ++i) future.push_back((uint8_t) (c >> (8 * i)));
@@ -269,6 +269,68 @@ void test_note_format() {
     save(path, n);
     check(load(path).records[3].note == both.note, "a version 2 file saves and loads");
     std::filesystem::remove(path);
+}
+
+// Version 3: prompt (fact) records.  Their rules, the bytes, and the step spy leaving them alone.
+void test_fact_format() {
+    std::mt19937 rng(31);
+    const int n = 64;
+    Fingerprints f;
+    f.header = {model_id("qwen35moe", 40, n, 1000, 9), (uint32_t) n, 1000};
+    Record note = make_record(rng, n, -1, -1);
+    note.action = kActNote;
+    note.note = "an earlier note";
+    f.records.push_back(note);
+    const auto v2 = encode(f);
+    check(v2[4] == 2, "facts: a file of step notes stays version 2");
+
+    Record fact;
+    fact.action = kActNote;
+    fact.where = kWherePrompt;
+    fact.note = "Ada wrote the first program.";
+    fact.threshold = 0.8f;
+    const auto a = random_row(rng, n), b = random_row(rng, n);
+    fact.keys.push_back(quantize(a.data(), n, 16));
+    fact.keys.push_back(quantize(b.data(), n, 16));   // two keys at one layer: alternatives
+    Fingerprints g = f;
+    g.records.push_back(fact);
+    check(version_for(g) == 3, "facts: a prompt record makes version 3");
+    const auto v3 = encode(g);
+    check(v3[4] == 3, "facts: written as version 3");
+    const Fingerprints back = decode(v3);
+    check(back.records.size() == 2 && back.records[0].where == kWhereStep && back.records[1].where == kWherePrompt,
+          "facts: where comes back for each record");
+    check(back.records[1].keys.size() == 2 && back.records[1].keys[1].q == fact.keys[1].q && back.records[1].note == fact.note,
+          "facts: both keys and the note come back");
+    check(encode(back) == v3, "facts: a version 3 file re-saves byte for byte");
+
+    Fingerprints bad = g;
+    bad.records[1].action = kActBoth;
+    bad.records[1].bad_token = 5;
+    check(throws([&] { (void) encode(bad); }), "facts: a prompt record with a penalty is refused");
+    bad = g;
+    bad.records[1].alt_token = 5;
+    check(throws([&] { (void) encode(bad); }), "facts: a prompt record naming a token is refused");
+    bad = g;
+    bad.records[1].route.push_back({16, 3});
+    check(throws([&] { (void) encode(bad); }), "facts: a prompt record with a route is refused");
+    bad = g;
+    bad.records[1].keys[0].layer = kOutputLayer;
+    check(throws([&] { (void) encode(bad); }), "facts: a prompt record keyed at the output row is refused");
+    bad = g;
+    bad.records[1].where = 2;
+    check(throws([&] { (void) encode(bad); }), "facts: an unknown where is refused");
+    bad = g;
+    bad.records[0].keys.push_back(bad.records[0].keys[0]);
+    check(throws([&] { (void) encode(bad); }), "facts: a step record still may not have two keys at one layer");
+
+    // the step spy: the fact record never fires at a step, even on its own key's row at that layer
+    Spy spy(back);
+    check(!spy.wants_layer(16), "facts: the spy does not ask for a fact record's layer");
+    std::vector<float> logits(1000, 0.f);
+    spy.on_hidden(kOutputLayer, 0, a.data(), n);
+    spy.on_logits(0, logits.data(), 1000);
+    for (const Fire& x : spy.last_fires()) check(x.record != 1, "facts: the spy never fires a fact record");
 }
 
 // Feeds the recorder what an engine would for one position.
@@ -1453,6 +1515,7 @@ int main() {
     test_keys();
     test_fingerprint_file();
     test_note_format();
+    test_fact_format();
     test_trace();
     test_spy();
     test_spy_index();

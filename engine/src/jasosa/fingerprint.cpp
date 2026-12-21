@@ -27,9 +27,12 @@ std::string check_note(const std::string& text) {
 }
 
 uint16_t version_for(const Fingerprints& f) {
-    for (const Record& r : f.records)
-        if (r.action != kActPenalty || !r.note.empty()) return 2;
-    return 1;
+    uint16_t v = 1;
+    for (const Record& r : f.records) {
+        if (r.where != kWhereStep) return 3;
+        if (r.action != kActPenalty || !r.note.empty()) v = 2;
+    }
+    return v;
 }
 
 void validate(const Header& h, const Record& r) {
@@ -45,6 +48,13 @@ void validate(const Header& h, const Record& r) {
     } else if (!r.note.empty()) {
         bad("has a note and no note action");
     }
+    if (r.where != kWhereStep && r.where != kWherePrompt) bad("listens somewhere other than the steps or the prompt");
+    const bool prompt = r.where == kWherePrompt;
+    if (prompt) {
+        if (r.action != kActNote) bad("listens to the prompt and is not a note record (a penalty needs a pick)");
+        if (r.bad_token != -1 || r.alt_token != -1) bad("listens to the prompt and names a token");
+        if (!r.route.empty()) bad("listens to the prompt and has a route");
+    }
     if (!(r.threshold > -1.f && r.threshold < 1.f)) bad("has a threshold outside (-1, 1)");
     if (!std::isfinite(r.strength) || r.strength < 0.f) bad("has a strength below 0 or not finite");
     if (r.keys.empty()) bad("has no key");
@@ -53,7 +63,8 @@ void validate(const Header& h, const Record& r) {
     for (const Key& k : r.keys) {
         if (k.q.size() != h.n_embd) bad("has a key of another width than the model's");
         if (!std::isfinite(k.scale) || k.scale < 0.f) bad("has a key with a bad scale");
-        if (!layers.insert(k.layer).second) bad("has two keys at one layer");
+        if (prompt && k.layer == kOutputLayer) bad("listens to the prompt and has a key at the output row");
+        if (!layers.insert(k.layer).second && !prompt) bad("has two keys at one layer");
     }
     for (const Route& x : r.route)
         if (x.expert < 0) bad("has a negative expert");
@@ -96,6 +107,11 @@ std::vector<uint8_t> encode(const Fingerprints& f) {
             w.put<uint16_t>((uint16_t) r.note.size());
             w.put_bytes(r.note.data(), r.note.size());
         }
+        if (version >= 3) {
+            w.put<uint8_t>(r.where);
+            w.put<uint8_t>(0);
+            w.put<uint16_t>(0);
+        }
     }
     w.seal();
     return std::move(w.bytes);
@@ -109,7 +125,7 @@ Fingerprints decode(const std::vector<uint8_t>& bytes) {
     if (std::memcmp(magic, kFingerprintMagic, 4) != 0) rd.fail("is not one (no JSSA at its start)");
     const auto version = rd.get<uint16_t>();
     if (version < 1 || version > kFingerprintVersion)
-        rd.fail("has version " + std::to_string(version) + ", this build reads 1 and 2");
+        rd.fail("has version " + std::to_string(version) + ", this build reads 1 to " + std::to_string(kFingerprintVersion));
     (void) rd.get<uint16_t>();
     Fingerprints f;
     f.header.model_id = rd.get<uint64_t>();
@@ -145,6 +161,11 @@ Fingerprints decode(const std::vector<uint8_t>& bytes) {
             const auto nb = rd.get<uint16_t>();
             r.note.resize(nb);
             rd.get_bytes(r.note.data(), nb);
+        }
+        if (version >= 3) {
+            r.where = rd.get<uint8_t>();
+            (void) rd.get<uint8_t>();
+            (void) rd.get<uint16_t>();
         }
         try {
             validate(f.header, r);

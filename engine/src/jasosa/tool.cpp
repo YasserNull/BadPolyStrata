@@ -507,7 +507,10 @@ int info(const std::string& path) {
         const Record& r = f.records[i];
         std::string layers;
         for (const Key& k : r.keys) layers += (layers.empty() ? "" : ",") + layer_name(k.layer);
-        const char* act = r.action == kActBoth ? "both" : r.action == kActNote ? "note" : "penalty";
+        const char* act = r.where == kWherePrompt ? "fact (prompt)"
+                          : r.action == kActBoth  ? "both"
+                          : r.action == kActNote  ? "note"
+                                                  : "penalty";
         std::printf("record %zu  %s  bad %d  alt %d  threshold %.4f  strength %.2f  layers %s  experts %zu\n", i, act,
                     r.bad_token, r.alt_token, r.threshold, r.strength, layers.c_str(), r.route.size());
         if (r.action & kActNote) std::printf("    note: %s\n", r.note.c_str());
