@@ -16,8 +16,9 @@ The token is the same. The hidden state is not, because it holds the prompt. So 
 must not fire in the second one. Calibration (below) checks that.
 
 Status: the library, the file formats, the hook, the tool and the tests run without a GPU. strata-poly calls the
-hook for the output row on a single prompt (`--tokens`), one token at a time. Middle layers, routed experts and
-`--serve` are not wired yet (see "What is next").
+hook for the output row on a single prompt (`--tokens`) and per request in `--serve`, one token at a time. For fact
+records ([FACTS.md](FACTS.md)) Qwen3.6 also hands over the prompt's rows at every middle layer. Middle layers at the
+answer's steps and routed experts are not wired yet (see "What is next").
 
 ## Two modes
 
@@ -73,6 +74,7 @@ Size: one key of 2048 values is about 2 KB in int8. 100,000 records with one key
 | `fingerprint.hpp`, `fingerprint.cpp` | The `.jssa` fingerprint file: read and write, with checks. |
 | `trace.hpp`, `trace.cpp` | Training mode: `TraceRecorder`, the `.jstr` trace file, and `mark()`. |
 | `spy.hpp`, `spy.cpp` | Runtime mode: `Spy`, the index, and the penalty neurons. |
+| `facts.hpp`, `facts.cpp` | Fact records: `PromptSpy` (scores on the prompt's rows) and `plan_fact()` (`jasosa_tool fact`). |
 | `calibrate.hpp`, `calibrate.cpp` | Sets a record's threshold from paths that must and must not fire. |
 | `hook.hpp`, `hook.cpp` | What the engine holds: settings from the environment, one `Tap` for both modes. |
 | `loop.hpp`, `loop.cpp` | The loop guard. |
@@ -83,6 +85,7 @@ Size: one key of 2048 values is about 2 KB in int8. 100,000 records with one key
 | `tool.cpp` | `jasosa_tool`: show, mark (`--note`), calibrate, info, find (`--judge`), score, diff, learn. |
 | `toy_poly.cpp` | Test builds only: a CPU stand-in for strata-poly that drives the real Hook, for `ctest -R jasosa_learn_toy` and (with `--serve`, the JASOSA and GEN lines) `ctest -R jasosa_serve_toy`. |
 | `NOTES.md` | The design of notes and `learn`. |
+| `FACTS.md` | The design of fact records: a fact learned from a search, keyed at the subject in the prompt. |
 | `jasosa_test.cpp` | Tests. No GPU and no model needed. |
 
 ## Turning it on
@@ -129,6 +132,20 @@ record has a note.
 
 The design, the limits and what is left are in [NOTES.md](NOTES.md).
 
+## Facts: a fact learned from a search (off unless a fact record is loaded)
+
+A **fact record** (`.jssa` version 3, `where` = prompt) listens to the prompt and not to the answer's steps: its keys
+are the residual row of a middle layer at the last token of a subject (a person, a project), one key per wording it
+was made from. When any key comes close to the row of a new prompt token, its note (the fact, from a search the
+client ran) goes into the thinking right after `<think>`. The weights never change.
+
+- `JASOSA capture=FILE.jstr layers=L,L` before a GEN of one token: the prompt's rows at those layers as a trace.
+- `jasosa_tool fact --pos CAP.jstr:POS... --neg CAP.jstr:POS... --note TEXT --out F.jssa`: the layer that tells the
+  wordings from the names that must stay quiet, and the record.
+- `ctest -R jasosa_facts_toy`: the whole path on the toy.
+
+The design, the limits and what is not measured yet are in [FACTS.md](FACTS.md).
+
 ## The `.jssa` file (versions 1 and 2)
 
 Little-endian. A header, the records, and a CRC-32 of everything before it.
@@ -174,6 +191,9 @@ GEN ...
   -> JNOTE 57 0 L4.jssa      a note went in at answer step 57: record 0 of L4.jssa (the path as sent)
   -> JSPY 1 212              the spy acted on 1 of 212 tokens
   -> JTRACE 212 /tmp/r.jstr  the trace was written
+  -> JCAPTURE 14 30 /tmp/c.jstr   with capture=: 14 new prompt tokens from position 30 (FACTS.md)
+  -> JFACT 120 0             with fact records: the prompt rows they saw, and the rows the engine could not copy
+  -> JFACTSCORE 0 0.8123 F1.jssa   each fact record's best score on the prompt
   -> DONE ...
 ```
 
@@ -206,6 +226,8 @@ POST and DELETE ones come from the server's own page or a program, not another s
 | `POST /v1/jasosa/record` | `jasosa_tool mark --note` at a step of that trace, into a candidate file |
 | `POST /v1/jasosa/check` | the regression set and the client's prompts, with the candidate: which answers changed (an event stream) |
 | `POST /v1/jasosa/lessons/save` | keep a candidate as a lesson |
+| `POST /v1/jasosa/fact/capture` | the prompt's rows at chosen layers, and where the subject's last token is (FACTS.md) |
+| `POST /v1/jasosa/fact/record` | `jasosa_tool fact` from captures, into a candidate (null when no layer works) |
 | `GET /v1/jasosa/lessons`, `DELETE /v1/jasosa/lessons/<id>` | list and remove the lessons of the loaded model |
 
 Files go in `$STRATA_JASOSA_DIR` (else the cache folder's `jasosa/`, else `<config>.jasosa`, else `~/.strata/jasosa`),

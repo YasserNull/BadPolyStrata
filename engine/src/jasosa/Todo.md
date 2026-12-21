@@ -27,6 +27,22 @@
   2. Absorb mode: let the model rewrite the note in its own words, roll back to before the note and keep its line (hybrid state cannot drop tokens).
   3. Middle-layer keys (shared with item 4 below): output-row keys fire on common words.
 
+## Facts: a fact learned from a search (Dec 21, FACTS.md)
+- Built (each its own commit, on jasosa): .jssa version 3 (where = prompt); Engine::set_row_tap and Qwen3.6's rows at
+  every layer for a prompt's new tokens; PromptSpy and the hook (a fired fact's note goes in right after <think>);
+  JASOSA capture= / layers=, JCAPTURE, JFACT, JFACTSCORE; jasosa_tool fact (plan_fact: the layer with the widest gap
+  between the wordings and the quiet names, the threshold halfway); toy_poly's prompt rows and ctest jasosa_facts_toy;
+  the server's /v1/jasosa/fact/capture and /fact/record.
+- Tests: poly_jasosa_test 384 checks, ctest -R jasosa 4 of 4, serve.test_jasosa_api 33.
+- Not tested here (no GPU, no model): the CUDA build (engine.cpp, qwen35.cpp and main.cpp were checked with clang
+  -fsyntax-only on the Metal shim only); whether Qwen3.6's middle-layer rows at a subject's last token match across
+  wordings and stay apart from other names; the cost of the tap and the host cosines on a long prompt.
+- Next:
+  1. On the real model (hurairah's /learn drives it): captures of a few subjects, the layers' numbers from
+     jasosa_tool fact, then the record on new wordings and on quiet names.
+  2. The cosines on the card instead of the host when the records grow (one copy of the rows per tapped layer now).
+  3. The vector (FACTS.md, Limits): only after the note works.
+
 ## Where I stopped (read this first)
 - Pushed: everything up to f20ceb086. Not pushed since: the commits below. The server is stopped.
 - Local commits since then:
