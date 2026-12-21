@@ -544,7 +544,9 @@ def check(svc, body: dict, cancel, to_messages):
 #
 #   POST /v1/jasosa/fact/capture  {"messages": [...], "subject": "Ada Lovelace", "layers": [12, 16, 20],
 #                                  "reasoning_effort": ...}
-#     -> {"capture": "k3c1...", "pos": 41, "token": "lace", "first": 30, "rows": 14}
+#     -> {"capture": "k3c1...", "pos": 41, "token": "lace", "first": 30, "rows": 14, "layers": [12, 16, 20]}
+#        No "layers": the middle of the model (MIDDLE_LAYERS spread over its second and third quarters, where the
+#        papers in FACTS.md find a subject's facts), from the engine's INFO n_layer.
 #        The prompt's rows at those layers (JASOSA capture=, GEN of one token).  `pos` is the prompt position of the
 #        subject's last token, found in the last user message from the tokenizer's own text (its last occurrence
 #        there).  The engine reads only the tokens it does not hold already: when the subject is among those it held,
@@ -583,6 +585,18 @@ def subject_pos(tok, ids: list[int], subject: str) -> tuple[int, str]:
     raise ValueError("subject: not found in the last user message")
 
 
+MIDDLE_LAYERS = 8
+
+
+def middle_layers(n_layer: int, count: int = MIDDLE_LAYERS) -> list[int]:
+    """Layers spread over [n/4, 3n/4): where a client that knows nothing of the model captures."""
+    if not isinstance(n_layer, int) or isinstance(n_layer, bool) or n_layer < 1:
+        raise ValueError("layers: the engine did not say how many layers the model has; give them")
+    lo, hi = n_layer // 4, max(n_layer // 4 + 1, (3 * n_layer) // 4)
+    count = max(1, min(count, hi - lo))
+    return sorted({lo + (i * (hi - lo)) // count for i in range(count)})
+
+
 def _check_layers(layers, what="layers") -> list[int]:
     if not isinstance(layers, list) or not 1 <= len(layers) <= 16 or any(
             isinstance(x, bool) or not isinstance(x, int) or not 0 <= x < 1024 for x in layers) \
@@ -597,7 +611,10 @@ def capture(svc, body: dict, cancel, to_messages) -> dict:
     subject = body.get("subject")
     if not isinstance(subject, str) or not subject.strip() or len(subject) > MAX_SUBJECT:
         raise ValueError(f"subject: the name as the last user message writes it (1..{MAX_SUBJECT} characters)")
-    layers = _check_layers(body.get("layers"))
+    if body.get("layers") is None:
+        layers = middle_layers((getattr(svc.engine, "info", None) or {}).get("n_layer"))
+    else:
+        layers = _check_layers(body.get("layers"))
     req = {k: v for k, v in body.items() if k not in ("subject", "layers")}
     messages, tools, kw = to_messages(req)
     if not messages:
@@ -623,7 +640,7 @@ def capture(svc, body: dict, cancel, to_messages) -> dict:
             raise ValueError("the engine captured no row")
         rows, first, _file = got
         if first <= pos:
-            return {"capture": kid, "pos": pos, "token": token, "first": first, "rows": rows}
+            return {"capture": kid, "pos": pos, "token": token, "first": first, "rows": rows, "layers": layers}
         if attempt or not getattr(svc.engine, "forgets", False):
             raise ValueError("subject: the engine held that part of the prompt already, so it gave no row for it")
         svc.engine.forget()                                   # as a new chat: the engine reads the prompt again

@@ -3474,7 +3474,7 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d sessions=1 forget=1 vision_shm=1 bin_tok=1 logit_bias=1 ban_once=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "jasosa=1 jasosa_model=0x%016llx resume=%d engine=" STRATA_VERSION,
+                "jasosa=1 jasosa_model=0x%016llx n_layer=%d resume=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -3485,6 +3485,7 @@ int serve(Session& ss) {
                 !ss.shared_prefix_dir.empty() ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
                 (unsigned long long) jasosa_model(engine).model_id,   // JASOSA lines (jasosa/serve.hpp), records of this model
+                engine.n_layer(),                                       // fact captures pick middle layers from it
                 ss.resume_opt.on && slots.empty() ? 1 : 0);   // CKPT_DIR / CKPT_FIND (resume_store.hpp)
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",

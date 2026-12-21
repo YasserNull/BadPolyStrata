@@ -474,6 +474,24 @@ class Capture(Base):
         self.assertEqual(code, 400)
         self.assertIn("held", json.dumps(out))
 
+    def test_no_layers_takes_the_middle(self):
+        self.engine.info["n_layer"] = 40
+        code, out = self.post("/v1/jasosa/fact/capture", {"messages": self.MSGS, "subject": "Zorvex"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["layers"], [10, 12, 15, 17, 20, 22, 25, 27])
+        self.assertTrue(self.engine.jasosa_lines[-1].endswith(" layers=10,12,15,17,20,22,25,27"))
+        self.engine.info.pop("n_layer")
+        code, out = self.post("/v1/jasosa/fact/capture", {"messages": self.MSGS, "subject": "Zorvex"})
+        self.assertEqual(code, 400)
+        self.assertIn("layers", json.dumps(out))
+
+    def test_middle_layers(self):
+        self.assertEqual(jasosa_api.middle_layers(4), [1, 2])
+        self.assertEqual(jasosa_api.middle_layers(1), [0])
+        self.assertEqual(jasosa_api.middle_layers(64), [16, 20, 24, 28, 32, 36, 40, 44])
+        with self.assertRaises(ValueError):
+            jasosa_api.middle_layers(None)
+
     def test_refusals(self):
         for body, why in (({"messages": self.MSGS, "subject": "Quillon", "layers": [1]}, "not found"),
                           ({"messages": [{"role": "user", "content": "Zorvex"}, {"role": "assistant", "content": "ok"},

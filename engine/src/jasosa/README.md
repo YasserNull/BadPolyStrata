@@ -226,7 +226,7 @@ POST and DELETE ones come from the server's own page or a program, not another s
 | `POST /v1/jasosa/record` | `jasosa_tool mark --note` at a step of that trace, into a candidate file |
 | `POST /v1/jasosa/check` | the regression set and the client's prompts, with the candidate: which answers changed (an event stream) |
 | `POST /v1/jasosa/lessons/save` | keep a candidate as a lesson |
-| `POST /v1/jasosa/fact/capture` | the prompt's rows at chosen layers, and where the subject's last token is (FACTS.md) |
+| `POST /v1/jasosa/fact/capture` | the prompt's rows at chosen layers (none: the middle of the model), and where the subject's last token is (FACTS.md) |
 | `POST /v1/jasosa/fact/record` | `jasosa_tool fact` from captures, into a candidate (null when no layer works) |
 | `GET /v1/jasosa/lessons`, `DELETE /v1/jasosa/lessons/<id>` | list and remove the lessons of the loaded model |
 

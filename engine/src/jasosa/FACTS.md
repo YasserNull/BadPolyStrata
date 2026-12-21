@@ -102,7 +102,9 @@ jasosa_tool fact --pos CAP.jstr:POS ... --neg CAP.jstr:POS ... --layers 12,16,20
 
 - `POST /v1/jasosa/fact/capture {messages, subject, layers}` runs the capture for a chat whose last message holds the
   subject, finds the subject's last token in it from the tokenizer's own pieces, and checks it is among the new rows.
-  Returns `{"capture": id, "pos": POS, "token": TEXT}`.
+  Returns `{"capture": id, "pos": POS, "token": TEXT, "layers": [...]}`. With no `layers` it takes eight spread over
+  the model's second and third quarters (strata-poly's INFO line says `n_layer`), so a client needs to know nothing of
+  the model.
 - `POST /v1/jasosa/fact/record {pos: [{capture, pos}], neg: [...], layers, note}` runs `jasosa_tool fact` into a
   candidate file. Returns `{"candidate": id, "layer": L, "threshold": T, "report": [...]}`.
 - The candidate is used, checked, saved and removed with the routes notes already have (`strata_jasosa.candidate`,
