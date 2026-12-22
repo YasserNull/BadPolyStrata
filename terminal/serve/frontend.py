@@ -1961,6 +1961,27 @@ def coerce_value(value: str, declared, notes: list | None = None):
     return v
 
 
+def headless_value(s: str, schema: dict | None, final: bool = False):
+    """A call whose first parameter lost its opener: `<function=T>` + value + `</parameter>` (Swift-Qwen4 IQ2, recorded).
+    The value belongs to the tool's only required parameter when that is a string; a tool with none or several says
+    nothing about whose it is.  `s`: the text after the function opener, no leading whitespace.
+    -> (name, value, length read), "pending" while its end is still arriving, None: no such value here."""
+    params = (schema or {}).get("parameters") or {}
+    props, required = params.get("properties") or {}, params.get("required") or []
+    if len(required) != 1 or declared_type(props.get(required[0])) != "string" or s.startswith(("<", "{")):
+        return None
+    name, close, opener = required[0], s.find(PARAM_END), s.find("<parameter=")
+    if close < 0:
+        return None if opener >= 0 or final or FUNC_END in s else "pending"
+    if 0 <= opener < close:
+        return None
+    end = param_end(s, final=final, name=name, allow_reopen=True, names=set(props) - {name})
+    if end < 0:
+        return None if final else "pending"
+    value = s[:end]
+    return name, value[:-1] if value.endswith("\n") else value, end + close_len(s, end)
+
+
 def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = None, recover: bool = False) -> ToolCall:
     """`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>` -> ToolCall. Values are JSON-decoded
     when the tool's schema says the parameter is not a string (or, without a schema, when they parse as JSON
@@ -1984,6 +2005,11 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
         if got is not None and re.fullmatch(r"\s*(?:</function>)?\s*", rest.lstrip()[got[1] - len(ARGS_START):]):
             args.update(got[0])
             rest = ""
+    if recover and not args:
+        got = headless_value(rest.lstrip(), schema, final=True)
+        if got is not None:
+            args[got[0]] = got[1]
+            rest = rest.lstrip()[got[2]:]
     openers = dropped = 0
     while True:
         # #6032 R2 (recover): where a parameter may begin, a damaged opener of a declared parameter not set yet
@@ -2935,6 +2961,14 @@ class OutputParser:
                     if got == "pending":
                         return out
                     if got is None and not stripped.startswith("<parameter="):
+                        bare = None if self.sset else headless_value(stripped, self.schemas.get(self.scall.name), self._final)
+                        if bare == "pending":
+                            return out
+                        if bare is not None:    # the first parameter's opener is missing, as parse_tool_call reads it
+                            self.sheld[bare[0]] = bare[1]
+                            self.sset.add(bare[0])
+                            self.sp += bare[2]
+                            continue
                         k = stripped.find("<parameter=")
                         if k < 0:
                             return out          # trailing text, or a tag still arriving: wait
