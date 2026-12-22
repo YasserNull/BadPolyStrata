@@ -1962,7 +1962,8 @@ def coerce_value(value: str, declared, notes: list | None = None):
 
 
 def headless_value(s: str, schema: dict | None, final: bool = False):
-    """A call whose first parameter lost its opener: `<function=T>` + value + `</parameter>` (Swift-Qwen4 IQ2, recorded).
+    """A call whose first parameter lost its opener: `<function=T>` + value + `</parameter>`, or the value alone up to
+    `</function>` (Swift-Qwen4 IQ2, recorded).
     The value belongs to the tool's only required parameter when that is a string; a tool with none or several says
     nothing about whose it is.  `s`: the text after the function opener, no leading whitespace.
     -> (name, value, length read), "pending" while its end is still arriving, None: no such value here."""
@@ -1971,8 +1972,16 @@ def headless_value(s: str, schema: dict | None, final: bool = False):
     if len(required) != 1 or declared_type(props.get(required[0])) != "string" or s.startswith(("<", "{")):
         return None
     name, close, opener = required[0], s.find(PARAM_END), s.find("<parameter=")
-    if close < 0:
-        return None if opener >= 0 or final or FUNC_END in s else "pending"
+    if close < 0 or 0 <= s.find(FUNC_END) < close:      # its `</parameter>` is missing too: the value ends at the call's `</function>`
+        end = s.find(FUNC_END)
+        if 0 <= opener and (end < 0 or opener < end):
+            return None
+        after = s[end + len(FUNC_END):].lstrip() if end >= 0 else ""
+        if end < 0 or (not final and len(after) < len(CALL_END) and CALL_END.startswith(after)):
+            return None if final else "pending"
+        value = s[:end].rstrip()
+        # another `</function>` or more text after it: what ends the value is not known
+        return (name, value, end) if value and (not after or after.startswith(CALL_END)) else None
     if 0 <= opener < close:
         return None
     end = param_end(s, final=final, name=name, allow_reopen=True, names=set(props) - {name})

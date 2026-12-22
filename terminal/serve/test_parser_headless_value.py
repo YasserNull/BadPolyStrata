@@ -1,5 +1,5 @@
 """serve/test_parser_headless_value.py - (recovery on) a call whose first parameter lost its `<parameter=NAME>` line and
-kept its `</parameter>` (Swift-Qwen4-35B-A3B IQ2_S, recorded): the value is the tool's only required parameter, when that
+kept its `</parameter>`, or lost that too (Swift-Qwen4-35B-A3B IQ2_S, recorded): the value is the tool's only required parameter, when that
 is a string.  Before, the text was dropped and the call ran with no arguments.  With negatives: a tool with several
 required parameters or none, text before a written opener, an empty body, and recovery off read as before.
 
@@ -38,10 +38,13 @@ CASES = {
     "another_parameter_after_it": (
         call("command", "./srv\n</parameter>\n<parameter=background>\ntrue\n</parameter>\n"),
         {"cmd": "./srv", "background": True}),
+    "no_closer_either": (call("command", 'cd /tmp && ls; echo "exit $?"\n'), {"cmd": 'cd /tmp && ls; echo "exit $?"'}),
+    "no_closer_several_lines": (call("command", "cd /x &&\nmake < in > out\n"), {"cmd": "cd /x &&\nmake < in > out"}),
     # negatives: as before
     "whole_call": (call("command", "<parameter=cmd>\nls -la\n</parameter>\n"), {"cmd": "ls -la"}),
     "text_before_a_written_opener": (call("command", "hm\n<parameter=cmd>\nls\n</parameter>\n"), {"cmd": "ls"}),
-    "text_without_a_closer": (call("command", "ls -la\n"), {}),
+    "text_that_holds_the_end_tag": (call("command", "echo '</function>' x\n"), {}),
+    "no_closer_two_required_parameters": (call("write", "a.txt\n"), {}),
     "empty_body": (call("command", ""), {}),
     "two_required_parameters": (call("write", "a.txt\n</parameter>\n"), {}),
     "required_parameter_is_no_string": (call("wait", "5\n</parameter>\n"), {}),
