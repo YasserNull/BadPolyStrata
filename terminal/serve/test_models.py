@@ -228,7 +228,7 @@ class Switch(unittest.TestCase):
         """#37: a switch used to keep the first model's settings except sampling, aliases and effort_position."""
         self.fresh_engines()
         self.configure(self.b, drop_oldest=True, truncate_middle=True, preserve_thinking=True, reasoning_effort="low",
-                       reasoning_budget_tokens=512, anthropic_thinking="on_request", tool_call_recovery=True,
+                       reasoning_budget_tokens=512, anthropic_thinking="on_request", tool_call_recovery=False,
                        repeat_stop_tokens=9, reasoning_loop_recovery="stop", min_free_vram_mib=1000,
                        before_load=["true"], aliases=["b2"], sampling={"temperature": 0.3})
         self.svc.switch_model("beta")
@@ -237,14 +237,14 @@ class Switch(unittest.TestCase):
                           s.anthropic_think_unasked, s.tool_call_recovery, s.repeat_stop_tokens,
                           s.reasoning_loop_recovery, s.min_free_vram_mib, s.before_load, s.aliases,
                           s.sampling_defaults),
-                         (True, True, True, "low", 512, False, True, 9, "stop", 1000, ["true"], ["b2"],
+                         (True, True, True, "low", 512, False, False, 9, "stop", 1000, ["true"], ["b2"],
                           {"temperature": 0.3}))
         self.svc.switch_model("alpha")                    # alpha's config sets none of them: each one's default again
         self.assertEqual((s.drop_oldest, s.truncate_middle, s.preserve_thinking, s.config_effort, s.reasoning_budget_tokens,
                           s.anthropic_think_unasked, s.tool_call_recovery, s.repeat_stop_tokens,
                           s.reasoning_loop_recovery, s.min_free_vram_mib, s.before_load, s.aliases,
                           s.sampling_defaults),
-                         (False, False, False, None, 0, True, False, S.REPEAT_STOP_TOKENS, False, 0, None, [], {}))
+                         (False, False, False, None, 0, True, True, S.REPEAT_STOP_TOKENS, False, 0, None, [], {}))
         self.assertEqual(s.reasoning_budget({}), None)
 
     def test_command_line_options_stay_for_every_model(self):
@@ -692,6 +692,15 @@ class Start(unittest.TestCase):
         self.assertFalse(S.model_settings({"fit_max_tokens": False})["fit_max_tokens"])
         self.assertFalse(S.model_settings({"fit_max_tokens": True}, {"fit_max_tokens": False})["fit_max_tokens"])
         self.assertTrue(S.model_settings({"fit_max_tokens": False}, {"fit_max_tokens": True})["fit_max_tokens"])
+
+    def test_tool_call_recovery_is_on_when_the_config_does_not_name_it(self):
+        """0.2.8 turned it on by default in tool_call_recovery_setting(); model_settings() still set it off at every start
+        and switch of a model whose config did not name it, so the parser ran without it."""
+        for cfg, want in (({}, True), ({"tool_call_recovery": True}, True), ({"tool_call_recovery": False}, False)):
+            self.assertIs(S.model_settings(cfg)["tool_call_recovery"], want)
+            self.assertIs(S.tool_call_recovery_setting(cfg), want)
+        with self.assertRaises(ValueError):
+            S.model_settings({"tool_call_recovery": "yes"})
         self.assertTrue(self.start()[1].fit_max_tokens)
         self.assertFalse(self.start({"fit_max_tokens": False})[1].fit_max_tokens)
         _, svc = self.start(argv=["--no-fit-max-tokens"])

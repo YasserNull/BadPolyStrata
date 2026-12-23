@@ -13916,8 +13916,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     api_key, allowed_hosts, cors_origins, ...) are main()'s: they come from the config the server started with."""
     over = {k: v for k, v in (overrides or {}).items() if v is not None}
 
-    def flag(key):                                     # an opt-in that is true or false (absent: false)
-        v = cfg.get(key, False)
+    def flag(key, absent=False):                       # true or false; an opt-in is false when the config does not name it
+        v = cfg.get(key, absent)
         if not isinstance(v, bool):
             raise ValueError(f"\"{key}\" must be true or false, not {v!r}")
         return v
@@ -13989,7 +13989,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "codex_compaction_cache": cfg.get("codex_compaction_cache") is True,  # #924: opt-in, off by default
         "aliases": alias_list(cfg.get("aliases")),                           # #297: other names the model answers to
         "anthropic_think_unasked": mode == "model",
-        "tool_call_recovery": flag("tool_call_recovery"),                    # opt-in: see OutputParser's recover
+        "tool_call_recovery": flag("tool_call_recovery", True),              # on by default (0.2.8), as tool_call_recovery_setting reads it
         "warm_start": warm,                                                  # opt-in: see Service.start_warm
         "pin_dir": over["pin_dir"] if "pin_dir" in over else cfg.get("pin_dir") or None,
         "cache_dir": over["cache_dir"] if "cache_dir" in over else cfg.get("cache_dir") or None,
